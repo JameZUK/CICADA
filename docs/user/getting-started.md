@@ -18,7 +18,7 @@ memory channels, colour codes, talk groups, CTCSS and DCS, side-key functions.
 
 | Item | Notes |
 |---|---|
-| Two radios | Developed and tested on the **AnyTone AT-D878UV** and **AT-D878UVII Plus**. The AT-D868UV shares the same baseband and is named by the tools, but it has not been tested to the same standard. |
+| Two radios | Runs on the **AnyTone AT-D878UV**, **AT-D878UVII Plus** and **AT-D868UVE**. The D878 models are the main bench radios. An 868 needs the board revision with the GD32F303VG chip; early 868 boards have too little RAM. |
 | A USB programming cable for each radio | AnyTone's programming cable, which plugs into the speaker-microphone socket. While it is plugged in, the radio's microphone and speaker socket is in use, so nothing can be played into or recorded from a radio on the cable. |
 | A computer | Linux or macOS, with Python 3. The flashing and console tools need no extra packages; `dfu_send.py` (updating a radio that already runs CICADA) needs `pyserial`. |
 | A dummy load for each radio | Rated above the radio's highest power. See [legal and safety](../legal-and-safety.md). |

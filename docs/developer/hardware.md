@@ -14,7 +14,11 @@ pin below; use its helpers rather than raw register pokes.
 |---|---|
 | **AnyTone AT-D878UV** | supported; the main development and bench target |
 | **AnyTone AT-D878UVII Plus** | supported; the same image (it differs only in a larger NAND, which the firmware detects) |
-| AnyTone AT-D868UV | the same MCU, baseband and RF chip, and where the project began, but current builds are not tested on it |
+| **AnyTone AT-D868UVE** | runs it: bench-tested against a D878UV during development (November 2026) and in use as a hand radio. The release image itself was bench-tested on the D878 models |
+| AnyTone AT-D868UV | the same MCU, baseband and RF chip, and where the project began |
+
+**An 868 needs the GD32F303VG board revision** (1 MB flash, 96 KB RAM), which all 878s use. Early 868 boards carry the
+GD32F303VE with 64 KB of RAM, and the firmware needs about 84 KB of RAM (`data` + `bss`), so it cannot run on them.
 
 The USB bootloader cannot tell a D878UV from a UVII Plus (both report the same model string), so the firmware reads
 the NAND chip's ID at boot instead.

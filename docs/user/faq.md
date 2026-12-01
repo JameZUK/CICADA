@@ -17,8 +17,9 @@ what it protects and what it does not.
 
 ## Which radios does it run on?
 
-It was developed and tested on the AnyTone AT-D878UV and AT-D878UVII Plus. The AT-D868UV uses the same baseband, but has
-not been tested to the same standard.
+It has run on the AnyTone AT-D878UV, the AT-D878UVII Plus and the AT-D868UVE. The D878 models are the main development
+and bench radios; the 868UVE was bench-tested against a D878UV during development and is in use as a hand radio. An 868
+needs the board revision with the GD32F303VG chip: early 868 boards have too little RAM.
 
 ## Will installing it wipe my codeplug or calibration?
 

@@ -7,6 +7,9 @@ one of them was measured into dummy loads or attenuators, with the radios inside
 
 ## Unreleased
 
+- **Supported radios corrected:** CICADA has also run on an AT-D868UVE (bench-tested against a D878UV during
+  development, and in use as a hand radio). The v1.0.0 README said, wrongly, that the 868 had never run it. An 868 needs
+  the GD32F303VG board revision; early boards have too little RAM.
 - **Correction to the documentation:** the bench radios sat inside an RF-shielded box, as well as transmitting into
   dummy loads or attenuators. The v1.0.0 pages mentioned only the loads; the disclaimer, the legal and safety page, the
   bench pages and every page banner now say so.

@@ -14,8 +14,8 @@
 
 # CICADA
 
-**Open-source firmware for AnyTone AT-D878UV DMR handhelds: encrypted voice with a new key for every transmission, on
-a channel that hops.**
+**Open-source firmware for AnyTone AT-D878UV and AT-D868UV DMR handhelds: encrypted voice with a new key for every
+transmission, on a channel that hops.**
 
 ## What it does
 
@@ -85,12 +85,15 @@ conditions, is in **[bench results](docs/bench/results.md)**.
 
 | Radio | Status |
 |---|---|
-| AnyTone **AT-D878UV** | ✅ Developed and bench-tested on |
-| AnyTone **AT-D878UVII Plus** | ✅ Bench-tested; its bootloader reports itself as a D878UV |
-| AnyTone **AT-D868UV / AT-D868UVE** | ⚠️ Runs: same MCU, baseband and RF chip, and where the project began. Current builds have not been bench-tested on one to the same standard |
+| AnyTone **AT-D878UV** | ✅ The main development and bench radio; the v1.0.0 release image was bench-tested on one |
+| AnyTone **AT-D878UVII Plus** | ✅ Bench-tested, including the v1.0.0 release image; its bootloader reports itself as a D878UV |
+| AnyTone **AT-D868UVE** | ✅ Runs it: bench-tested against a D878UV during development, and in use as a hand radio |
+| AnyTone **AT-D868UV** | Same MCU, baseband and RF chip, and where the project began. Needs the board revision with the GD32F303VG chip (see below) |
 
-CICADA uses each radio's own factory calibration, as the stock firmware does, and never writes to it. Radios with the
-AT1846N variant of the RF chip are handled in the code but tested on the host only.
+- **An 868 needs the GD32F303VG board revision** (1 MB flash, 96 KB RAM). Early 868 boards use the GD32F303VE with
+  64 KB of RAM, and the firmware needs about 84 KB. All 878s use the VG.
+- CICADA uses each radio's own factory calibration, as the stock firmware does, and never writes to it.
+- Radios with the AT1846N variant of the RF chip are handled in the code but tested on the host only.
 
 ## Quick start
 
