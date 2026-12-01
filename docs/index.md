@@ -71,6 +71,7 @@ nine groups, laid out like keys 1-9; each has its own page.
 - [Bench harness](bench/harness.md) — `benchctl`, the site file, and why every bench action goes through it.
 - [Recipes](bench/recipes.md) — what each bench recipe measures.
 - [Bench safety](bench/safety.md) — dummy loads, proving the PA is off, and the transmit interlock.
+- [Bench results](bench/results.md) — every measured figure behind the README's summary, with its conditions and `n`.
 
 ## Project
 

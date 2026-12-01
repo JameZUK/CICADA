@@ -29,12 +29,20 @@ Keep these files somewhere other than the computer you flash from.
 
 ## 2. Get the firmware image
 
-Build it from source, as [building](../developer/building.md) describes:
+**Download it** from the [latest release](https://github.com/JameZUK/CICADA/releases/latest): `monitor.bin` and
+`SHA256SUMS`. Check the download before you use it:
+```
+sha256sum -c SHA256SUMS --ignore-missing
+```
+
+**Or build it** from source, as [building](../developer/building.md) describes:
 ```
 make -C firmware/monitor          # -> firmware/monitor/monitor.bin
 ```
-The image carries a build stamp: the 8-character git hash of the commit you built (`git rev-parse --short=8 HEAD`),
-with a `*` after it if the tree had uncommitted changes. You will check it against the radio in step 5.
+
+Either way the image carries a build stamp: the 8-character git hash of the commit it was built from (for a build of
+your own, `git rev-parse --short=8 HEAD`, with a `*` after it if the tree had uncommitted changes). You will check it
+against the radio in step 5.
 
 ## 3. Put the radio in update mode
 
