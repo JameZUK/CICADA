@@ -1,0 +1,39 @@
+{
+  "_comment": "The SCHEMA of a bench site file, with FAKE values. A site file holds everything particular to one bench: the radios' identities and roles, the shared root seed, the bench host, and the instrument settings measured there. Copy this file to bench/site.json (git-ignored) and replace every value; bench/deploy.sh ships it to the bench host as <lab.dir>/site.json, where tools/benchlib.py reads it. A key that starts with '_' is a comment. docs/bench/harness.md explains each key.",
+  "lab": {
+    "_comment": "host: the SSH name of the bench host, the machine the radios are plugged into (bench/deploy.sh copies the harness there). dir: the directory on that host the harness is installed in and runs from; its runs/, radios.json and radio_ports.json live there.",
+    "host": "bench-host",
+    "dir": "~/bench"
+  },
+  "_comment_seed": "seed: the 32-byte root seed the bench radios share, as 64 hex digits (spaces allowed). REPLACE this placeholder (32 zero bytes) with your own random bytes, for example from: python3 -c 'import secrets; print(secrets.token_hex(32))'. bench/deploy.sh refuses to ship the placeholder. `benchctl run provision` writes the seed to both radios of a pair.",
+  "seed": "00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000",
+  "radios": {
+    "_comment": "friendly name -> USB serial: the ID_SERIAL_SHORT the monitor firmware enumerates with (8 lower-case hex digits; /dev/serial/by-id/..._<serial>-if00). A name is R- and four letters or digits, by convention the serial's last four. Tools resolve a radio by either.",
+    "R-0001": "00000001",
+    "R-0002": "00000002",
+    "R-0003": "00000003"
+  },
+  "roles": {
+    "_comment": "the default radio for each part, by serial or name: tx keys, rx listens, ref (optional) runs the stock firmware as a reference. Overridden per run by DMR_TX_ID / DMR_RX_ID / DMR_REF_ID, and per bench host by <lab.dir>/radios.json.",
+    "tx": "00000001",
+    "rx": "00000002",
+    "ref": "00000003"
+  },
+  "gain": {
+    "_comment": "serial -> [LNA, VGA]: the SDR (HackRF) receiver's gains that put that radio's transmission inside the capture's amplitude band (ampmax 60-120, no clipping) at its place on your bench. A radio not listed uses the bench default in tools/benchlib.py (LNA, VGA). Coupling drifts: re-measure when a capture VOIDs high or low.",
+    "00000001": ["24", "8"],
+    "00000002": ["16", "20"]
+  },
+  "link_apc": {
+    "_comment": "The transmit level for link-quality measurements (`txapc=link`): a raw PA drive, written in hex with its base ('0x2c'), at which the receiver is neither starved nor overloaded on this bench. levels: transmitting radio's serial -> level, measured on the fixed channel khz; tol_khz: how far from that channel a level is still trusted. spans: serial -> [[lo_khz, hi_khz, '0x..'], ...], a level measured clean on that frequency range (a hop plan). A run on frequencies with no measured level is refused.",
+    "khz": 440000,
+    "tol_khz": 1000,
+    "levels": {
+      "00000001": "0x30",
+      "00000002": "0x20"
+    },
+    "spans": {
+      "00000001": [[400000, 480000, "0x40"]]
+    }
+  }
+}

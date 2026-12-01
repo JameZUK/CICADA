@@ -1,0 +1,179 @@
+"""con — run ONE console command and save the COMPLETE reply to a run artifact.
+
+Why: every other way of reading a radio truncates. `rescue` prints an ANSWERED line that is cut to a couple of hundred
+characters, and the run dir keeps only run.log, so a long reply (`log`, `dmr2 stat`, `fault`, `sct tape dump`) is
+UNREADABLE over the very transport used to read instruments (the PTT timeline prints at the END of `dmr2 stat`, and
+the persistent `log` holds dozens of records). A diagnostic you cannot retrieve is not a diagnostic.
+
+This writes the WHOLE reply to <run>/con_<who>.txt and prints only a size line. Read the artifact. Exit 1 when the
+radio answered nothing (an ABSENT reading) or a keying command's guard refused.
+
+Warning: read-only by convention, not by enforcement. It sends whatever is passed, including something that keys the
+PA; `recipecmdcheck` verifies the command EXISTS, not that it is safe. A keying command (keys_pa) gets the FH clear on
+both radios first (or fh=keep's check), but it is better passed through a recipe that declares it.
+
+Args: who=tx|rx  cmd="<console command>[ ; <next> ...]"  secs=60 (read window)  gap=8 (idle gap that ends the read)
+      Several commands separated by " ; " run back to back in ONE session (a firmware time window, e.g. the menu).
+      reboot=1  soft-reset the radio FIRST, through the ONE reboot (_common.reboot: waits for it back on USB, restores the
+                bench channel), then run cmd: a FRESH-BOOT reference reading (the FM-excursion state survives every
+                re-entry and rail cycle and clears only on a reboot, so it needs a before/after read of the same radio).
+      fh=keep   a KEYING session on the radios' OWN hopping channel, as stored: the path a hand radio uses. A keying
+                command normally gets the FH clear on both radios (a plan re-armed by a flash, against a fixed receiver),
+                which also means nothing keyed through `con` is tested while hopping. With fh=keep nothing is cleared;
+                instead BOTH radios must read ARMED on the SAME plan (`hop` N > 0, `plan` digest equal) or the session is
+                refused, so one hopping and one not, or two plans, cannot pass it. Nothing is changed, so there is
+                nothing to restore.
+"""
+import os, sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+RX_REQUIRED = False
+NO_PREFLIGHT = True          # reading a counter is not a measurement that needs the RF env qualified
+
+# A KEYING command through `con` gets the preflight's own guard (benchctl.fh_clear_home) on BOTH radios first, or is
+# refused: after a flash the saved hop plan re-arms, so the TX hops (441275, 438700 kHz) against a receiver fixed on
+# 440000 and a "control" decodes 0.
+KEYING = ("dmr2 tx", "ptt", "rf keydown", "ctl send", "ctl ping", "pb advert", "aestx",
+          "paproof", "dmr2 walkone", "txpwr check", "rtc sync req",
+          # the plan share (TRANSMITS), every call verb, the pairing beacon, the SCT's own BER pattern (txcarrier uses
+          # it), a keypad press (can fire Radio Check or Pairing from the menu) and the hop carrier demo
+          "plan advert", "plan push", "call to", "call answer", "call reject", "call end", "pair auto",
+          "dmr2 ber", "keys press", "hop tx",
+          # the analog FM over and the carrier instrument (without the FH clear the hop engine retunes the analog
+          # receiver between commands, and a capture reads the hop's AT1846S state, not the analog entry's)
+          "hw atx", "rf tx",
+          # the pairing beacon and a single offer (pair_wire.inc.c)
+          "pair beacon", "pair offer",
+          # the mastership grant: bpw_service airs CFG_GRANT (BPW_GRANT_TRIES) as soon as `plan grant` arms it
+          "plan grant",
+          # four that reach hw_apply(HW_TX): the drive probe (APC 0x30, ~3 s), `hw apply tx` (5 s), and the two SCT
+          # instruments whose `pa` argument keys (taken whole: the FH clear is harmless on their listen-only form, a
+          # missed key is not)
+          "rf txprobe", "hw apply tx", "hw txlisten", "hw ambecap",
+          # the range test's request keys this radio AND makes every answering radio key twice (its report and its
+          # echo, on its own, with no harness command), so both need the guard. Bare `ctl echo` (the report) and
+          # `ctl echo replies ...` (a RAM override) only read / set.
+          "ctl echo go", "ctl echo replay")
+READ_ONLY = ("ctl ping show",)   # a keying prefix whose subcommand only READS
+
+
+def keys_pa(cmd):
+    """True when a console command keys the PA (prefix match on whole words, so `ptt pwr` counts and `pttx` does not)."""
+    c = " ".join(cmd.lower().split())
+    if any(c == r or c.startswith(r + " ") for r in READ_ONLY): return False
+    return any(c == k or c.startswith(k + " ") for k in KEYING)
+
+
+def fh_keep_ok(reads):
+    """fh=keep's whole decision, pure (host-tested by --selftest): reads = {serial: (`hop` reply, `plan` reply)}.
+    -> (ok, {serial: (N or None, digest or None)}). ok only when EVERY radio is armed (N > 0), every digest was read, and all
+    of them agree. An unreadable reply is a refusal, never a pass (R-C5)."""
+    import re
+    st = {}
+    for sid, (hop, plan) in reads.items():
+        hm = re.search(r"hop\s+(?:RANGE|LIST)\s+N=(\d+)", hop or "")
+        dm = re.search(r"digest=([0-9a-f]+)", plan or "")
+        st[sid] = (int(hm.group(1)) if hm else None, dm.group(1) if dm else None)
+    ok = (len(st) >= 2 and all(n and d for n, d in st.values()) and len(set(st.values())) == 1)
+    return ok, st
+
+
+def run(ctx, args):
+    import benchctl as B
+    import benchlib as BL
+
+    who  = args.get("who", "rx")
+    cmd  = args.get("cmd", "")
+    secs = max(5, min(B.PA_INTERLOCK_S, int(args.get("secs", "60"))))   # the interlock, not a literal 300 (R-B2)
+    gap  = max(2, min(60,  int(args.get("gap",  "8"))))
+    if not cmd:
+        ctx.log("con: nothing to send — pass cmd=\"<console command>\"")
+        return 1
+    sid = BL.tx_id() if who == "tx" else BL.rx_id()
+
+    # Several commands, one session: cmd="a ; b ; c" runs them in order back to back. A sequence that must happen
+    # inside a firmware window cannot be split across runs: the menu closes after MENU_EXIT_MS (15 s) without a key,
+    # and one `con` run costs ~30 s, so `keys press GREEN` then `keys press DOWN` in two runs presses DOWN on a closed
+    # menu (and steps the channel). Each reply is headed by its command so the artifact still reads command by
+    # command. Warning: `keys press GREEN` on a confirm-gated item ARMS it and a second GREEN RUNS it; some of those
+    # transmit, so navigate on purpose.
+    cmds = [c.strip() for c in cmd.split(" ; ") if c.strip()]
+    if args.get("reboot", "0") == "1":
+        import _common as C
+        ctx.log("con: rebooting %s first (reboot=1)" % sid)
+        C.reboot(sid, ctx)
+    ctx.log("con: %s <- %s  (read %ds, idle gap %ds)" % (sid, " ; ".join("`%s`" % c for c in cmds), secs, gap))
+    if any(keys_pa(c) for c in cmds) and args.get("fh", "") == "keep":
+        reads = {s_: (B.mon(s_, "hop", read_secs=10) or "", B.mon(s_, "plan", read_secs=10) or "")
+                 for s_ in (BL.tx_id(), BL.rx_id())}
+        ok, st = fh_keep_ok(reads)
+        ctx.log("  con fh=keep: %s" % "  ".join("%s hop N=%s plan %s" % (k, v[0], v[1]) for k, v in sorted(st.items())))
+        if not ok:
+            ctx.log("  ⛔ con: refusing a KEYING command with fh=keep — both radios must be hopping the SAME plan")
+            return 1
+        ctx.log("  con fh=keep: both armed on one plan — keying on the stored hopping channel, nothing cleared")
+    elif any(keys_pa(c) for c in cmds):
+        from mon_client import Mon
+        for who_, s_ in (("tx", BL.tx_id()), ("rx", BL.rx_id())):
+            if not B.fh_clear_home(Mon(B.resolve(s_)), ctx.log, "con-key " + who_, s_):
+                ctx.log("  ⛔ con: refusing a KEYING command — FH would not clear on %s" % s_)
+                return 1
+    path, out = capture(ctx, sid, cmds, secs, gap, "con_%s.txt" % who)
+    ctx.log("  wrote %d bytes -> %s" % (len(out), path))
+    if not out:
+        ctx.log("  ⚠ EMPTY. The radio answered nothing in the window. That is an ABSENT reading, not a")
+        ctx.log("    zero: the console may be busy (a listen holds it), or the command produced no output.")
+        return 1
+    return 0
+
+
+def capture(ctx, sid, cmds, secs, gap, name, _mon=None):
+    """THE ONE long-reply capture: each command's WHOLE reply, headed `=== <cmd>` when there are several, written to
+    <run>/<name>. Returns (path, text). Used by `con` and by flash's boot-event check (one implementation, R-S5)."""
+    if _mon is None:
+        import benchctl as B
+        _mon = B.mon
+    out = ""
+    for c in cmds:
+        r = _mon(sid, c, read_secs=secs, idle_gap=float(gap)) or ""
+        out += (("=== %s\n" % c) + r + ("" if r.endswith("\n") else "\n")) if len(cmds) > 1 else r
+    path = ctx.artifact(name)
+    with open(path, "w") as f:
+        f.write(out)
+    return path, out
+
+
+def _selftest():
+    """keys_pa() must catch every keying form we use and nothing that only READS."""
+    yes = ["dmr2 tx 3", "dmr2 tx d2", "ptt sim 500", "ptt", "rf keydown", "ctl send 4", "ctl ping", "pb advert",
+           "aestx", "txpwr check", "rtc sync req", "  DMR2   TX  3 ",
+           "plan push", "plan advert", "call to 2", "call end", "pair auto", "dmr2 ber d11", "keys press GREEN", "hop tx 5",
+           "hw atx 440000 2", "rf tx 440000",
+           "rf txprobe 440000", "hw apply tx", "hw txlisten 3 2 1", "hw ambecap 4 1",
+           "ctl echo go", "ctl echo replay 2"]
+    no = ["dmr2 stat", "dmr2 rx", "hop", "id", "sct tape dump 0 3000", "ctl ping show", "pttx", "txpwr", "rtc sync",
+          "plan show", "plan", "call", "pair", "keys", "hop txt",
+          "hw mode analog", "rf txs", "rf tape on", "hw apply rx", "hw applyx",   # the read-only neighbours
+          "ctl echo", "ctl echo replies off", "ctl echo golf"]
+    bad = [c for c in yes if not keys_pa(c)] + [c for c in no if keys_pa(c)]
+    # fh=keep: armed on one plan passes; one radio not hopping, two plans, an unread reply, a lone radio all refuse
+    H = "hop RANGE N=3520 burst=on\n"; P = "plan: stored  digest=9f31c2aa77\n"
+    for name, reads, want in (
+            ("both armed, one plan",      {"a": (H, P), "b": (H, P)}, True),
+            ("LIST plan, one plan",       {"a": ("hop LIST N=6\n", P), "b": ("hop LIST N=6\n", P)}, True),
+            ("one radio not hopping",     {"a": (H, P), "b": ("hop RANGE N=0\n", P)}, False),
+            ("NEITHER radio hopping (they agree, on nothing)", {"a": ("hop RANGE N=0\n", P), "b": ("hop RANGE N=0\n", P)}, False),
+            ("two different plans",       {"a": (H, P), "b": (H, "plan: stored  digest=00aa11bb22\n")}, False),
+            ("different sizes, one digest", {"a": (H, P), "b": ("hop RANGE N=6\n", P)}, False),
+            ("a hop reply unread",        {"a": (H, P), "b": ("", P)}, False),
+            ("a plan reply unread",       {"a": (H, P), "b": (H, "")}, False),
+            ("one radio only",            {"a": (H, P)}, False)):
+        if fh_keep_ok(reads)[0] is not want:
+            bad.append("fh_keep_ok(%s) should be %s" % (name, want))
+    print("con selftest:", "PASSED" if not bad else "FAILED %s" % bad)
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    sys.exit(_selftest() if "--selftest" in sys.argv else 0)

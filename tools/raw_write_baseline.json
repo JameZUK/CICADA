@@ -1,0 +1,8 @@
+{
+ "arm_table.inc.c": 5,
+ "misc_cmds.inc.c": 5,
+ "mode_dmr.inc.c": 6,
+ "tx_sched.inc.c": 1,
+ "voice.inc.c": 6,
+ "voice_paths.inc.c": 9
+}

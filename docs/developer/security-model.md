@@ -1,0 +1,125 @@
+# Security model
+
+This page says what CICADA is designed to resist, how, and — just as important — what it does not protect. Read it
+before relying on any of it, and read the last line first: **the cryptography has not been independently audited.**
+
+> CICADA is an educational project. Its encryption and frequency hopping are prohibited or restricted on amateur
+> bands; see [DISCLAIMER.md](../../DISCLAIMER.md) and [legal-and-safety.md](../legal-and-safety.md). Every figure on
+> this page was measured on a bench, into dummy loads and attenuators.
+
+## The idea in one paragraph
+
+Two radios share a secret 32-byte **root** from pairing. From the root, the channel and the time, each radio derives,
+without exchanging anything, both the **AES-256 key** for an over and the **frequency** it is on. The hop schedule is
+never signalled, negotiated or beaconed. A receiver without the root gets neither the key nor the channel it would
+need to attack the key. Stock D878 firmware already has AES, but with a static key typed into the codeplug and a fixed
+channel, so one captured key opens every call; CICADA's key moves with time and its channel moves with the key.
+
+## Who it is designed against
+
+| Adversary | Can | Design response |
+|---|---|---|
+| A passive listener with a DMR scanner or an SDR | receive and record any channel | voice encrypted; channel hops on a schedule only the paired radios can compute |
+| A follower jammer or tracker | listen, then retune to follow | the next channel is a keyed function of time; predicting it is recovering the key |
+| A barrage jammer | transmit across many channels | must cover the whole hop set; its power per channel falls with the number of channels |
+| An active attacker with a radio | transmit, replay, inject control messages, attempt to pair | control messages authenticated and replay-checked; pairing is a password-authenticated exchange with a guess limit |
+| Someone holding one of the radios | everything | **not defended** — see [Limits](#limits) |
+
+## Hard to find
+
+- **No channel to park on.** The hop index is `HMAC-SHA256(channel key, "AESFH/hop/v1" ‖ time slot ‖ dwell counter
+  ‖ channel)` mod N, a function of absolute time. Nothing about it is transmitted: there is no control channel to
+  monitor, no sync burst to lock onto, no beacon to follow. See [protocols/slow-fh.md](protocols/slow-fh.md).
+- **No gap to chase.** A retune inside a call measured 123 µs on hardware, well inside DMR's guard time. Each channel
+  carries an ordinary, standards-shaped DMR burst, so nothing stands out to a scanner.
+- **Wide hop sets.** A plan holds up to eight frequency ranges, and can span both bands. On the bench, one plan
+  covered all of 400–480 MHz (2000 × 40 kHz) and 136–174 MHz (1520 × 25 kHz).
+- **Burst hopping.** On an encrypted call the channel can change on every 60 ms TDMA burst instead of every 8 s dwell.
+  See [protocols/burst-fh.md](protocols/burst-fh.md).
+- **Each channel is its own net.** The schedule is keyed by the channel's frequency and colour code, so radios on
+  different channels hop independent sequences even over the same plan.
+
+## Hard to jam
+
+- A **follower jammer** must know where the signal goes before it gets there. That is equivalent to knowing the key.
+- A **barrage jammer** must cover every channel in the set at once; spreading one transmitter over N channels divides
+  the power it puts on any one of them by N. The hop set is a setting, so N is the operator's choice.
+- **Nothing to spoof.** A scheme that signals its hop pattern or follows a beacon gives an attacker a target: corrupt
+  the sync and the link drops without out-powering it. CICADA's schedule depends only on the shared clock and key.
+
+## Hard to decrypt
+
+- **AES-256 in CTR mode** over the compressed voice bits, between the vocoder and the modulator, so the emission is
+  the same width and shape as a clear DMR call.
+- **A key per over, per superframe and per channel.** The over's key material is
+  `HKDF-SHA256(channel key, salt = time slot ‖ IV)`, re-derived every 360 ms superframe from that superframe's IV.
+  The channel key is `HKDF-SHA256(root, channel identity)`, so a radio on another channel can neither follow nor
+  decrypt a net it shares the root with.
+- **The key moves with time.** The time slot is 30 s; an over keys from the slot it starts in.
+- **No keystream reuse.** Each over's first IV comes from a per-radio counter that is stored before use and survives
+  reboots and power loss, so an IV is never issued twice. The IV space is split in two by a role bit that pairing
+  assigns, so the two paired radios can never draw the same IV. A radio that has no role, or cannot record its
+  counter, refuses to transmit encrypted.
+- **Key material never crosses the air.** Pairing uses SPAKE2 with a six-digit code. A passive observer cannot
+  recover the key; an active attacker gets one guess per attempt, five attempts per window, then a five-minute
+  lockout.
+
+The details are in [protocols/voice-encryption.md](protocols/voice-encryption.md) and
+[protocols/pairing.md](protocols/pairing.md).
+
+## The control channel
+
+Presence, names, time sync, Radio Check, the range test, hop-plan sharing and calls ride an authenticated control
+channel (see [protocols/control-messages.md](protocols/control-messages.md)):
+
+- every message carries an 8-byte truncated AES-256-CMAC under a per-type key derived from the channel key;
+- every message carries a counter tied to the clock; a receiver refuses anything not newer than the last it accepted
+  from that sender, and anything minted more than 2 h from its own clock, so a replay is refused even after a reboot
+  (time requests are the one exception, answered at a limited rate, so a radio with a wrong clock can get its time
+  back);
+- radios identify themselves by a pseudonym that changes every epoch, not a fixed ID;
+- names and call set-up are encrypted, and so are time-sync messages whenever the sender can (a radio that has lost
+  its clock asks in the clear, still authenticated); presence, Radio Check and the range test are authenticated but
+  not encrypted (they carry counts and signal levels).
+
+## Limits
+
+These are not oversights to be discovered; they are what the design does not do.
+
+- **No authentication on voice.** There is no room for a tag in a DMR voice frame. CTR is malleable: flipping a
+  ciphertext bit flips the same plaintext bit. An attacker on the right channel at the right moment can damage
+  audio, and a burst replayed within the same over decrypts again. A recording replayed later usually lands on the
+  wrong channel, but only by chance — that is not a cryptographic guarantee.
+- **Metadata is visible.** The DMR headers carry source and destination IDs, the colour code and the fact that the
+  call is encrypted, as standard DMR does. Timing, signal strength and direction can be observed. A wideband receiver
+  can capture a whole hop set at once.
+- **Burst hopping returns to its rendezvous.** A quarter of a burst-hopping call's airtime sits on the slow-hopping
+  channel so a receiver can rejoin; an observer sees that share on one channel per dwell.
+- **Two transmitters per key.** The IV space has two halves, one per paired radio. A net with more than two
+  transmitting radios on one channel key is outside what the design proves.
+- **No forward secrecy.** Anyone who later obtains the root can decrypt recorded calls whose times they know.
+- **A captured radio is a lost key.** There is no secure element. The root is stored on the NAND only sealed (AES-256
+  + CMAC) under a key held in the MCU's internal flash and bound to its unique ID, so the NAND alone opens nothing.
+  But the USB console is not authenticated and can read any memory, and the firmware is unsigned: anyone holding the
+  radio and a cable can read its keys or flash other firmware. Treat a lost radio as a compromised root and pair the
+  others again.
+- **Time is a dependency.** Hopping and the rotating key need the radios' clocks to agree. Time-sync messages are
+  authenticated, so an attacker cannot set a clock, but jamming them for long enough lets the clocks drift apart
+  (on the bench, about 45–50 ppm: 2.8 s in 16 h without sync, which cost a third of every dwell). A radio whose
+  clock was never set refuses to key encrypted.
+- **A six-digit code is a small secret.** Each pairing frame carries an 8-bit session byte derived from the code, so
+  a listener narrows the code to about 3,900 candidates, and an active attacker's five guesses per window succeed
+  about 1 time in 780 ([protocols/pairing.md](protocols/pairing.md#the-rules-that-make-a-six-digit-code-safe)). Pair
+  out of anyone else's range, and close the window when done.
+- **Implementation limits.** The AES implementation is table-based and not constant-time (the Cortex-M4 here has no
+  data cache). SPAKE2 is a SPAKE2-style construction on edwards25519 using RFC 9382's constants, verified by
+  round-trip and negative tests; it is not interoperable with RFC 9382 test vectors. The pairing channel is public and
+  fixed by the operators; it gives the radios a place to meet, not secrecy.
+- **It does not interoperate with stock encryption.** A stock radio demodulates CICADA's bursts and recovers noise.
+- **It has not been reviewed.** The primitives pass published test vectors and the protocols have host tests with
+  fault injection, but **no one outside the project has audited any of it.** Do not rely on it to protect anything
+  that matters.
+
+## Reporting a weakness
+
+See [SECURITY.md](../../SECURITY.md).

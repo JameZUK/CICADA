@@ -1,0 +1,51 @@
+# Build the firmware and run every check on each push and pull request: the crypto library's known-answer tests, then
+# the firmware image with every build gate and host test (`make -k` reports every failure, not only the first).
+# Gates whose reference is not distributed (the stock firmware image, stock captures) print
+# "SKIPPED — needs the stock image (not distributed)" here and pass; they run in the maintainer's tree.
+#
+# It runs in an Arch Linux container, not on the runner image itself, because the firmware needs arm-none-eabi-gcc 16
+# or newer: the image fills 99.6 % of flash and GCC 14 (what Debian and Ubuntu ship) overflows it by 212 bytes. The
+# release was built and bench-tested with GCC 16.2, which is what this container installs. The package list is
+# complete for a bare image: zstd for the settings-store corpus, git for the history the build stamp and the README
+# freshness gate read.
+name: build
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    timeout-minutes: 300
+    steps:
+      - name: Install the toolchain
+        run: |
+          pacman -Syu --noconfirm --needed make gcc git arm-none-eabi-gcc arm-none-eabi-binutils arm-none-eabi-newlib \
+            python python-numpy python-pillow zstd
+          arm-none-eabi-gcc --version | head -1
+
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0          # the build stamp and the README freshness gate read the commit history
+
+      - name: Trust the checkout
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"   # the container runs as root over a runner-owned tree
+
+      - name: crypto-core (host build and known-answer tests)
+        run: make -C crypto-core
+
+      - name: firmware image, build gates and host tests
+        run: make -C firmware/monitor -k
+
+      - name: Upload the firmware image
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: monitor
+          path: firmware/monitor/monitor.bin
+          if-no-files-found: error

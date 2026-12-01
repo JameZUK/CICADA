@@ -1,0 +1,17 @@
+{
+  "_comment": [
+    "Knobs that are SETTABLE but consume nowhere \u2014 the console reports success and the radio does nothing.",
+    "This is a RATCHET, like raw_write_baseline.json: the list may SHRINK, never grow. Adding a knob",
+    "without a consumer fails the build; fixing one means deleting its entry here.",
+    "Almost all were orphaned by the TX/RX architecture retirement, which deleted the consuming code and",
+    "left the knob, its console command and its diagnostic print in place.",
+    "\u26a0 These are OPEN DEFECTS, not accepted behaviour. Several name capabilities with BENCH EVIDENCE",
+    "behind them (micrearm, txguard, txidle, txhdrn) \u2014 deleting the knob would erase the trail, so the",
+    "decision to restore or remove is the operator's.",
+    "2026-09-04 (2): the gate had a FALSE POSITIVE \u2014 its `^static` declaration filter also skipped ONE-LINE static FUNCTION definitions, so the LIVE g_rf_calmode (consumed by at1846s_vco_cal at rf.inc.c:1694) was reported inert. Fixed: a static line containing `{` is a definition, not a declaration. Count 49 -> 48.",
+    "2026-09-04 (3): 38 plain inert knobs REMOVED (console arm + declaration), each COMPILE-VERIFIED and auto-reverted on failure. What remains is the 6 kept for their bench evidence plus a few that cannot be removed in isolation \u2014 see notes.",
+    "2026-09-04 (4): the last 7 inert knobs REMOVED. Evidence, not inference: in 1368 lab runs txidle/txhdrn/txhdrlate/slotms were NEVER commanded, micrearm last on 2026-08-21 and txguard on 2026-08-23 \u2014 both before the 2026-08-30 retirement that orphaned them. txguard/txhdrn's capabilities are unconditional in the clean driver; txhdrlate/drain defaulted OFF. micrearm and txidle were real regressions, dropped on the operator's call; the implementations are in git and archived if the symptoms ever return."
+  ],
+  "inert": [],
+  "notes": {}
+}

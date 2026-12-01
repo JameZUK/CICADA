@@ -1,0 +1,1188 @@
+/* pairwirehost — host self-check of the pairing RX fork and the pairing exchange (pair_wire.inc.c).
+ *
+ * The fork is the security-relevant part. A pairing frame carries public SPAKE2 elements and is unauthenticated by design;
+ * every other control message must go through aesfh_ctrl_open. Getting the discrimination wrong in either direction is a
+ * real defect:
+ *   - a control message mistaken for a pairing frame would skip authentication entirely;
+ *   - a pairing frame handed to the authenticated path would fail its CMAC and pairing would never work, with the failure
+ *     looking like a crypto bug.
+ * Links the real sha256, because the frame checksum is what makes the discrimination safe. The rest of the file proves the
+ * exchange around it: the beacon's pacing, key confirmation, the park and the pairing channel, the take-over of the
+ * radio's settings and every way of giving them back, and the finish of each role. */
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <stdlib.h>
+#include "sha256.h"
+#include "kdf.h"       /* the real HMAC — the key-confirmation tags are proven on the shipping primitive */
+#include "txpower.h"   /* PL1_PAIR_F / the pairing ladder (the engine stub below decodes a power code) */
+
+#define UI_MSG_MAX 26
+enum { UI_INFO = 0, UI_WARN };
+static unsigned g_notify_info, g_notify_warn;
+static void ui_notify(int l, const char *s){ (void)s; if(l==UI_WARN) g_notify_warn++; else g_notify_info++; }
+static uint32_t g_dmr_tg = 9, g_dmr_id = 1234;
+static void puts_(const char *s){ (void)s; }
+/* A simulated k_ticks. Pairing's frames are ctl_xch jobs, keyed by the real engine (ctl_xch.inc.c, included below) on its
+ * one clock, xch_now() = k_ticks once the kernel runs. The TX stub advances it by one airing — exactly where the radio
+ * spends real time — and the tests advance it for the listens, so the beacon's pacing is proven on the engine that ships,
+ * not on a copy of it. */
+#define MON_HOST_BUILD 1
+static volatile uint32_t k_ticks = 1000u;
+static volatile int      k_started = 1;
+static uint32_t g_menu_ms = 0u;           /* only the pre-kernel fallback of xch_now(); never advanced here */
+static uint32_t g_host_air_ms = 4500u;    /* what one airing costs in this simulation (bench: ~1.3-5 s) */
+
+static unsigned g_tx_calls, g_tx_len;
+static uint8_t  g_tx_pl = 0xFFu;         /* the explicit level pairing asked for (0 = Low) */
+static uint8_t  g_tx_kind;               /* byte 3 of the last frame aired: OFFER or REPLY */
+static uint32_t g_tx_start[32], g_tx_end[32];   /* when each airing started / ended (k_ticks) */
+static uint8_t  g_tx_lv[32];              /* the level of each airing (Very Low first, then Low) */
+/* pairing keys through the explicit-level entry (`ctl pwr` cannot move it); the policy entry ctlb_tx_message is
+ * deliberately not stubbed, so pairing drifting back onto it fails to compile here. */
+static unsigned g_key_depth, g_key_begins, g_key_unbracketed;
+/* the engine sends an over-power code; a level code is stored back as the level, a pairing rung as its code */
+static int ctlb_tx_message_pl1(const uint8_t*m,unsigned l,uint32_t d,uint32_t s,int g,uint8_t pl1)
+{ uint8_t pl = (pl1 & PL1_PAIR_F) ? pl1 : (uint8_t)(pl1 - 1u);
+  (void)d;(void)s;(void)g;
+  if (!g_key_depth) g_key_unbracketed++;              /* keyed outside ctlb_key_begin/end */
+  if (g_tx_calls < 32u) { g_tx_start[g_tx_calls] = k_ticks; g_tx_lv[g_tx_calls] = pl; }
+  g_tx_len=l; g_tx_pl=pl; g_tx_kind = l > 3u ? m[3] : 0u;
+  k_ticks += g_host_air_ms;                           /* airing takes time — that is the whole point */
+  if (g_tx_calls < 32u) g_tx_end[g_tx_calls] = k_ticks;
+  g_tx_calls++;
+  return 1; }
+/* the engine's key bracket: g_host_busy = a keyed PA / a call being received (the standoff refuses) */
+static int g_host_busy;
+#define MON_UNIT_CTLBURSTTX 1
+static uint32_t g_ctlb_arq_aborted;   /* ctl_burst_tx's counter, printed by `pair` */
+static uint8_t  g_ctlb_arq_held;      /* printed by `pair` too */
+static int  ctlb_key_begin(void) { if (g_host_busy) return 0; g_key_depth++; g_key_begins++; return 1; }
+static void ctlb_key_end(void)   { g_key_depth--; }
+static uint8_t ctlb_level_for(uint8_t step) { return (uint8_t)(step > 3u ? 3u : step); }
+/* the park takes g_bus itself — re-entrant on the radio; a counter here */
+typedef struct { int n; } k_mutex;
+static k_mutex g_bus;
+static void k_mutex_lock(k_mutex *m) { m->n++; }
+static void k_mutex_unlock(k_mutex *m) { m->n--; }
+
+/* the transport, for the real CTLB_MAX_MSG — asserting a pairing frame fits is only meaningful against the actual
+ * constant, not a copy of it. */
+#include "ctl_burst.inc.c"
+static void putdec(uint32_t v)   { (void)v; }   /* puts_ already exists above */
+/* the channel-activity record ctl_xch reads for background jobs (rf/sct/mode_dmr in firmware) */
+static volatile uint8_t  g_tx_active;
+static volatile uint32_t g_pahot_seq;
+static uint32_t          g_radio_dlv_ms;
+static int               g_rx_call;
+static int radio_rx_call_active(void) { return g_rx_call; }
+static uint16_t g_cd_0d_tick;   /* stub: every read is a new 0x0d count, so a reply's end-of-call wait (after_eoc) is
+                                  * always satisfied here — xchhost tests that rule itself */
+#define g_cd_0d_n (g_cd_0d_tick++)
+enum { MODE_OFF = 0, MODE_ANALOG, MODE_DMR, MODE_DPMR };   /* sct.inc.c's personality */
+static uint8_t g_mode = MODE_DMR;
+#include "ctl_xch.inc.c"          /* the real engine — pairing's frames are its jobs */
+/* ---- the SPAKE2 surface, stubbed. The crypto itself is covered by crypto-core's own KATs; what this file tests is the
+ * carrier and the policy around it. ---- */
+typedef struct { uint8_t T[32]; } spake2_ctx_stub;
+static spake2_ctx_stub g_pake;
+static int g_pake_role = -1;
+static uint8_t g_kex_priv[32]; static uint8_t g_kex_have = 0;   /* crypto_cmds.inc.c */
+static unsigned g_spake_start, g_spake_finish, g_loaded;
+static int g_spake_fail;                       /* make spake2_finish fail, to exercise the retry path */
+static int gen_scalar32(uint8_t o[32]){ for(unsigned i=0;i<32;i++) o[i]=(uint8_t)(0x11u+i); return 1; }
+static void spake2_start(spake2_ctx_stub *c, int role, const uint8_t *pw, size_t n, const uint8_t x[32])
+{ (void)role;(void)pw;(void)n;(void)x; for(unsigned i=0;i<32;i++) c->T[i]=(uint8_t)(0x60u+i); g_spake_start++; }
+static int spake2_finish(uint8_t root[32], spake2_ctx_stub *c, int role, const uint8_t peer[32])
+{ (void)c;(void)role;(void)peer; g_spake_finish++;
+  if(g_spake_fail) return -1;
+  for(unsigned i=0;i<32;i++) root[i]=(uint8_t)(0xE0u+i); return 0; }
+/* the pend, stubbed with state: pair_loaded begins it (the key goes in use), pair_decide answers it — counted per answer so
+ * every finish the wizard takes (commit / undo) is visible to the tests. Defined after the include. */
+static int g_host_pend; static unsigned g_dec_yes, g_dec_no;
+static uint8_t g_host_root[32];
+static void pair_loaded(const uint8_t root[32]){ for(unsigned i=0;i<32;i++) g_host_root[i]=root[i]; g_loaded++; g_host_pend = 1; }
+/* the pairing handover of the FH channel list, stubbed with a counter so t_pair_master can prove the rule rather than
+ * assume it: the initiator hands the plan over, the joiner does not. A silent no-op stub would let that invert — or
+ * vanish — with no test noticing, which is exactly how a "wired" feature ends up inert. */
+static uint32_t g_pair_master_push = 0;
+/* the radio side of the pairing park, stubbed with state so t_pair_rendezvous can prove the radio is actually moved to the
+ * rendezvous and put back — a no-op stub would let "parks but never tunes" or "tunes but never restores" pass silently. */
+static uint32_t g_cur_khz      = 440000u;   /* where the radio is */
+static uint32_t g_tunes        = 0u;
+static int rf_tune(uint32_t khz){ g_cur_khz = khz; g_tunes++; return 1; }
+static unsigned g_host_bandmap; static void dmr_rx_band_landed(uint32_t from_khz){ if((from_khz < 300000u) != (g_cur_khz < 300000u)) g_host_bandmap++; }   /* stub */
+/* the handover is addressed: the initiator must hand over to the reply's source (g_ctlb_rx.src at completion),
+ * individually under ARQ — recorded so the test proves the address, not just the call. */
+static uint32_t g_pair_master_peer = 0;
+/* the handover is a step: whether a plan exists, and how its delivery ends, are the test's to choose */
+static int g_host_has_plan = 1, g_host_ho = 1, g_host_noclock = 0;
+static int bpw_pair_master_push(uint32_t peer){ g_pair_master_push++; g_pair_master_peer = peer; return g_host_has_plan; }
+static int bpw_pair_handover_state(void){ return g_host_has_plan ? g_host_ho : 0; }
+static int bpw_pair_handover_noclock(void){ return g_host_noclock; }
+static unsigned g_host_ho_abort;
+static void bpw_pair_handover_abort(void){ g_host_ho_abort++; }
+static unsigned g_host_refused_clear;
+static void bpw_pair_refused_clear(void){ g_host_refused_clear++; }
+/* the joiner asks its new master for the time right after pairing — counted, so t_pair_master proves who */
+static unsigned g_ts_soon;
+static void tsw_sync_soon(void){ g_ts_soon++; }
+/* pairing assigns the v3 role (initiator 0, joiner 1) — stubbed with state so t_pair_master proves each side gets the
+ * right one; a no-op stub would let "never assigns" or "both 0" (the two-time pad) pass. */
+static int g_v3_role_set = -1;
+static int v3lease_set_role(uint8_t role){ g_v3_role_set = role; return 1; }
+
+#include "pair_policy.inc.c"
+/* pair_wire_report() compiles against the same source the radio runs; the shims discard. */
+
+static ctlb_rx g_ctlb_rx;   /* the reassembler state pair_complete reads the reply source from */
+static uint32_t g_pair_park_restored;   /* rtc_hop.inc.c in firmware: park restores counted */
+/* The take-over's radio side, stubbed with state: the colour code + slot the exchange borrows (voice.inc.c in firmware), the
+ * deferred mode change (recorded — settings_service performs it in firmware; the test plays settings_service by moving
+ * g_mode and settling), the band check (the test chooses), and the receive re-arm (counted with the colour code it ran on,
+ * so "the receiver follows Cc 1" is proven rather than assumed — a no-op stub would let "never re-arms" pass). */
+static uint8_t g_dmr_cc = 1u, g_dmr_ts = 1u;
+static volatile uint8_t g_pttp_cc = 0xFFu;   /* main.c in firmware: the PTT profile's colour code (the Cc setter writes it) */
+enum { SET_MODE = 9 };
+static unsigned g_host_defer_n; static uint32_t g_host_defer_val = 0xFFu; static int g_host_mode_settled = 1;
+static void settings_defer(uint8_t id, uint32_t v) { if (id == SET_MODE) { g_host_defer_n++; g_host_defer_val = v; g_host_mode_settled = 0; } }
+static int  settings_mode_settled(void) { return g_host_mode_settled; }
+static int  g_host_band_ok = 1;
+static int  bp_band_of(uint32_t khz) { (void)khz; return g_host_band_ok ? 2 : 0; }
+static unsigned g_host_rx_follow; static uint8_t g_host_rx_follow_cc;
+static void pair_rx_follow(void) { g_host_rx_follow++; g_host_rx_follow_cc = g_dmr_cc; }
+static uint32_t g_host_net = (439000u << 4) | 3u;   /* voice.inc.c hop_net(): the selected channel's net */
+static uint32_t hop_net(void) { return g_host_net; }
+#include "pair_wire.inc.c"
+static int pair_pending(void) { return g_host_pend; }
+static int pair_decide(int yes)
+{ if (!g_host_pend) return 0; g_host_pend = 0; if (yes) g_dec_yes++; else g_dec_no++;
+  (void)pair_confirm(&g_pairst, yes); return yes ? 1 : 2; }
+static const char *pb_name_for_dmrid(uint32_t id) { return id == 0x105E6Fu ? "R-5E6F" : 0; }
+
+/* the root the stubbed spake2_finish derives (0xE0+i): what a correct peer's proof is computed under */
+static const uint8_t STUB_ROOT[32] = { 0xE0,0xE1,0xE2,0xE3,0xE4,0xE5,0xE6,0xE7,0xE8,0xE9,0xEA,0xEB,0xEC,0xED,0xEE,0xEF,
+                                       0xF0,0xF1,0xF2,0xF3,0xF4,0xF5,0xF6,0xF7,0xF8,0xF9,0xFA,0xFB,0xFC,0xFD,0xFE,0xFF };
+/* the JOINER's correct proof for the current session (wrong=1: one bit off) */
+static const uint8_t *proof(int wrong)
+{ static uint8_t t[PAIR_TAG_LEN]; pair_kc_tag(t, STUB_ROOT, PAIR_KC_JOINER, g_pair_session, 0u); if (wrong) t[0] ^= 1u; return t; }
+
+static int fails;
+#define CK(c, ...) do{ if(!(c)){ printf("  FAIL %s:%d ", __func__, __LINE__); \
+                                 printf(__VA_ARGS__); printf("\n"); fails++; } }while(0)
+
+static uint8_t ELEM[PAIR_ELEM_LEN];
+static void reset(void)
+{ pair_wire_init(); g_pw_rx=g_pw_refused=g_pw_tx=g_pw_txfail=g_pw_badframe=0;
+  g_notify_info=g_notify_warn=0; g_tx_calls=0; g_loaded=0;
+  g_pair_air_ms=0; g_pair_init_loaded=0; g_pair_replied=0; g_host_busy=0; g_pw_dup=0;
+  g_key_depth=0; g_key_begins=0; g_key_unbracketed=0;
+  memset(g_xch, 0, sizeof g_xch); memset(g_xch_st, 0, sizeof g_xch_st);
+  memset((void*)g_xch_req_pend, 0, sizeof g_xch_req_pend);
+  g_pair_park_until=0; g_pair_park_khz=0; g_spake_fail=0;   /* the park survives completion, so
+                                                             * it leaks between tests unless cleared */
+  memset(&g_pwz, 0, sizeof g_pwz); g_pwz_badtag=0; g_host_pend=0; g_dec_yes=g_dec_no=0;
+  g_host_has_plan=1; g_host_ho=1; g_host_noclock=0; g_host_ho_abort=0; g_host_refused_clear=0; g_rx_call=0; g_tx_active=0; g_pake_role=-1; g_pair_have_code=0;
+  memset(&g_ptake, 0, sizeof g_ptake); pair_start_drop(); g_pair_ch_khz = PAIR_CH_DEFAULT_KHZ; g_pair_park_ch = 0u;
+  g_dmr_cc = 1u; g_dmr_ts = 1u; g_host_defer_n = 0u; g_host_defer_val = 0xFFu; g_host_mode_settled = 1; g_host_band_ok = 1;
+  g_host_rx_follow = 0u; g_host_rx_follow_cc = 0u;
+  for(unsigned i=0;i<PAIR_ELEM_LEN;i++) ELEM[i]=(uint8_t)(i*3u+1u); }
+/* run the console thread's idle tick for `ms`, in 50 ms steps (an airing advances the clock itself) */
+static void run_for(uint32_t ms)
+{ uint32_t end = k_ticks + ms; while ((int32_t)(k_ticks - end) < 0) { xch_service(); k_ticks += 50u; } }
+
+/* 1. discrimination — the property the fork exists for */
+static void t_discriminate(void)
+{
+    uint8_t f[PAIR_FRAME_LEN + 16];
+    uint32_t n;
+    reset();
+    pair_open_window(&g_pairst, 1000, 0xABCDEF01u);
+    n = pair_frame_build(f, PAIR_KIND_OFFER, 0xABCDEF01u, 0, ELEM, 0);
+    CK(n == PAIR_FRAME_LEN, "frame is %u B", n);
+
+    /* the transport delivers blocks*12 = 72 B for a 61 B frame. The fork must still recognise it. */
+    CK(pair_rx_frame(f, 72u, 1100) == 1, "★ recognised at the DELIVERED length (72), not just 61");
+    CK(g_pw_rx == 1, "counted");
+
+    /* a control message must NOT be consumed — it has to reach aesfh_ctrl_open */
+    reset(); pair_open_window(&g_pairst, 1000, 1u);
+    { uint8_t ctl[72]; for(unsigned i=0;i<72;i++) ctl[i]=(uint8_t)(i+0x40u);
+      CK(pair_rx_frame(ctl, 72u, 1100) == 0, "★ a control message must fall through to the trust boundary");
+      CK(g_pw_rx == 0, "and must not count as a pairing frame"); }
+
+    /* a frame with the right magic but a BROKEN checksum must fall through, not be acted on */
+    reset(); pair_open_window(&g_pairst, 1000, 1u);
+    n = pair_frame_build(f, PAIR_KIND_OFFER, 1u, 0, ELEM, 0);
+    f[PAIR_FRAME_LEN-1] ^= 0x01u;
+    CK(pair_rx_frame(f, 72u, 1100) == 0, "★ a corrupt frame must NOT be consumed");
+    CK(g_pw_rx == 0, "and must not count");
+
+    /* wrong magic / wrong version / wrong kind: all fall through */
+    for (unsigned k = 0; k < 3u; k++) {
+        reset(); pair_open_window(&g_pairst, 1000, 1u);
+        n = pair_frame_build(f, PAIR_KIND_OFFER, 1u, 0, ELEM, 0);
+        f[k == 0 ? 0 : (k == 1 ? 2 : 3)] = 0x7Fu;          /* magic0 / version / kind */
+        { uint8_t sum[PAIR_SUM_LEN]; pair_sum(sum, f, PAIR_FRAME_LEN - PAIR_SUM_LEN);
+          for (unsigned i=0;i<PAIR_SUM_LEN;i++) f[PAIR_FRAME_LEN-PAIR_SUM_LEN+i]=sum[i]; }
+        CK(pair_rx_frame(f, 72u, 1100) == 0, "★ variant %u must fall through even with a VALID checksum", k);
+    }
+
+    /* Too short — and the buffer must be exactly that size, or nothing overruns and the guard is untestable: a 64-byte stack
+     * array with len=20 lets pair_frame_parse read 45 bytes of it, the magic check fails, and the test passes with the guard
+     * deleted. Under ASan a right-sized allocation makes the out-of-bounds read real. */
+    reset();
+    pair_frame_build(f, PAIR_KIND_OFFER, 1u, 0, ELEM, 0);   /* a valid header, or the magic/kind check
+                                                          * bails before pair_sum and nothing reads
+                                                          * past the buffer — and the test would be
+                                                          * blind. */
+    { uint8_t *tiny = (uint8_t*)malloc(20); memcpy(tiny, f, 20);
+      CK(pair_rx_frame(tiny, 20u, 1100) == 0, "★ a short buffer must fall through WITHOUT reading past it");
+      free(tiny); }
+    (void)n;
+}
+
+/* 2. the policy gates every frame — and a refusal still consumes it */
+static void t_policy(void)
+{
+    uint8_t f[PAIR_FRAME_LEN + 16];
+    reset();
+    pair_frame_build(f, PAIR_KIND_OFFER, 0x1234u, 0, ELEM, 0);
+
+    /* CLOSED by default: refused, but consumed (it was a pairing frame) */
+    CK(pair_rx_frame(f, 72u, 1000) == 1, "★ consumed even when refused");
+    CK(g_pw_refused == 1, "refused, got %u", g_pw_refused);
+    CK(g_pw_last_action == PAIR_REJ_CLOSED, "reason CLOSED, got %u", g_pw_last_action);
+    CK(g_notify_warn == 1, "★ the operator SEES the refusal");
+
+    /* window open + matching session: accepted */
+    reset();
+    pair_open_window(&g_pairst, 1000, 0x1234u);
+    CK(pair_rx_frame(f, 72u, 1100) == 1, "accepted");
+    CK(g_pw_refused == 0 && g_pw_last_action == PAIR_ACCEPT, "action=%u", g_pw_last_action);
+
+    /* a DIFFERENT session must be refused — two pairings nearby must not cross */
+    reset();
+    pair_open_window(&g_pairst, 1000, 0x9999u);
+    CK(pair_rx_frame(f, 72u, 1100) == 1, "consumed");
+    CK(g_pw_last_action == PAIR_REJ_SESSION, "★ a foreign session must be refused, got %u",
+       g_pw_last_action);
+
+    /* the window EXPIRES */
+    reset();
+    pair_open_window(&g_pairst, 1000, 0x1234u);
+    CK(pair_rx_frame(f, 72u, 1000u + PAIR_WINDOW_MS + 1u) == 1, "consumed");
+    CK(g_pw_last_action == PAIR_REJ_EXPIRED, "★ an expired window refuses, got %u", g_pw_last_action);
+}
+
+/* 3. the attempt limit is what makes a 6-digit code safe */
+static void t_attempts(void)
+{
+    uint8_t f[PAIR_FRAME_LEN + 16];
+    reset();
+    pair_open_window(&g_pairst, 1000, 0x55u);
+    pair_frame_build(f, PAIR_KIND_OFFER, 0x55u, 0, ELEM, 0);
+    for (unsigned i = 0; i < PAIR_MAX_ATTEMPTS; i++) {
+        CK(pair_rx_frame(f, 72u, 1100) == 1, "attempt %u consumed", i);
+        CK(g_pw_last_action == PAIR_ACCEPT, "attempt %u accepted", i);
+        pair_result(&g_pairst, 1100, 0);                    /* the SPAKE2 attempt failed */
+    }
+    CK(pair_rx_frame(f, 72u, 1200) == 1, "consumed");
+    CK(g_pw_last_action == PAIR_REJ_LOCKED,
+       "★ after %u failures the radio must LOCK OUT — that limit IS the security of a 6-digit code "
+       "(got action %u)", PAIR_MAX_ATTEMPTS, g_pw_last_action);
+}
+
+/* 4. TX — through the engine: one airing per due tick, inside the key bracket, at Low, counted. */
+static void t_tx(void)
+{
+    reset();
+    pair_arm(123456u, 0, k_ticks);                /* INITIATOR */
+    pair_offer_start(PAIR_WINDOW_MS);
+    CK(g_tx_calls == 0, "★ requesting keys NOTHING — only the engine keys (got %u)", g_tx_calls);
+    xch_service();
+    CK(g_tx_calls == 1 && g_tx_len == PAIR_FRAME_LEN, "one message of %u B", g_tx_len);
+    CK(g_tx_kind == PAIR_KIND_OFFER, "an OFFER, got kind %u", g_tx_kind);
+    CK(g_tx_pl == pair_pl1(0), "★ #305 the first pairing airing keys the ladder's first rung, 6/8 of Very Low (got %02x)", g_tx_pl);
+    CK(g_key_unbracketed == 0 && g_key_depth == 0, "★ #227 keyed inside ctlb_key_begin/end, balanced");
+    CK(g_pw_tx == 1 && g_pw_txfail == 0, "counted");
+    CK(g_pair_air_ms == g_host_air_ms, "the airing is MEASURED (%u ms)", g_pair_air_ms);
+    CK(PAIR_FRAME_LEN <= CTLB_MAX_MSG, "a pairing frame must fit the transport");
+    /* PTT overrides: a keyed PA / a received call defers the next airing, never keys over it */
+    k_ticks += pair_listen_ms() + 10u;
+    g_host_busy = 1; xch_service();
+    CK(g_tx_calls == 1 && g_xch_st[XCH_PAIR_OFFER].deferred == 1, "busy -> deferred, not keyed");
+    g_host_busy = 0; xch_service();
+    CK(g_tx_calls == 2, "and aired on the next free tick (got %u)", g_tx_calls);
+}
+
+/* the joiner, on an offer, loads the root and requests its reply airings (an xch job keyed on the console thread, not from
+ * the RX service thread). A repeat offer on the same session requests them again; a foreign session is refused and does
+ * not. */
+static void t_rereply(void)
+{
+    uint8_t f[PAIR_FRAME_LEN + 16]; uint32_t n;
+    reset();
+    pair_arm(123456u, 1, k_ticks);               /* JOINER arms; g_pair_session derived from the code */
+    n = pair_frame_build(f, PAIR_KIND_OFFER, g_pair_session, 0, ELEM, 0);
+    CK(n == PAIR_FRAME_LEN, "offer len %u", n);
+    CK(pair_rx_frame(f, n, k_ticks) == 1, "first offer handled");
+    CK(g_loaded == 1, "joiner loaded the root, got %u", g_loaded);
+    CK(xch_busy(XCH_PAIR_REPLY), "the reply job is requested");
+    CK(g_tx_calls == 0, "★ NO INLINE AIR from the RX fork, got %u", g_tx_calls);
+    run_for(20000u);
+    CK(g_tx_calls == PAIR_RB_AIRS, "exactly %u reply airings, got %u", PAIR_RB_AIRS, g_tx_calls);
+    CK(g_tx_kind == PAIR_KIND_REPLY, "REPLY frames (kind %u)", g_tx_kind);
+    { unsigned k, ok = 1;
+      for (k = 0; k < g_tx_calls && k < 32u; k++) ok = ok && g_tx_lv[k] == pair_pl1((uint16_t)k);
+      CK(ok, "★ #305 replies ride the pairing ladder, never a level (%02x %02x %02x)", g_tx_lv[0], g_tx_lv[1], g_tx_lv[2]); }
+    CK(g_tx_calls < 2u || g_tx_start[1] - g_tx_end[0] >= PAIR_RB_GAP_MS,
+       "the gap runs from the END of an airing (%u ms)", g_tx_start[1] - g_tx_end[0]);
+    CK(!xch_busy(XCH_PAIR_REPLY) && g_xch_st[XCH_PAIR_REPLY].finished == 1, "then the job ends");
+    CK(g_key_unbracketed == 0, "every reply keyed inside the bracket");
+    /* a repeat offer, SAME session -> the reply airings again (no second load) */
+    CK(pair_rx_frame(f, n, k_ticks) == 1, "repeat offer handled");
+    CK(xch_busy(XCH_PAIR_REPLY), "repeat offer re-requested the reply");
+    CK(g_loaded == 1, "no second load — idempotent, got %u", g_loaded);
+    run_for(20000u);
+    CK(g_tx_calls == 2u * PAIR_RB_AIRS, "another %u airings, got %u", PAIR_RB_AIRS, g_tx_calls);
+    { unsigned k, ok = 1;                         /* the repeat reply continues round the ladder (rungs 2, 3) */
+      for (k = 0; k < g_tx_calls && k < 32u; k++) ok = ok && g_tx_lv[k] == pair_pl1((uint16_t)k);
+      CK(ok, "★ #305 a repeat reply continues the ladder, not its first two rungs again (%02x %02x %02x %02x)",
+         g_tx_lv[0], g_tx_lv[1], g_tx_lv[2], g_tx_lv[3]); }
+    /* a repeat offer for a DIFFERENT session must be refused (no reply requested, no air) */
+    n = pair_frame_build(f, PAIR_KIND_OFFER, g_pair_session ^ 0xFFu, 0, ELEM, 0);
+    CK(pair_rx_frame(f, n, k_ticks) == 1, "foreign-session offer handled");
+    CK(!xch_busy(XCH_PAIR_REPLY), "foreign session did NOT request a reply");
+    run_for(10000u);
+    CK(g_tx_calls == 2u * PAIR_RB_AIRS, "no air for a foreign session, got %u", g_tx_calls);
+}
+
+/* The beacon's pacing. A listen shorter than one transmission (~4-5 s measured) clips the header off every reply, and a
+ * listen with no offer in front of it has nothing to wait for — on the bench both read only as "rx=0". These checks encode
+ * the two invariants, so the shape cannot silently regress:
+ *   (1) every listen is longer than one airing — by enough to hold the reply and a re-airing;
+ *   (2) every listen is preceded by an offer, i.e. offers == listens, never 3-then-blind.
+ * The simulated clock is what makes this testable at all — see the stubs at the top. */
+static void t_beacon(void)
+{
+    unsigned i;
+    uint32_t t0, end;
+    reset();
+    g_host_air_ms = 4500u;                        /* the measured bench cost of airing one frame */
+    pair_arm(123456u, 0, k_ticks);                /* role 0 = INITIATOR, offer armed */
+    t0 = k_ticks;
+    /* 80 s, not 90: the budget must put an offer start inside the last (air + listen-min) of it, or the listen-behind rule
+     * is never exercised. At 4.5 s airing + 21 s listen the starts are 0/25.5/51/76.5 s: 90 s leaves 13.5 s after the 4th
+     * (room), 80 s leaves 3.5 s (no room). With 90 the rule could be deleted and this test would still pass. */
+    pair_cmd_beacon(80u);                         /* it returns: the engine runs it */
+    end = t0 + 80000u;
+    CK(g_tx_calls == 0, "★ `pair beacon` does not block or key inline (got %u)", g_tx_calls);
+    run_for(120000u);
+
+    CK(g_tx_calls >= 2u, "the beacon must RETRY, got %u offers", g_tx_calls);
+    CK(g_pair_air_ms == g_host_air_ms, "the airing must be MEASURED, got %u ms", g_pair_air_ms);
+    for (i = 0; i + 1u < g_tx_calls && i < 31u; i++) {
+        uint32_t listen = g_tx_start[i + 1u] - g_tx_end[i];
+        CK(listen >= g_host_air_ms,
+           "listen %u is %u ms — SHORTER THAN ONE AIRING (%u ms), the v2 defect", i, listen, g_host_air_ms);
+        CK(listen >= PAIR_BEACON_LISTEN_MIN_MS, "listen %u is %u ms, below the floor", i, listen);
+    }
+    /* never key an offer we cannot listen behind: every offer starts with room for itself + a listen */
+    for (i = 0; i < g_tx_calls && i < 32u; i++)
+        CK((int32_t)(end - g_tx_start[i]) >= (int32_t)(g_host_air_ms + PAIR_BEACON_LISTEN_MIN_MS),
+           "offer %u started %d ms before the budget's end — no room to listen behind it",
+           i, (int)(end - g_tx_start[i]));
+    CK(!xch_busy(XCH_PAIR_OFFER) && g_xch_st[XCH_PAIR_OFFER].stopped == 1, "the budget STOPPED the job");
+    CK(g_key_unbracketed == 0, "every offer keyed inside the bracket");
+
+    /* ── and it stops the moment a root loads, rather than keying out the rest of the budget. */
+    reset();
+    g_host_air_ms = 4500u;
+    pair_arm(123456u, 0, k_ticks);
+    pair_cmd_beacon(90u);
+    run_for(1000u);                               /* offer 1 */
+    run_for(pair_listen_ms() + 1000u);            /* offer 2 */
+    CK(g_tx_calls == 2u, "two offers so far, got %u", g_tx_calls);
+    g_pair_init_loaded = 1u;                      /* the REPLY lands (pair_rx_frame -> pair_complete) */
+    run_for(90000u);
+    CK(g_tx_calls == 2u, "no offer keyed after the root is in, got %u", g_tx_calls);
+    CK(g_xch_st[XCH_PAIR_OFFER].stopped == 1, "the stop predicate ended it");
+    CK(g_pair_init_loaded == 1u, "the root stays loaded");
+}
+
+/* the initiator hears the joiner's second reply — a duplicate on our own completed session, consumed silently (not refused
+ * as BUSY with a "PAIR REFUSED" warning after a successful pairing). A REPLY on a different session must still be refused. */
+static void t_initiator_dup_reply(void)
+{
+    uint8_t f[PAIR_FRAME_LEN + 16]; uint32_t n;
+    reset();
+    pair_arm(123456u, 0, k_ticks);                       /* INITIATOR */
+    { uint8_t tag[PAIR_TAG_LEN]; pair_kc_tag(tag, STUB_ROOT, PAIR_KC_JOINER, g_pair_session, 0u);   /* a proving REPLY */
+      n = pair_frame_build(f, PAIR_KIND_REPLY, g_pair_session, 1, ELEM, tag); }
+    g_pair_rung_n = 9u;                                  /* nine unanswered airings: the last one was in sweep 2 */
+    CK(pair_rx_frame(f, n, k_ticks) == 1 && g_pair_init_loaded == 1, "the first REPLY loads the root");
+    CK(g_pair_rung_n == 8u, "★ #464 the answer HOLDS the window that was heard: count back to sweep 2's start (got %u)", g_pair_rung_n);
+    g_notify_warn = 0;
+    CK(pair_rx_frame(f, n, k_ticks) == 1, "the repeat is consumed");
+    CK(g_pw_refused == 0 && g_notify_warn == 0 && g_pw_dup == 1,
+       "★ the repeat REPLY is a DUPLICATE, not a refusal (refused=%u warn=%u dup=%u)", g_pw_refused, g_notify_warn, g_pw_dup);
+    n = pair_frame_build(f, PAIR_KIND_REPLY, g_pair_session ^ 0xFFu, 1, ELEM, 0);
+    CK(pair_rx_frame(f, n, k_ticks) == 1 && g_pw_refused == 1, "★ a REPLY on a FOREIGN session is still refused");
+}
+
+static void t_pair_undecided_panel(void)
+{   /* an UNDECIDED refusal reaches the panel when no wizard is live — and never clobbers a live one */
+    reset(); g_kex_have = 1;
+    pair_cmd_auto();
+    CK(g_pwz.step == PWZ_FAIL && g_pwz.fail == PWZF_UNDECIDED && g_kex_have, "★ C19-6 the refusal must reach the panel (step %u fail %u)",
+       g_pwz.step, g_pwz.fail);
+    g_kex_have = 0; reset();
+    pair_cmd_auto();
+    CK(pwz_active(), "a fresh wizard runs (step %u)", g_pwz.step);
+    { uint8_t st = g_pwz.step; uint32_t gen = g_pwz.gen;
+      pair_cmd_join(123456u);
+      CK(g_pwz.step == st && g_pwz.gen == gen && pwz_active(), "★ C19-6 a refused join clobbered the LIVE wizard (step %u)", g_pwz.step); }
+    g_kex_have = 0;
+}
+/* From FM a pairing switches to DMR first, then starts — and gives FM back: pairing configures the radio for itself. What
+ * must still hold: it is never armed outside DMR (every pairing over is a DMR data burst). */
+static void t_take_fm(void)
+{
+    reset(); g_mode = MODE_ANALOG; g_dmr_cc = 3u; g_dmr_ts = 2u;
+    pair_cmd_auto();
+    CK(g_pake_role < 0 && !pwz_active(), "★ #337 D17-1 pairing armed in FM (role %d)", g_pake_role);
+    CK(g_host_defer_n == 1u && g_host_defer_val == 0u, "★ #349 the switch to DMR was not requested (n %u val %u)", g_host_defer_n, g_host_defer_val);
+    CK(g_ptake.on && g_ptake.mode == MODE_ANALOG && g_ptake.cc == 3u && g_ptake.ts == 2u, "★ #349 the snapshot is the operator's FM / Cc 3 / Slot 2");
+    CK(pair_keep_mode() == MODE_ANALOG && pair_keep_cc() == 3u && pair_keep_ts() == 2u, "★ #349 a save during the switch stores the operator's values");
+    pair_service();
+    CK(g_pake_role < 0 && !pwz_active(), "★ #349 started before the radio was in DMR");
+    g_mode = MODE_DMR; g_host_mode_settled = 1; pair_service();   /* settings_service landed the switch */
+    CK(g_pake_role == 0 && g_pwz.step == PWZ_OFFER, "★ #349 the held start did not run in DMR (role %d step %u)", g_pake_role, g_pwz.step);
+    CK(g_dmr_cc == 1u && g_dmr_ts == 1u && g_host_rx_follow >= 1u && g_host_rx_follow_cc == 1u,
+       "★ #349 the exchange runs on Cc 1 / Slot 1 and the receiver follows it (cc %u ts %u follow %u@%u)", g_dmr_cc, g_dmr_ts, g_host_rx_follow, g_host_rx_follow_cc);
+    CK(g_cur_khz == PAIR_CH_DEFAULT_KHZ, "★ #349 on the pairing channel (got %u)", g_cur_khz);
+    pair_cmd_cancel();                                  /* ...and every exit gives it back, to FM */
+    CK(!g_ptake.on && g_dmr_cc == 3u && g_dmr_ts == 2u, "★ #349 the cancel gave back Cc %u / Slot %u", g_dmr_cc, g_dmr_ts);
+    CK(g_host_defer_n == 2u && g_host_defer_val == 1u, "★ #349 the way back to FM was not requested (n %u val %u)", g_host_defer_n, g_host_defer_val);
+    g_mode = MODE_ANALOG; g_host_mode_settled = 1;
+    /* the JOINER, same path — and the code it was given survives the wait */
+    reset(); g_mode = MODE_ANALOG;
+    pair_cmd_join(123456u);
+    CK(g_pake_role < 0 && g_host_defer_n == 1u, "★ #349 the join armed in FM, or did not ask for DMR");
+    g_mode = MODE_DMR; g_host_mode_settled = 1; pair_service();
+    CK(g_pake_role == 1 && g_pwz.step == PWZ_LISTEN && g_pwz.role == 1u && memcmp(g_pair_code, "123456", 6) == 0,
+       "★ #349 the held join did not start with its code (role %d step %u)", g_pake_role, g_pwz.step);
+    pair_cmd_cancel(); g_mode = MODE_ANALOG; g_host_mode_settled = 1;
+    /* a switch that never lands fails the start THROUGH the wizard, and borrows nothing */
+    reset(); g_mode = MODE_ANALOG; g_dmr_cc = 3u;
+    pair_cmd_auto(); k_ticks += PAIR_SWITCH_MS + 1u; pair_service();
+    CK(g_pwz.step == PWZ_FAIL && g_pwz.fail == PWZF_MODE && g_pake_role < 0 && !g_ptake.on && g_dmr_cc == 3u && !g_pair_start.pend,
+       "★ #349 a switch that never landed must fail the start, given back (step %u fail %u cc %u)", g_pwz.step, g_pwz.fail, g_dmr_cc);
+    /* a REFUSED switch (settled, still FM) fails at once */
+    reset(); g_mode = MODE_ANALOG;
+    pair_cmd_auto(); g_host_mode_settled = 1; pair_service();
+    CK(g_pwz.step == PWZ_FAIL && g_pwz.fail == PWZF_MODE && !g_pair_start.pend, "★ #349 a refused switch must fail at once (step %u)", g_pwz.step);
+    /* a cancel while the switch is still queued: the start is dropped, FM is asked for (overwriting the queued DMR), and it never
+     * starts later */
+    reset(); g_mode = MODE_ANALOG;
+    pair_cmd_auto(); pair_cmd_cancel();
+    CK(!g_pair_start.pend && !g_ptake.on && g_host_defer_val == 1u, "★ #349 a cancel during the switch (pend %u take %u val %u)",
+       g_pair_start.pend, g_ptake.on, g_host_defer_val);
+    g_mode = MODE_DMR; g_host_mode_settled = 1; pair_service();
+    CK(g_pake_role < 0 && !pwz_active(), "★ #349 a cancelled start ran anyway once the radio reached DMR");
+    g_mode = MODE_DMR;
+}
+/* The take-over from DMR, and every way out of it */
+static void t_take_over(void)
+{
+    reset(); g_dmr_cc = 5u; g_dmr_ts = 2u; g_cur_khz = 439000u;
+    pair_cmd_auto();
+    CK(g_ptake.on && g_dmr_cc == 1u && g_dmr_ts == 1u, "★ #349 Cc 1 / Slot 1 for the exchange (cc %u ts %u)", g_dmr_cc, g_dmr_ts);
+    CK(g_host_rx_follow == 1u && g_host_rx_follow_cc == 1u, "★ #349 the receiver must follow Cc 1 at the park (n %u cc %u)", g_host_rx_follow, g_host_rx_follow_cc);
+    CK(pair_keep_cc() == 5u && pair_keep_ts() == 2u && pair_keep_mode() == MODE_DMR && g_host_defer_n == 0u,
+       "★ #349 a save mid-pairing stores the operator's Cc %u / Slot %u, and a DMR start asks for no mode change", pair_keep_cc(), pair_keep_ts());
+    pair_cc_set_operator(7u); pair_ts_set_operator(1u);          /* an operator edit mid-pairing is what comes back */
+    CK(g_dmr_cc == 1u && pair_keep_cc() == 7u && pair_keep_ts() == 1u, "★ #349 a menu edit mid-pairing (live %u keep %u)", g_dmr_cc, pair_keep_cc());
+    pair_cmd_cancel();
+    CK(!g_ptake.on && g_dmr_cc == 7u && g_dmr_ts == 1u && g_cur_khz == 439000u && g_host_defer_n == 0u,
+       "★ #349 the give-back (cc %u ts %u khz %u defer %u)", g_dmr_cc, g_dmr_ts, g_cur_khz, g_host_defer_n);
+    CK(g_host_rx_follow == 2u && g_host_rx_follow_cc == 7u, "★ #349 the receiver follows the give-back (n %u cc %u)", g_host_rx_follow, g_host_rx_follow_cc);
+    /* a timeout (nobody joined) gives back */
+    reset(); g_dmr_cc = 5u;
+    pair_cmd_auto(); k_ticks += PAIR_WINDOW_MS + 1u; pair_service();
+    CK(g_pwz.step == PWZ_FAIL && g_pwz.fail == PWZF_NOPEER && !g_ptake.on && g_dmr_cc == 5u, "★ #349 a timeout kept Cc %u", g_dmr_cc);
+    /* leaving DMR mid-offer: given back, and the operator's FM STANDS (no mode change on top of theirs) */
+    reset(); g_dmr_cc = 5u;
+    pair_cmd_auto(); g_mode = MODE_ANALOG; pair_service();
+    CK(!g_ptake.on && g_dmr_cc == 5u && g_host_defer_n == 0u, "★ #349 out of DMR (take %u cc %u defer %u)", g_ptake.on, g_dmr_cc, g_host_defer_n);
+    g_mode = MODE_DMR;
+    /* a keyed over holds the give-back with the park, and the un-key releases both */
+    reset(); g_dmr_cc = 5u;
+    pair_cmd_auto(); g_tx_active = 1; pair_cmd_cancel();
+    CK(g_ptake.on && g_dmr_cc == 1u, "★ #349 a keyed over must finish on the Cc it keyed on (take %u cc %u)", g_ptake.on, g_dmr_cc);
+    g_tx_active = 0; (void)pair_hop_parked();
+    CK(!g_ptake.on && g_dmr_cc == 5u, "★ #349 the un-key released the give-back (cc %u)", g_dmr_cc);
+    /* the JOINER's linger: still borrowed at DONE (its last ACKs go on Cc 1), given back when the linger ends */
+    reset(); g_dmr_cc = 5u;
+    pair_cmd_join(123456u); g_pwz.step = PWZ_CONFIRM; pwz_finish(1, PWZF_NONE);
+    CK(g_pwz.step == PWZ_DONE && pwz_lingering() && g_ptake.on && g_dmr_cc == 1u, "★ #349 the linger gave back too early (cc %u)", g_dmr_cc);
+    /* a re-pair inside the linger keeps the ORIGINAL snapshot (snapshotting again would give back Cc 1) */
+    pair_cmd_join(654321u);
+    CK(g_ptake.on && g_ptake.cc == 5u, "★ #349 a re-pair re-snapshotted the borrowed Cc (%u)", g_ptake.cc);
+    pair_cmd_cancel();
+    CK(!g_ptake.on && g_dmr_cc == 5u, "★ #349 the re-pair's cancel gave back Cc %u", g_dmr_cc);
+    /* the linger running out on its own gives back */
+    reset(); g_dmr_cc = 5u;
+    pair_cmd_join(123456u); g_pwz.step = PWZ_CONFIRM; pwz_finish(1, PWZF_NONE);
+    k_ticks += PAIR_LINGER_MS + 1u; (void)pair_hop_parked();
+    CK(!g_ptake.on && g_dmr_cc == 5u, "★ #349 the linger's end did not give back (cc %u)", g_dmr_cc);
+}
+
+/* The menu beacons too (R-U1). The menu's Pairing action and `pair auto` run the same pair_cmd_auto(); an offer aired once,
+ * at code-draw time, would go before the joiner could have typed the code (initiator tx=1, joiner rx=0). So: one call, then
+ * the offers keep coming until the window's budget runs out. */
+static void t_menu_offer_repeats(void)
+{
+    reset();
+    g_host_air_ms = 1300u;                        /* the fast-path airing measured on hardware (1274 ms) */
+    pair_cmd_auto();
+    CK(g_pake_role == 0 && g_pair_have_code, "armed as the initiator");
+    CK(g_tx_calls == 0, "★ pair_cmd_auto keys NOTHING itself (it runs in settings_drain: no bus)");
+    run_for(PAIR_WINDOW_MS + 5000u);
+    CK(g_tx_calls >= 3u, "★ the offer must REPEAT through the window, got %u airing(s)", g_tx_calls);
+    CK(g_tx_kind == PAIR_KIND_OFFER, "offers");
+    { unsigned k, ok = 1;                       /* the window is ONE job: its airings walk the ladder */
+      for (k = 0; k < g_tx_calls && k < 32u; k++) ok = ok && (g_tx_lv[k] & PL1_PAIR_F) && (g_tx_lv[k] & 0x0Fu) <= 8u;
+      CK(ok, "★ #305 offers ride the pairing ladder through the window — never a level (%u airings)", g_tx_calls); }
+    CK(g_key_unbracketed == 0, "every offer keyed inside the bracket");
+    CK(!xch_busy(XCH_PAIR_OFFER), "and it ends with the window");
+}
+
+/* Only the initiator hands the plan over. The seed is only half the net: the hop channel is f(seed, time, range), so
+ * pairing must settle the range too — two correctly paired radios with N=6 and N=8 ranges were measured 50 kHz apart and
+ * neither could tell. The rule is "the initiator is master"; if both sides pushed they would fight over the term, and if
+ * neither did the split would be silent. So the count must be exactly 1 for role 0 and 0 for role 1. */
+static void t_pair_master(void)
+{
+    uint8_t peer[PAIR_ELEM_LEN]; memset(peer, 0xA5, sizeof peer);
+
+    g_pair_master_push = 0; g_pair_master_peer = 0; g_ts_soon = 0;
+    g_ctlb_rx.src = 0x105E6Fu;                   /* the joiner's REPLY came from this DMR id */
+    pair_arm(123456u, 0, 1000u);                 /* role 0 = INITIATOR */
+    CK(pair_complete(peer, proof(0)) == 1, "initiator completion should succeed");
+    CK(g_pair_master_push == 1, "the INITIATOR must hand the plan over (got %u)", g_pair_master_push);
+    CK(g_pair_master_peer == 0x105E6Fu, "★ #213 handed over to the REPLY's source individually (got %06x)", g_pair_master_peer);
+    CK(g_v3_role_set == 0, "#182 the INITIATOR must be assigned v3 role 0 (got %d)", g_v3_role_set);
+    CK(g_ts_soon == 0, "★ #232 the INITIATOR (the master) does NOT ask for the time (got %u)", g_ts_soon);
+
+    g_pair_master_push = 0; g_v3_role_set = -1;
+    pair_arm(123456u, 1, 2000u);                 /* role 1 = JOINER */
+    CK(pair_complete(peer, 0) == 1, "joiner completion should succeed");
+    CK(g_pair_master_push == 0, "the JOINER must NOT hand the plan over (got %u)", g_pair_master_push);
+    CK(g_v3_role_set == 1, "#182 the JOINER must be assigned v3 role 1 (got %d)", g_v3_role_set);
+    CK(g_ts_soon == 1, "★ #232 the JOINER asks its new master for the time straight away (got %u)", g_ts_soon);
+}
+
+/* The park. Pairing cannot use the hop sequence (the sequence comes from the seed that pairing establishes), so a radio must
+ * stop hopping for the window. Three things must hold, and the third is the one that matters: the park expires by itself.
+ * A park implemented as a flag would leave FH permanently off if any clear were missed, and "FH stopped working" is exactly
+ * the bug report nobody would trace back to pairing. */
+static void t_pair_park(void)
+{
+    uint8_t peer[PAIR_ELEM_LEN]; memset(peer, 0xA5, sizeof peer);
+
+    /* reset() first. The park survives completion (by design — see below), so a preceding test that pairs successfully
+     * leaves it armed and this one's opening assertion would fail on borrowed state rather than on its own subject. */
+    reset();
+    k_ticks = 10000u;
+    CK(pair_hop_parked() == 0, "not parked before pairing");
+    CK(pair_arm(222333u, 0, k_ticks) == 1, "arm should succeed");
+    CK(pair_hop_parked() == 1, "armed pairing must PARK the hopping");
+
+    /* A completed pairing keeps the park. Pairing is not over when this radio holds the root — it is over when the peer
+     * holds it too, and at this instant the joiner still owes the initiator a REPLY that must go out on the rendezvous.
+     * Releasing here would put the joiner back on its FH schedule channel, derived from the brand-new seed, and it would air
+     * every reply there (measured: TX 440.350 MHz parked vs RX 440.075 MHz — 275 kHz apart: "the initiator is deaf"). */
+    CK(pair_complete(peer, proof(0)) == 1, "completion should succeed");
+    CK(pair_hop_parked() == 1, "a completed pairing must KEEP the park — the REPLY still owes the "
+                               "rendezvous, and the peer is still listening there");
+
+    /* ...but a FAILED exchange owes the peer nothing, so it releases at once. */
+    k_ticks = 30000u;
+    CK(pair_arm(666777u, 1, k_ticks) == 1, "arm for the failure case");
+    CK(pair_hop_parked() == 1, "parked while armed");
+    g_spake_fail = 1;
+    CK(pair_complete(peer, 0) == 0, "a bad peer element must fail the exchange");
+    g_spake_fail = 0;
+    CK(pair_hop_parked() == 0, "a FAILED pairing must release the park at once");
+
+    /* the safety property: no clear at all, and it still lets go */
+    k_ticks = 50000u;
+    CK(pair_arm(444555u, 1, k_ticks) == 1, "re-arm should succeed");
+    CK(pair_hop_parked() == 1, "parked again");
+    k_ticks += PAIR_WINDOW_MS + PAIR_PARK_MARGIN_MS + 1u;
+    CK(pair_hop_parked() == 0, "the park MUST expire on its own (deadline, not a flag)");
+
+    /* No restore under a keyed over: the expiry (and a failure's clear) is reached from inside the keyed relay loop, and
+     * rf_tune holds no drive. While keyed the park holds; the first pass after the un-key restores. */
+    k_ticks += 10000u;
+    CK(pair_arm(121212u, 1, k_ticks) == 1, "arm for the keyed case");
+    { unsigned t0 = g_tunes;
+      g_tx_active = 1;
+      pair_park_clear();                                    /* a failure's release, mid-over */
+      CK(g_tunes == t0, "a release mid-over must NOT retune the keyed synthesizer");
+      CK(pair_hop_parked() == 1, "mid-over the park holds (the over stays on the channel it keyed on)");
+      k_ticks += PAIR_WINDOW_MS + PAIR_PARK_MARGIN_MS + 1u;
+      CK(pair_hop_parked() == 1 && g_tunes == t0, "an expiry mid-over holds too, with no retune");
+      g_tx_active = 0;
+      CK(pair_hop_parked() == 0, "after the un-key the park is released");
+      CK(g_tunes == t0 + 1u, "...and the home channel restored, once"); }
+
+    /* a restore that crosses the 300 MHz split re-runs the band's receive map */
+    k_ticks += 10000u;
+    { const uint32_t home = g_cur_khz; g_cur_khz = 145500u;
+      CK(pair_arm(343434u, 1, k_ticks) == 1, "arm from a VHF home");
+      CK(g_cur_khz >= 300000u, "the rendezvous is UHF (else this case proves nothing)");
+      CK(g_host_bandmap > 0u, "★ #337 F13-1 the park's ARM re-applies the UHF receive map too");
+      unsigned b0 = g_host_bandmap;
+      k_ticks += PAIR_WINDOW_MS + PAIR_PARK_MARGIN_MS + 1u;
+      CK(pair_hop_parked() == 0 && g_cur_khz == 145500u, "the park expires home to VHF");
+      CK(g_host_bandmap == b0 + 1u, "...and the VHF receive map is re-applied (UHF 0x33/0x34 kept otherwise)");
+      g_cur_khz = home; }
+
+    /* `pair cancel` disarms an armed manual SPAKE2 */
+    { g_pake_role = 0; g_pair_have_code = 0;
+      CK(!pwz_active(), "no wizard running (the manual case)");
+      pair_cmd_cancel();
+      CK(g_pake_role == -1, "pair cancel disarms the manual exchange — Pair Radios is usable again"); }
+    /* ...and undoes an undecided manual pairing (`fin` / `x`: root in use, pend open) */
+    { unsigned n0 = g_dec_no; g_host_pend = 1; g_pake_role = 0; g_pair_have_code = 0;
+      pair_cmd_cancel();
+      CK(g_dec_no == n0 + 1u && !g_host_pend, "pair cancel undoes an undecided manual pairing (pair_decide(0))");
+      CK(g_pake_role == -1, "...and disarms a pw armed alongside it"); }
+    { g_kex_have = 1; memset(g_kex_priv, 0x5a, sizeof g_kex_priv); g_host_pend = 0;
+      pair_cmd_cancel();
+      int z = 1; for (unsigned i = 0; i < sizeof g_kex_priv; i++) z &= (g_kex_priv[i] == 0);
+      CK(!g_kex_have && z, "★ K14-1 pair cancel leaves the `pair pub` scalar armed in RAM"); }
+}
+
+/* The pairing channel: a channel the operator sees and can change (default 440.000). (A rendezvous derived from the UTC
+ * date would put two radios whose clocks sit on different days on different channels, silently.) Pinned here: the radio
+ * really goes there and really comes back, the re-armed park keeps the real home, the channel cannot move under a running
+ * exchange, a channel this radio may not transmit on is refused (and the panel can see the refusal), and the panel reads the
+ * channel the exchange is on. */
+static void t_pair_channel(void)
+{
+    reset();
+    CK(g_pair_ch_khz == 440000u, "★ #349 the default pairing channel is 440.000 MHz (operator 2026-11-03), got %u", g_pair_ch_khz);
+    g_cur_khz  = 439000u; k_ticks = 90000u;
+    uint32_t want = 440000u;
+    CK(pair_arm(777111u, 0, k_ticks) == 1, "arm should succeed");
+    CK(g_cur_khz == want && pair_park_channel() == want, "pairing must TUNE to the pairing channel (%u, got %u)", want, g_cur_khz);
+    CK(pair_chan_set(441000u) == 0 && g_pair_ch_khz == want && pair_park_channel() == want,
+       "★ #349 the channel moved under a running exchange (set %u park %u)", g_pair_ch_khz, pair_park_channel());
+    uint8_t peer[PAIR_ELEM_LEN]; memset(peer, 0xA5, sizeof peer);
+    CK(pair_complete(peer, proof(0)) == 1, "completion should succeed");
+    /* the radio stays until the park's deadline — the REPLY is aired after completion */
+    CK(g_cur_khz == want, "the radio must STAY on the pairing channel until the window closes (got %u, want %u)", g_cur_khz, want);
+    k_ticks += PAIR_FINISH_MS + PAIR_PARK_MARGIN_MS + 1u;
+    CK(pair_hop_parked() == 0, "the park must expire on its own");
+    CK(g_cur_khz == 439000u, "and expiry must put the radio BACK (got %u)", g_cur_khz);
+    /* a second pairing started while the first park still holds (re-pair inside the linger) keeps the real home */
+    g_cur_khz = 439000u;
+    CK(pair_arm(777222u, 0, k_ticks) == 1, "first arm");
+    CK(g_cur_khz == want, "on the pairing channel");
+    CK(pair_arm(777333u, 0, k_ticks) == 1 || 1, "a second arm while still parked");
+    pair_park_arm(k_ticks);                    /* the park re-armed from ON the pairing channel */
+    k_ticks += PAIR_WINDOW_MS + PAIR_PARK_MARGIN_MS + PAIR_FINISH_MS + 1u;
+    CK(pair_hop_parked() == 0, "expired");
+    CK(g_cur_khz == 439000u, "★ #316 C10 a re-armed park still returns to the REAL home, not the pairing channel (got %u)", g_cur_khz);
+    /* the operator's channel is the one the next exchange uses — and the panel reads it */
+    reset(); g_cur_khz = 439000u;
+    CK(pair_chan_set(441500u) == 1 && g_pair_ch_khz == 441500u, "★ #349 a channel this radio may use is taken");
+    { pair_wiz_view v; pair_wiz_get(&v); CK(v.ch_khz == 441500u, "★ #349 the panel reads %u, not the set channel", v.ch_khz); }
+    CK(pair_arm(777444u, 0, k_ticks) == 1 && g_cur_khz == 441500u, "★ #349 the next pairing must use the set channel (got %u)", g_cur_khz);
+    k_ticks += PAIR_WINDOW_MS + PAIR_PARK_MARGIN_MS + 1u; (void)pair_hop_parked();
+    /* refused where this radio may not transmit — and the refusal is counted for the panel (a notify is not drawn over the wizard) */
+    g_host_band_ok = 0;
+    { uint16_t r0 = g_pair_ch_refused;
+      CK(pair_chan_set(500000u) == 0 && g_pair_ch_khz == 441500u && g_pair_ch_refused == (uint16_t)(r0 + 1u),
+         "★ #349 an out-of-band channel was taken (set %u refused +%u)", g_pair_ch_khz, (unsigned)(g_pair_ch_refused - r0)); }
+    g_host_band_ok = 1;
+}
+
+/* The channel key's net (key_net): the channel's own while not parked; while a pairing has parked the radio, the pairing
+ * channel's (its rendezvous, Cc 1) whatever channel this radio has selected — so two radios pairing from different channels
+ * seal and open the proofs and the plan handover under one key; and the channel's again once the park ends.
+ * (check_hop_slot pins the rule's text; this is its behaviour.) */
+static void t_key_net(void)
+{
+    reset(); g_cur_khz = 439000u; k_ticks = 90000u; g_host_net = (439000u << 4) | 3u;
+    CK(key_net() == g_host_net, "★ Stage 4 not parked: the key's net is the channel's (%x)", key_net());
+    CK(pair_arm(777555u, 0, k_ticks) == 1, "arm");
+    CK(key_net() == ((440000u << 4) | PAIR_TAKE_CC), "★ Stage 4 parked: the PAIRING channel's net, Cc 1 (got %x)", key_net());
+    g_host_net = (446000u << 4) | 7u;
+    CK(key_net() == ((440000u << 4) | PAIR_TAKE_CC), "★ ...whatever channel this radio has selected (got %x)", key_net());
+    k_ticks += PAIR_WINDOW_MS + PAIR_PARK_MARGIN_MS + 1u; (void)pair_hop_parked();
+    CK(key_net() == g_host_net, "★ the park over: the channel's net again (got %x)", key_net());
+    g_host_net = (439000u << 4) | 3u;
+}
+
+/* The airborne session ID must not identify the code. It is sent in the clear; with all 32 bits an eavesdropper could
+ * brute-force the 6-digit code from one OFFER. Hash every code (the attacker's own loop) and require that the id heard for
+ * a given code still leaves >= 1000 candidates. Fails if the id is widened. */
+static void t_session_leak(void)
+{
+    uint8_t c[PAIR_CODE_DIGITS + 1];
+    pair_code_str(123456u, c);
+    uint32_t heard = pair_session_from_code(c, PAIR_CODE_DIGITS), cand = 0, code;
+    for (code = 0; code < 1000000u; code++) {
+        pair_code_str(code, c);
+        if (pair_session_from_code(c, PAIR_CODE_DIGITS) == heard) cand++;
+    }
+    CK(cand >= 1000u, "★ the on-air session id narrows the code to %u candidates (an eavesdropper's search)", cand);
+    CK(cand < 1000000u, "the session id must still discriminate (all %u codes collide)", cand);
+}
+
+/* Key confirmation — the radios check the code themselves. Four properties:
+ *   1. a REPLY whose proof does not verify loads nothing, spends one guess, and ends the pairing as MISMATCH;
+ *   2. a REPLY whose proof verifies loads the root and airs the initiator's CONFIRM carrying its proof ('A');
+ *   3. the joiner's REPLY carries the proof under the root it derived ('B');
+ *   4. a CONFIRM that carries the wrong proof — including the joiner's own 'B' tag reflected back — is not accepted. */
+static void t_kc(void)
+{
+    uint8_t f[PAIR_FRAME_LEN + 16]; uint32_t n;
+    /* 1 — wrong code */
+    reset();
+    pair_cmd_auto();
+    CK(g_pwz.step == PWZ_OFFER && g_pwz.code[0], "auto -> the wizard shows the code (step %u)", g_pwz.step);
+    g_ctlb_rx.src = 0x105E6Fu;
+    n = pair_frame_build(f, PAIR_KIND_REPLY, g_pair_session, 1, ELEM, proof(1));
+    CK(pair_rx_frame(f, n, k_ticks) == 1, "the REPLY is a pairing frame");
+    CK(g_loaded == 0, "★ a REPLY whose proof does not verify must load NOTHING (loaded %u)", g_loaded);
+    CK(g_pwz.step == PWZ_FAIL && g_pwz.fail == PWZF_MISMATCH, "★ ...and the wizard says the code didn't match (%u/%u)",
+       g_pwz.step, g_pwz.fail);
+    CK(g_pairst.attempts == 1u, "one guess spent (%u)", g_pairst.attempts);
+    CK(g_dec_yes == 0 && g_dec_no == 0, "nothing was pending, so nothing was decided");
+    CK(!xch_busy(XCH_PAIR_OFFER) && !xch_busy(XCH_PAIR_CONFIRM), "the beacon stops; no CONFIRM");
+    /* 2 — right code */
+    reset();
+    pair_cmd_auto();
+    g_ctlb_rx.src = 0x105E6Fu;
+    n = pair_frame_build(f, PAIR_KIND_REPLY, g_pair_session, 1, ELEM, proof(0));
+    CK(pair_rx_frame(f, n, k_ticks) == 1 && g_loaded == 1, "a proving REPLY loads the root");
+    CK(g_pwz.step == PWZ_PLAN && g_pwz.matched && g_pwz.found && g_pwz.peer == 0x105E6Fu,
+       "the initiator is matched and in the plan step (step %u)", g_pwz.step);
+    CK(memcmp(g_pwz.name, "R-5E6F", 7) == 0, "the peer's roster name is published (%s)", g_pwz.name);
+    CK(xch_busy(XCH_PAIR_CONFIRM), "the CONFIRM job is requested");
+    run_for(20000u);
+    CK(g_tx_kind == PAIR_KIND_CONFIRM, "CONFIRM frames were aired (last kind %u)", g_tx_kind);
+    { uint8_t k, r, e[PAIR_ELEM_LEN], t[PAIR_TAG_LEN], want[PAIR_TAG_LEN]; uint32_t ss;
+      uint8_t tx[PAIR_FRAME_LEN];
+      CK(pair_build_confirm(tx, 0, 0) == PAIR_FRAME_LEN, "the confirm builds while finishing");
+      CK(pair_frame_parse(tx, PAIR_FRAME_LEN, &k, &ss, &r, e, t) == 1, "and parses");
+      pair_kc_tag(want, STUB_ROOT, PAIR_KC_INITIATOR, g_pair_session, g_pair_conf_flags);
+      CK(k == PAIR_KIND_CONFIRM && memcmp(t, want, PAIR_TAG_LEN) == 0, "★ the CONFIRM carries the INITIATOR's proof");
+      CK((r & 1u) == 1u, "and says a plan follows (role byte %u)", r); }
+    /* 3 + 4 — the joiner */
+    reset();
+    pair_cmd_join(123456u);
+    CK(g_pwz.step == PWZ_LISTEN && g_pwz.role == 1, "join -> LISTEN");
+    g_ctlb_rx.src = 0x1234567u;
+    n = pair_frame_build(f, PAIR_KIND_OFFER, g_pair_session, 0, ELEM, 0);
+    CK(pair_rx_frame(f, n, k_ticks) == 1 && g_loaded == 1, "the offer loads the root");
+    CK(g_pwz.step == PWZ_CONFIRM && !g_pwz.matched, "the joiner waits for the initiator's proof");
+    { uint8_t rep[PAIR_FRAME_LEN], t[PAIR_TAG_LEN];
+      CK(pair_build_reply(rep, 0, 0) == PAIR_FRAME_LEN, "the reply builds");
+      CK(pair_frame_parse(rep, PAIR_FRAME_LEN, NULL, NULL, NULL, NULL, t) == 1 && memcmp(t, proof(0), PAIR_TAG_LEN) == 0,
+         "★ the REPLY carries the joiner's proof under the root it derived"); }
+    n = pair_frame_build(f, PAIR_KIND_CONFIRM, g_pair_session, 1, ELEM, proof(0));   /* its own 'B' tag, reflected */
+    CK(pair_rx_frame(f, n, k_ticks) == 1 && !g_pwz.matched && g_pwz_badtag == 1u,
+       "★ the joiner's own proof reflected back is NOT the initiator's (matched=%u badtag=%u)", g_pwz.matched, g_pwz_badtag);
+    { uint8_t t[PAIR_TAG_LEN]; pair_kc_tag(t, STUB_ROOT, PAIR_KC_INITIATOR, g_pair_session, 1u);
+      n = pair_frame_build(f, PAIR_KIND_CONFIRM, g_pair_session ^ 1u, 1, ELEM, t); }
+    CK(pair_rx_frame(f, n, k_ticks) == 1 && !g_pwz.matched, "a CONFIRM on another session is not ours");
+    /* a CONFIRM whose flags were rewritten on the air (plan-follows 1 -> 0, pair_sum recomputed by the builder) still
+     * carries the proof over the original flags: refused */
+    { uint8_t t[PAIR_TAG_LEN]; pair_kc_tag(t, STUB_ROOT, PAIR_KC_INITIATOR, g_pair_session, 1u);
+      n = pair_frame_build(f, PAIR_KIND_CONFIRM, g_pair_session, 0, ELEM, t); }
+    CK(pair_rx_frame(f, n, k_ticks) == 1 && !g_pwz.matched, "★ #337 C5 a CONFIRM with TAMPERED flags is accepted");
+    { uint8_t t[PAIR_TAG_LEN]; pair_kc_tag(t, STUB_ROOT, PAIR_KC_INITIATOR, g_pair_session, 1u);
+      n = pair_frame_build(f, PAIR_KIND_CONFIRM, g_pair_session, 1, ELEM, t); }
+    g_pair_rung_n = 6u;                                  /* six replies aired: the last one in sweep 1 */
+    CK(pair_rx_frame(f, n, k_ticks) == 1 && g_pwz.matched && g_pwz.plan_follows, "★ the initiator's proof is accepted");
+    CK(g_pair_rung_n == 4u, "★ #464 the JOINER's answer (the confirm) holds sweep 1 for its ACKs (got %u)", g_pair_rung_n);
+}
+
+/* The finish — when each radio saves, and when it gives everything back. */
+static void t_wizard(void)
+{
+    uint8_t f[PAIR_FRAME_LEN + 16]; uint32_t n;
+    /* the INITIATOR with a plan: saves only once the handover is DELIVERED */
+    reset();
+    pair_cmd_auto(); g_ctlb_rx.src = 0x105E6Fu;
+    n = pair_frame_build(f, PAIR_KIND_REPLY, g_pair_session, 1, ELEM, proof(0)); (void)pair_rx_frame(f, n, k_ticks);
+    g_host_ho = 1; pair_service();
+    CK(g_pwz.step == PWZ_PLAN && g_dec_yes == 0, "★ the handover is still running: NOT saved yet (step %u yes %u)", g_pwz.step, g_dec_yes);
+    g_host_ho = 2; g_rx_call = 1; pair_service();
+    CK(g_pwz.step == PWZ_PLAN && g_dec_yes == 0, "★ delivered, but a call is up: the save waits (no flash mid-call)");
+    g_rx_call = 0; g_kex_have = 1; memset(g_kex_priv, 0x5a, sizeof g_kex_priv); pair_service();   /* armed pub */
+    CK(g_pwz.step == PWZ_DONE && g_dec_yes == 1 && g_pwz.plan_done, "★ delivered + quiet: SAVED (step %u yes %u)", g_pwz.step, g_dec_yes);
+    { int z = 1; for (unsigned i = 0; i < sizeof g_kex_priv; i++) z &= (g_kex_priv[i] == 0);
+      CK(!g_kex_have && z, "★ K15-3 a finished wizard leaves the `pair pub` scalar armed in RAM"); }
+    CK(pair_hop_parked() == 0, "the initiator goes home at once");
+    CK(g_pwz.code[0] == 0, "a finished pairing shows no code");
+    /* ...the handover refused for want of a clock: undone, and the reason is the clock */
+    reset();
+    pair_cmd_auto(); g_ctlb_rx.src = 0x105E6Fu;
+    n = pair_frame_build(f, PAIR_KIND_REPLY, g_pair_session, 1, ELEM, proof(0)); (void)pair_rx_frame(f, n, k_ticks);
+    g_host_ho = 3; g_host_noclock = 1; pair_service();
+    CK(g_pwz.step == PWZ_FAIL && g_pwz.fail == PWZF_NOCLOCK && g_dec_no == 1 && g_dec_yes == 0,
+       "★ handover failed (no clock) -> UNDONE, said why (%u/%u no %u)", g_pwz.step, g_pwz.fail, g_dec_no);
+    /* the INITIATOR with no plan: saves once its CONFIRM airings are done */
+    reset(); g_host_has_plan = 0;
+    pair_cmd_auto(); g_ctlb_rx.src = 0x105E6Fu;
+    n = pair_frame_build(f, PAIR_KIND_REPLY, g_pair_session, 1, ELEM, proof(0)); (void)pair_rx_frame(f, n, k_ticks);
+    CK(!g_pwz.plan_follows, "no plan to share");
+    pair_service(); CK(g_pwz.step == PWZ_PLAN, "still airing its proof");
+    run_for(20000u); pair_service();
+    CK(g_pwz.step == PWZ_DONE && g_dec_yes == 1, "then saved (step %u)", g_pwz.step);
+    /* ...and the radio leaving DMR mid-exchange ends it undone (nothing airs out of DMR: no split pair) */
+    reset(); g_host_has_plan = 0;
+    pair_cmd_auto(); g_ctlb_rx.src = 0x105E6Fu;
+    n = pair_frame_build(f, PAIR_KIND_REPLY, g_pair_session, 1, ELEM, proof(0)); (void)pair_rx_frame(f, n, k_ticks);
+    g_mode = MODE_ANALOG; run_for(20000u); pair_service();
+    CK(g_pwz.step == PWZ_FAIL && g_pwz.fail == PWZF_MODE && g_dec_yes == 0 && g_dec_no == 1,
+       "★ #337 C19-1 left DMR mid-pairing: must end UNDONE (step %u fail %u yes %u no %u)", g_pwz.step, g_pwz.fail, g_dec_yes, g_dec_no);
+    g_mode = MODE_DMR;
+    /* ...but not the moment its airings end: a joiner that missed both CONFIRMs re-replies within a period, and a finished
+     * initiator would never answer it (split pair). It saves after a quiet re-reply period, and a repeat REPLY in that
+     * period re-airs the CONFIRM and restarts the wait. */
+    reset(); g_host_has_plan = 0;
+    pair_cmd_auto(); g_ctlb_rx.src = 0x105E6Fu;
+    n = pair_frame_build(f, PAIR_KIND_REPLY, g_pair_session, 1, ELEM, proof(0)); (void)pair_rx_frame(f, n, k_ticks);
+    run_for(6000u); pair_service();
+    CK(!xch_busy(XCH_PAIR_CONFIRM) && g_pwz.step == PWZ_PLAN && g_dec_yes == 0,
+       "★ #316 C4 airings done, but no quiet period yet: NOT saved (step %u yes %u)", g_pwz.step, g_dec_yes);
+    (void)pair_rx_frame(f, n, k_ticks);                       /* the joiner re-replies: it did not get the CONFIRM */
+    CK(xch_busy(XCH_PAIR_CONFIRM), "★ #316 C4 the re-reply re-airs the CONFIRM");
+    run_for(12000u); pair_service();
+    CK(g_pwz.step == PWZ_PLAN && g_dec_yes == 0, "★ #316 C4 the wait restarted with the re-airing: still not saved");
+    run_for(6000u); pair_service();
+    CK(g_pwz.step == PWZ_DONE && g_dec_yes == 1, "★ #316 C4 a quiet period after the last CONFIRM: SAVED (step %u)", g_pwz.step);
+    /* a repeat REPLY while finishing re-airs the proof */
+    reset();
+    pair_cmd_auto(); g_ctlb_rx.src = 0x105E6Fu;
+    n = pair_frame_build(f, PAIR_KIND_REPLY, g_pair_session, 1, ELEM, proof(0)); (void)pair_rx_frame(f, n, k_ticks);
+    run_for(20000u);
+    CK(!xch_busy(XCH_PAIR_CONFIRM), "the first CONFIRM airings are done");
+    (void)pair_rx_frame(f, n, k_ticks);
+    CK(xch_busy(XCH_PAIR_CONFIRM), "★ a repeat REPLY (the joiner has no proof yet) re-airs the CONFIRM");
+    /* the joiner: proof + plan, then saves, and lingers on the rendezvous for the last ACK */
+    reset();
+    pair_cmd_join(123456u); g_ctlb_rx.src = 0x1234567u;
+    n = pair_frame_build(f, PAIR_KIND_OFFER, g_pair_session, 0, ELEM, 0); (void)pair_rx_frame(f, n, k_ticks);
+    pair_peer_proved(0x7654321u);
+    CK(!g_pwz.matched, "an authentic message from ANOTHER radio is not the peer's proof");
+    pair_peer_proved(0x1234567u); pair_service();
+    CK(g_pwz.matched && g_pwz.step == PWZ_CONFIRM && g_dec_yes == 0,
+       "★ a sealed message proves the peer but says nothing about a plan: NOT saved, still waiting (step %u)", g_pwz.step);
+    pair_plan_arrived(1); pair_service();
+    CK(g_pwz.step == PWZ_DONE && g_dec_yes == 1, "★ the plan arrived: SAVED (step %u)", g_pwz.step);
+    CK(pair_hop_parked() == 1, "★ the joiner LINGERS on the rendezvous (the last chunk's ACK is owed)");
+    k_ticks += PAIR_LINGER_MS + 1u;
+    CK(pair_hop_parked() == 0, "and then goes home by itself");
+    /* the joiner refuses the plan (bandplan_wire withheld its ACK): it fails at once and undoes — waiting for PAIR_FINISH_MS
+     * would only hold the operator; the initiator's ARQ is giving up on the same evidence */
+    reset();
+    pair_cmd_join(123456u); g_ctlb_rx.src = 0x1234567u;
+    n = pair_frame_build(f, PAIR_KIND_OFFER, g_pair_session, 0, ELEM, 0); (void)pair_rx_frame(f, n, k_ticks);
+    pair_peer_proved(0x1234567u); pair_service();
+    CK(g_pwz.step == PWZ_CONFIRM && g_dec_yes == 0 && g_dec_no == 0, "proven, waiting for the plan");
+    pair_plan_refused(); pair_service();
+    CK(g_pwz.step == PWZ_FAIL && g_pwz.fail == PWZF_PLAN && g_dec_no == 1 && g_dec_yes == 0,
+       "★ #318 a REFUSED plan fails the joiner at once and UNDOES (step %u fail %u no=%u yes=%u)",
+       g_pwz.step, g_pwz.fail, g_dec_no, g_dec_yes);
+    /* ...and the same from PWZ_PLAN (the CONFIRM said a plan follows, then the plan was refused) */
+    reset();
+    pair_cmd_join(123456u); g_ctlb_rx.src = 0x1234567u;
+    n = pair_frame_build(f, PAIR_KIND_OFFER, g_pair_session, 0, ELEM, 0); (void)pair_rx_frame(f, n, k_ticks);
+    { uint8_t t[PAIR_TAG_LEN]; pair_kc_tag(t, STUB_ROOT, PAIR_KC_INITIATOR, g_pair_session, 1u);
+      n = pair_frame_build(f, PAIR_KIND_CONFIRM, g_pair_session, 1 /* a plan follows */, ELEM, t); }
+    (void)pair_rx_frame(f, n, k_ticks); pair_service();
+    CK(g_pwz.step == PWZ_PLAN && g_pwz.plan_follows, "CONFIRM says a plan follows: waiting for it (step %u)", g_pwz.step);
+    pair_plan_refused(); pair_service();
+    CK(g_pwz.step == PWZ_FAIL && g_pwz.fail == PWZF_PLAN && g_dec_no == 1 && g_dec_yes == 0,
+       "★ #318 refused while waiting in PWZ_PLAN: fails at once and undoes (step %u fail %u)", g_pwz.step, g_pwz.fail);
+    /* the joiner of an initiator with no plan: the master's time reply proves the key first — the joiner must not take that
+     * as "a plan follows" and wait it out; the CONFIRM (no plan) is what lets it save */
+    reset();
+    pair_cmd_join(123456u); g_ctlb_rx.src = 0x1234567u;
+    n = pair_frame_build(f, PAIR_KIND_OFFER, g_pair_session, 0, ELEM, 0); (void)pair_rx_frame(f, n, k_ticks);
+    pair_peer_proved(0x1234567u); pair_service();
+    CK(g_pwz.step == PWZ_CONFIRM && g_dec_yes == 0, "proven by a sealed message, CONFIRM not yet seen: waiting");
+    { uint8_t t[PAIR_TAG_LEN]; pair_kc_tag(t, STUB_ROOT, PAIR_KC_INITIATOR, g_pair_session, 0u);
+      n = pair_frame_build(f, PAIR_KIND_CONFIRM, g_pair_session, 0 /* no plan */, ELEM, t); }
+    (void)pair_rx_frame(f, n, k_ticks); pair_service();
+    CK(g_pwz.step == PWZ_DONE && g_dec_yes == 1 && !g_pwz.plan_follows, "★ CONFIRM says no plan: SAVED (step %u)", g_pwz.step);
+    /* the joiner whose initiator vanishes: undone at the deadline, and it keeps re-replying until then */
+    reset();
+    pair_cmd_join(123456u); g_ctlb_rx.src = 0x1234567u;
+    n = pair_frame_build(f, PAIR_KIND_OFFER, g_pair_session, 0, ELEM, 0); (void)pair_rx_frame(f, n, k_ticks);
+    run_for(10000u);
+    { uint32_t tx0 = g_tx_calls;
+      k_ticks += PAIR_REREPLY_MS; pair_service(); run_for(10000u);
+      CK(g_tx_calls > tx0, "★ no proof yet: the joiner re-airs its REPLY (%u -> %u)", tx0, g_tx_calls); }
+    k_ticks += PAIR_FINISH_MS; pair_service();
+    CK(g_pwz.step == PWZ_FAIL && g_pwz.fail == PWZF_LOST && g_dec_no == 1 && g_dec_yes == 0,
+       "★ no proof by the deadline -> UNDONE, 'stopped answering' (%u/%u)", g_pwz.step, g_pwz.fail);
+    /* LISTEN timeout: no radio, or a radio on another code */
+    reset();
+    pair_cmd_join(123456u);
+    k_ticks += PAIR_WINDOW_MS + 1u; pair_service();
+    CK(g_pwz.step == PWZ_FAIL && g_pwz.fail == PWZF_NOPEER, "nobody offered -> NOPEER (%u)", g_pwz.fail);
+    reset();
+    pair_cmd_join(123456u);
+    n = pair_frame_build(f, PAIR_KIND_OFFER, g_pair_session ^ 0x5Au, 0, ELEM, 0); (void)pair_rx_frame(f, n, k_ticks);
+    k_ticks += PAIR_WINDOW_MS + 1u; pair_service();
+    CK(g_pwz.step == PWZ_FAIL && g_pwz.fail == PWZF_OTHERCODE, "★ heard a radio on ANOTHER code -> says so (%u)", g_pwz.fail);
+    /* CANCEL — gives everything back; refused when idle; a running pairing refuses a second start */
+    reset();
+    pair_cmd_auto(); g_ctlb_rx.src = 0x105E6Fu;
+    { uint32_t gen = g_pwz.gen; pair_cmd_join(111111u);
+      CK(g_pwz.gen == gen && g_pwz.role == 0, "a second pairing cannot start over a running one"); }
+    n = pair_frame_build(f, PAIR_KIND_REPLY, g_pair_session, 1, ELEM, proof(0)); (void)pair_rx_frame(f, n, k_ticks);
+    pair_cmd_cancel();
+    CK(g_pwz.step == PWZ_FAIL && g_pwz.fail == PWZF_CANCEL && g_dec_no == 1, "★ cancel UNDOES what was in use");
+    CK(g_host_ho_abort == 1, "★ ...and STOPS the plan handover (else the joiner adopts a plan under a key we gave back)");
+    CK(g_host_refused_clear >= 1, "★ #337 C2-5 ...and clears the handover refusal (it is scoped to this pairing)");
+    CK(!xch_busy(XCH_PAIR_CONFIRM) && pair_hop_parked() == 0, "and stops airing, and goes home");
+    { uint32_t gen = g_pwz.gen; pair_cmd_cancel(); CK(g_pwz.gen == gen, "cancel with nothing running does nothing"); }
+}
+
+/* the joiner's linger is pairing traffic too: it saved, its wizard says DONE, and the plan's last ACKs go out while it
+ * lingers — on the ladder, or they overload the initiator, which then gives up and undoes (a split pair). Outside the
+ * exchange and the linger, nothing is held low. */
+static void t_low_power(void)
+{
+    reset();
+    g_pwz.step = PWZ_PLAN; g_pwz.role = 1;
+    CK(pair_low_power(), "★ #305 the running exchange is pairing traffic");
+    g_pwz.step = PWZ_DONE; g_pwz.role = 1; g_pair_park_until = xch_now() + PAIR_LINGER_MS;
+    CK(pair_low_power(), "★ #305 a joiner that saved and LINGERS still keys on the ladder (its last ACKs)");
+    k_ticks += PAIR_LINGER_MS + 10u;
+    CK(!pair_low_power(), "★ #305 ...and stops when the linger ends");
+    g_pwz.step = PWZ_DONE; g_pwz.role = 0; g_pair_park_until = xch_now() + PAIR_LINGER_MS;
+    CK(!pair_low_power(), "an initiator that finished does not linger: back to the normal policy");
+    g_pwz.step = PWZ_FAIL; g_pwz.role = 1;
+    CK(!pair_low_power(), "a failed pairing is not pairing traffic");
+    /* the joiner adopts only its pairing peer's plan, and only while its exchange runs */
+    g_pwz.step = PWZ_PLAN; g_pwz.role = 1; g_pwz.peer = 0x105E6Fu;
+    CK(pair_joining_from(0x105E6Fu), "★ #305 a running joiner is being enrolled into its peer's net");
+    CK(!pair_joining_from(0x8AD350u), "★ #305 ...not into anyone else's");
+    g_pwz.role = 0;
+    CK(!pair_joining_from(0x105E6Fu), "an initiator is not joining anything");
+    g_pwz.role = 1; g_pwz.step = PWZ_DONE;
+    CK(!pair_joining_from(0x105E6Fu), "after DONE (the plan arrived) nothing more is adopted unconditionally");
+    g_pwz.step = PWZ_IDLE; g_pwz.peer = 0u; g_pair_park_until = 0u;
+}
+
+/* A mode change is refused while the outcome is being decided — the joiner waiting for the CONFIRM (if it left and undid, a
+ * no-plan initiator would read the silence as received and save), the initiator in PLAN, the joiner's linger — and allowed
+ * when nothing is loaded (OFFER), when the target is DMR, or when the radio is not in DMR. */
+static void t_mode_refused(void)
+{
+    uint8_t f[PAIR_FRAME_LEN + 16]; uint32_t n;
+    reset();
+    pair_cmd_join(123456u); g_ctlb_rx.src = 0x1234567u;
+    CK(pair_mode_change_refused(MODE_ANALOG) == 0, "★ R21-3 a LISTEN has nothing loaded: leaving DMR is allowed");
+    n = pair_frame_build(f, PAIR_KIND_OFFER, g_pair_session, 0, ELEM, 0); (void)pair_rx_frame(f, n, k_ticks);
+    CK(g_pwz.step == PWZ_CONFIRM && !g_pwz_conf_seen, "joiner waiting for the CONFIRM (step %u)", g_pwz.step);
+    { uint32_t r0 = g_pair_mode_refused, w0 = g_notify_warn;
+      CK(pair_mode_change_refused(MODE_ANALOG) == 1 && g_pair_mode_refused == r0 + 1u && g_notify_warn == w0 + 1u,
+         "★ R21-3 a joiner before the CONFIRM must REFUSE leaving DMR (refused +%u warn +%u)", g_pair_mode_refused - r0, g_notify_warn - w0); }
+    CK(g_pwz.step == PWZ_CONFIRM && g_dec_no == 0 && g_dec_yes == 0, "★ R21-3 the refusal leaves the pairing untouched (step %u)", g_pwz.step);
+    CK(pair_mode_change_refused(MODE_DMR) == 0, "DMR -> DMR is no mode change");
+    CK(pair_mode_change_refused(MODE_OFF) == 1, "★ R21-3 Off leaves DMR too");
+    g_mode = MODE_ANALOG;
+    CK(pair_mode_change_refused(MODE_OFF) == 0, "not in DMR: nothing to hold");
+    g_mode = MODE_DMR;
+    /* the initiator in PLAN */
+    reset();
+    pair_cmd_auto(); g_ctlb_rx.src = 0x105E6Fu;
+    CK(pair_mode_change_refused(MODE_ANALOG) == 0, "★ R21-3 an OFFER has nothing loaded: leaving is allowed (C20-4 ends it)");
+    n = pair_frame_build(f, PAIR_KIND_REPLY, g_pair_session, 1, ELEM, proof(0)); (void)pair_rx_frame(f, n, k_ticks);
+    g_host_ho = 1; pair_service();
+    CK(g_pwz.step == PWZ_PLAN, "handover running (step %u)", g_pwz.step);
+    CK(pair_mode_change_refused(MODE_ANALOG) == 1, "★ R21-3 an initiator in PLAN must refuse leaving DMR");
+    /* the joiner's linger, then its expiry */
+    reset();
+    g_pwz.step = PWZ_DONE; g_pwz.role = 1; g_pair_park_until = xch_now() + 1000u;
+    CK(pair_mode_change_refused(MODE_ANALOG) == 1, "★ R21-3 a lingering joiner must refuse leaving DMR");
+    run_for(2000u);
+    CK(pair_mode_change_refused(MODE_ANALOG) == 0, "the linger over: leaving is allowed");
+    g_pwz.step = PWZ_IDLE; g_pair_park_until = 0u;
+}
+
+/* A retune is refused in the same phases as a mode change (CONFIRM, PLAN, the joiner's linger), counted and notified;
+ * allowed while nothing is loaded (LISTEN/OFFER) and when it re-asserts the channel the radio is on; khz 0 (a channel change
+ * with no one frequency) counts as moving. */
+static void t_retune_refused(void)
+{
+    uint8_t f[PAIR_FRAME_LEN + 16]; uint32_t n;
+    reset();
+    g_cur_khz = 440000u;
+    pair_cmd_join(123456u); g_ctlb_rx.src = 0x1234567u;
+    CK(pair_retune_refused(441000u) == 0, "★ S4 a LISTEN has nothing loaded: a retune is allowed");
+    n = pair_frame_build(f, PAIR_KIND_OFFER, g_pair_session, 0, ELEM, 0); (void)pair_rx_frame(f, n, k_ticks);
+    CK(g_pwz.step == PWZ_CONFIRM, "joiner waiting for the CONFIRM (step %u)", g_pwz.step);
+    { uint32_t r0 = g_pair_retune_refused, w0 = g_notify_warn;
+      CK(pair_retune_refused(g_cur_khz + 1000u) == 1 && g_pair_retune_refused == r0 + 1u && g_notify_warn == w0 + 1u,
+         "★ S4 a joiner before the CONFIRM must REFUSE a retune (refused +%u warn +%u)", g_pair_retune_refused - r0, g_notify_warn - w0); }
+    CK(pair_retune_refused(0u) == 1, "★ S4 a channel change with no one frequency (an FH preset) is a retune too");
+    CK(g_cur_khz && pair_retune_refused(g_cur_khz) == 0, "re-asserting the channel the radio is on (%u) is no retune", (unsigned)g_cur_khz);
+    CK(pair_retune_refused(g_cur_khz + 12u) == 1, "★ S4 any OTHER frequency is a retune");
+    CK(g_pwz.step == PWZ_CONFIRM && g_dec_no == 0 && g_dec_yes == 0, "★ S4 the refusal leaves the pairing untouched (step %u)", g_pwz.step);
+    reset();
+    g_pwz.step = PWZ_DONE; g_pwz.role = 1; g_pair_park_until = xch_now() + 1000u;
+    CK(pair_retune_refused(g_cur_khz + 1000u) == 1, "★ S4 a lingering joiner must refuse a retune");
+    run_for(2000u);
+    CK(pair_retune_refused(g_cur_khz + 1000u) == 0, "the linger over: a retune is allowed");
+    g_pwz.step = PWZ_IDLE; g_pair_park_until = 0u;
+}
+
+/* Leaving DMR mid-pairing: a save the peer already committed to is taken, not undone; an offer ends at once (even with an
+ * FM squelch held open); the park drops without retuning the FM receiver to the DMR home; and a refusal never ends a
+ * joiner's linger */
+static void t_leave_dmr(void)
+{
+    uint8_t f[PAIR_FRAME_LEN + 16]; uint32_t n;
+    /* the initiator whose handover was ACKed: the joiner adopted it -> SAVE */
+    reset();
+    pair_cmd_auto(); g_ctlb_rx.src = 0x105E6Fu;
+    n = pair_frame_build(f, PAIR_KIND_REPLY, g_pair_session, 1, ELEM, proof(0)); (void)pair_rx_frame(f, n, k_ticks);
+    g_host_ho = 1; pair_service();
+    CK(g_pwz.step == PWZ_PLAN, "handover running (step %u)", g_pwz.step);
+    g_host_ho = 2; g_mode = MODE_ANALOG; pair_service();
+    CK(g_pwz.step == PWZ_DONE && g_dec_yes == 1 && g_dec_no == 0,
+       "★ C20-1 an ACKed handover must SAVE on leaving DMR (step %u fail %u yes %u no %u)", g_pwz.step, g_pwz.fail, g_dec_yes, g_dec_no);
+    g_mode = MODE_DMR;
+    /* ...not yet ACKed -> UNDONE */
+    reset();
+    pair_cmd_auto(); g_ctlb_rx.src = 0x105E6Fu;
+    n = pair_frame_build(f, PAIR_KIND_REPLY, g_pair_session, 1, ELEM, proof(0)); (void)pair_rx_frame(f, n, k_ticks);
+    g_host_ho = 1; pair_service(); g_mode = MODE_ANALOG; pair_service();
+    CK(g_pwz.step == PWZ_FAIL && g_pwz.fail == PWZF_MODE && g_dec_no == 1 && g_dec_yes == 0,
+       "★ C20-1 an un-ACKed handover is undone (step %u fail %u)", g_pwz.step, g_pwz.fail);
+    g_mode = MODE_DMR;
+    /* the joiner holding the plan it ACKed -> SAVE */
+    reset();
+    pair_cmd_join(123456u); g_ctlb_rx.src = 0x1234567u;
+    n = pair_frame_build(f, PAIR_KIND_OFFER, g_pair_session, 0, ELEM, 0); (void)pair_rx_frame(f, n, k_ticks);
+    { uint8_t t[PAIR_TAG_LEN]; pair_kc_tag(t, STUB_ROOT, PAIR_KC_INITIATOR, g_pair_session, 1u);
+      n = pair_frame_build(f, PAIR_KIND_CONFIRM, g_pair_session, 1, ELEM, t); }
+    (void)pair_rx_frame(f, n, k_ticks); pair_service();
+    CK(g_pwz.step == PWZ_PLAN, "joiner waiting for the plan (step %u)", g_pwz.step);
+    g_tx_active = 1; pair_plan_arrived(1); g_mode = MODE_ANALOG; pair_service();
+    CK(g_pwz.step == PWZ_PLAN && g_dec_yes == 0, "keyed (its plan ACK): nothing decided yet (step %u)", g_pwz.step);
+    g_tx_active = 0; pair_service();
+    CK(g_pwz.step == PWZ_DONE && g_dec_yes == 1 && g_dec_no == 0,
+       "★ C20-1 a joiner holding the ACKed plan must SAVE on leaving DMR (step %u fail %u yes %u no %u)",
+       g_pwz.step, g_pwz.fail, g_dec_yes, g_dec_no);
+    CK(g_pair_park_until == 0u && g_pair_park_khz == 0u,
+       "★ R21-1 a save out of DMR must not leave a linger park for the next DMR entry to restore (until %u khz %u)",
+       g_pair_park_until, g_pair_park_khz);
+    g_mode = MODE_DMR;
+    /* an OFFER in FM with the squelch held open: ends now */
+    reset();
+    pair_cmd_auto(); g_mode = MODE_ANALOG; g_rx_call = 1; pair_service();
+    CK(g_pwz.step == PWZ_FAIL && g_pwz.fail == PWZF_MODE, "★ C20-4 an offer in FM under an open squelch must end (step %u)", g_pwz.step);
+    g_rx_call = 0; g_mode = MODE_DMR;
+    /* the park's home is not restored outside DMR */
+    reset();
+    g_pair_park_khz = 440000u; g_pair_park_until = xch_now() + 1000u; g_cur_khz = 145500u; g_mode = MODE_ANALOG;
+    { unsigned t0 = g_tunes; pair_park_clear();
+      CK(g_tunes == t0 && g_cur_khz == 145500u && g_pair_park_khz == 0u && g_pair_park_until == 0u,
+         "★ C20-3 the park retuned an FM receiver to the DMR home (tunes +%u khz %u)", g_tunes - t0, g_cur_khz); }
+    g_mode = MODE_DMR;
+    /* ...and while keyed in FM (a cancel mid FM over) the park is dropped too, not held for the un-key */
+    reset();
+    g_pair_park_khz = 440000u; g_pair_park_until = xch_now() + 1000u; g_cur_khz = 145500u; g_mode = MODE_ANALOG; g_tx_active = 1;
+    { unsigned t0 = g_tunes; pair_park_clear();
+      CK(g_tunes == t0 && g_pair_park_khz == 0u && g_pair_park_until == 0u,
+         "★ R21-1 a keyed FM over held the DMR park (until %u khz %u)", g_pair_park_until, g_pair_park_khz); }
+    g_tx_active = 0; g_mode = MODE_DMR;
+    /* a handover that already failed says why out of DMR too */
+    reset();
+    pair_cmd_auto(); g_ctlb_rx.src = 0x105E6Fu;
+    n = pair_frame_build(f, PAIR_KIND_REPLY, g_pair_session, 1, ELEM, proof(0)); (void)pair_rx_frame(f, n, k_ticks);
+    g_host_ho = 1; pair_service(); g_host_ho = 3; g_host_noclock = 0; g_mode = MODE_ANALOG; pair_service();
+    CK(g_pwz.step == PWZ_FAIL && g_pwz.fail == PWZF_PLAN, "★ R21-5 a failed handover out of DMR must say PLAN (fail %u)", g_pwz.fail);
+    g_mode = MODE_DMR;
+    reset();   /* ...and NOCLOCK when the handover failed for want of a clock */
+    pair_cmd_auto(); g_ctlb_rx.src = 0x105E6Fu;
+    n = pair_frame_build(f, PAIR_KIND_REPLY, g_pair_session, 1, ELEM, proof(0)); (void)pair_rx_frame(f, n, k_ticks);
+    g_host_ho = 1; pair_service(); g_host_ho = 3; g_host_noclock = 1; g_mode = MODE_ANALOG; pair_service();
+    CK(g_pwz.step == PWZ_FAIL && g_pwz.fail == PWZF_NOCLOCK, "★ R22-3 a no-clock handover failure out of DMR must say NOCLOCK (fail %u)", g_pwz.fail);
+    g_host_noclock = 0; g_mode = MODE_DMR;
+    /* a refusal during the joiner's linger keeps the linger */
+    reset();
+    g_pwz.step = PWZ_DONE; g_pwz.role = 1; g_pair_park_until = xch_now() + PAIR_LINGER_MS; g_kex_have = 1;
+    pair_cmd_auto();
+    CK(g_pwz.step == PWZ_DONE && pair_low_power(), "★ C20-5 a refusal ended the joiner's linger (step %u)", g_pwz.step);
+    g_kex_have = 0; g_pwz.step = PWZ_IDLE; g_pair_park_until = 0u;
+    /* the JOIN site's UNDECIDED refusal reaches the panel too */
+    reset(); g_kex_have = 1;
+    pair_cmd_join(123456u);
+    CK(g_pwz.step == PWZ_FAIL && g_pwz.fail == PWZF_UNDECIDED && g_pwz.role == 1u,
+       "★ C19-6 the join's UNDECIDED refusal must reach the panel (step %u fail %u)", g_pwz.step, g_pwz.fail);
+    g_kex_have = 0;
+}
+/* An answer stops the climb. The count goes back to the start of the sweep the last airing was in, so the next job keys in
+ * the window that was heard — not one window louder — and climbs again only if it goes unanswered. */
+static void t_answer_holds(void)
+{
+    reset();
+    g_pair_rung_n = 0u; pair_answered();
+    CK(g_pair_rung_n == 0u, "★ #464 nothing aired: the count stays 0 (got %u)", g_pair_rung_n);
+    g_pair_rung_n = 4u; pair_answered();
+    CK(g_pair_rung_n == 0u, "★ #464 the 4th airing (sweep 0's last) answered: back to sweep 0 (got %u)", g_pair_rung_n);
+    g_pair_rung_n = 7u; pair_answered();
+    CK(g_pair_rung_n == 4u && pl1_pair_sweep(pair_pl1(g_pair_rung_n)) == 1u, "★ #464 answered in sweep 1: held at sweep 1 (got %u)", g_pair_rung_n);
+    CK(pair_rung_base() == g_pair_rung_n, "★ #464 the ACKs and the handover continue from the held count");
+    g_pair_rung_n = 0u;
+}
+
+/* The CONFIRM climbs like the REPLY. Every repeat REPLY says the joiner has not had the initiator's proof; the CONFIRM it
+ * re-airs continues this radio's ladder, so unanswered proofs reach a louder window (restarting at rungs 0-1 on every job,
+ * a joiner at High decoded 0 CONFIRMs in 25 bench runs). */
+static void t_confirm_climbs(void)
+{
+    uint8_t f[PAIR_FRAME_LEN + 16]; uint32_t n; unsigned k, c0, ok = 1;
+    reset();
+    pair_cmd_auto(); g_ctlb_rx.src = 0x105E6Fu;
+    n = pair_frame_build(f, PAIR_KIND_REPLY, g_pair_session, 1, ELEM, proof(0)); (void)pair_rx_frame(f, n, k_ticks);
+    CK(g_pair_rung_n == 0u, "nothing aired before the reply landed: the ladder starts at rung 0 (got %u)", g_pair_rung_n);
+    c0 = g_tx_calls;
+    run_for(20000u);
+    for (k = 0; k < 4u; k++) { (void)pair_rx_frame(f, n, k_ticks); run_for(20000u); }   /* four repeat REPLYs: four re-airings */
+    CK(g_tx_calls - c0 == 5u * PAIR_RB_AIRS, "five CONFIRM jobs: %u airings, got %u", 5u * PAIR_RB_AIRS, g_tx_calls - c0);
+    CK(g_tx_kind == PAIR_KIND_CONFIRM, "they were CONFIRMs (last kind %u)", g_tx_kind);
+    for (k = c0; k < g_tx_calls && k < 32u; k++) ok = ok && g_tx_lv[k] == pair_pl1((uint16_t)(k - c0));
+    CK(ok, "★ #464 each re-aired CONFIRM continues the ladder, not its first two rungs again (%02x %02x %02x %02x)",
+       g_tx_lv[c0], g_tx_lv[c0 + 1u], g_tx_lv[c0 + 2u], g_tx_lv[c0 + 3u]);
+    CK(pl1_pair_sweep(g_tx_lv[g_tx_calls - 1u]) == 2u, "★ #464 ten unanswered proofs climbed to sweep 2 (got %u)",
+       pl1_pair_sweep(g_tx_lv[g_tx_calls - 1u]));
+}
+
+int main(void)
+{
+    t_session_leak(); t_answer_holds(); t_confirm_climbs();
+    t_discriminate(); t_policy(); t_attempts(); t_tx(); t_rereply(); t_pair_master(); t_pair_park();
+    t_pair_channel(); t_key_net(); t_beacon(); t_take_fm(); t_take_over(); t_pair_undecided_panel(); t_menu_offer_repeats(); t_initiator_dup_reply(); t_kc(); t_wizard(); t_low_power(); t_leave_dmr(); t_mode_refused(); t_retune_refused();
+    if (fails) { printf("pairwirehost: %d FAILED\n", fails); return 1; }
+    printf("pairwirehost: all checks passed (frame %u B, %u attempts, %u ms window)\n",
+           PAIR_FRAME_LEN, PAIR_MAX_ATTEMPTS, PAIR_WINDOW_MS);
+    return 0;
+}

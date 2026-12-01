@@ -1,0 +1,274 @@
+{
+  "_comment": [
+    "P1-5 baseline: every live DMR/dPMR TX and RX entry point, its ROLE, and the safety interlocks",
+    "it reaches. Generated/checked by txrx_census.py against the LINKED IMAGE.",
+    "",
+    "ROLE meanings:",
+    "  PRODUCTION - the path a real call goes through. There should be exactly ONE for encrypted TX.",
+    "  EXPERIMENT - a bench/diagnostic arm kept for a stated reason. Each needs the measurement that",
+    "               would justify deleting it. Deletion is gated on the project's deviation bar.",
+    "  SUBSTEP    - a wire emitter called BY a path, not a hold loop of its own; needs no TOT.",
+    "  RX         - receive-side entry point.",
+    "",
+    "'interlocks' is OBSERVED, not aspirational: the census fails if a path LOSES one. That is the",
+    "regression class the project hit three times (a fix landing in a path nobody calls).",
+    "",
+    "NOTE 2026-09-16: there is now ONE hard limit, MP_PA_INTERLOCK_S (300 s), and it is the PA runaway",
+    "interlock in SysTick. keydown_check (`rf keydown`) now DEFAULTS to that same value and hw_tot_check",
+    "ships OFF. A path listing only keydown_check is therefore bounded by the interlock, not by a smaller",
+    "second limit \u2014 that arrangement (four limits on three clocks) was removed on 2026-09-16.",
+    "2026-08-17: dmr_rx_pump was RENAMED dmr_relay_pump (voice.inc.c:1191) and is a static that -O2 fully inlines, so it has no ELF symbol to declare \u2014 moved to `ignore`. That stale name is why `make paths` was red at HEAD, independently of the TX/RX architecture port.",
+    "2026-09-04: BASELINE REFRESH. 12 declared paths were gone from the image AND from the source, deleted deliberately by 0a714090 (legacy DMR TX relay, task #54), e2c0d95c (24 retirement-orphaned functions) and 5e77df11 (dPMR batch 1) -- moved to `retired` rather than dropped, so the roles and interlocks they once carried stay on the record. dmr_stockgram_txoff / _txstart_wire are STILL IN SOURCE but -O2 inlines them away, so they have no ELF symbol to declare: moved to `ignore` on the same precedent as dmr_rx_pump (2026-08-17). Both are SUBSTEP with NO declared interlock, so nothing measurable is lost. ROOT CAUSE of the rot: `make paths` was never an order-only prerequisite of the build, so three sweeps deleted declared paths and nothing said so. It is wired in now.",
+    "2026-09-04 CORRECTION: of the 12 paths retired earlier the same day, ELEVEN are genuinely gone from source (comment mentions only). hw_dmr_tx_direct is NOT \u2014 it is still defined at engine.inc.c:3007 and merely unreferenced. Distinguish DELETED from DEAD-BUT-DEFINED with a definition-shaped match (`name( ... ) {`), never a line-start `static` pattern: an __attribute__((noinline)) prefix defeats the latter and produced exactly that misclassification.",
+    "2026-09-23 (#196): dmr_drv_tx_key + dmr_drv_tx_sustain now have ONE caller, dmr_over(), which -Os inlines them into -- dmr_over is the PRODUCTION DMR voice TX entry and carries their interlocks (io_abort_requested, keydown_check); the two names moved to `ignore` on the dmr_rx_pump precedent.",
+    "2026-11-02 (#360): dmr_rx_relay_wanted (declared SUBSTEP earlier the same day) is now inlined into dmr_rx_arm_note at -Os, so it has no ELF symbol -- moved to `ignore` on the dmr_rx_pump precedent; dmr_rx_arm_note / dmr_rx_sd_open / dmr_rx_sd_close declared SUBSTEP (pure state, no wire traffic, no PA).",
+    "2026-11-03 (#361): dmr_rx_arm_note (now one store, g_rx_arm_relay = g_arm_ctx.relay) and dmr_rx_arm_latch (#361 R3, one store) are inlined at -Os into their callers, so neither has an ELF symbol -- moved to `ignore` on the dmr_rx_pump / dmr_rx_relay_wanted precedent. Both are pure state (no wire traffic, no PA); their call sites and bodies stay gated by check_terminator_rx.py (rule 12 G3: arm_note has exactly 2 callers) and check_dmr_entry.py (R3 latch before both run_table sites).",
+    "2026-11-05 (#396): dmr_rx_ring_init (stock's rx_ring_reset -- the ONE ring reset: indices + request latch + first-frame flag) and dmr_rx_reinject_one (the ONE re-inject send: ring head, else #272 silence) declared SUBSTEP. Neither keys the PA; reinject_one writes one CHAN_D frame to the SCT inside an RX call. dmr_rx_reinject_on_delivery is inlined at -Os (no ELF symbol). Bodies and call sites gated by check_rx_underrun.py.",
+    "2026-11-06 (#401): dmr_rx_pm82_hunt declared SUBSTEP -- the one RX PM=0x82 hunt send, factored out of dmr_rx_tick's three hunt arms (state-1 re-hunt, stock's slot-lost re-hunt, 0x0d teardown)."
+  ],
+  "ignore": [
+    "dmr_drv_tx_key",
+    "dmr_drv_tx_sustain",
+    "dmr_relay_pump",
+    "dmr_rx_codec_input",
+    "dmr_rx_cycle_emit",
+    "dmr_rx_event_rearm",
+    "dmr_rx_gate",
+    "dmr_rx_idle_refresh",
+    "dmr_rx_interleaved_arm",
+    "dmr_rx_kp_check",
+    "dmr_rx_relay_wanted",
+    "dmr_rx_squelch_loop",
+    "dmr_rx_val",
+    "dmr_rx_walk",
+    "dmr_stockgram_txoff",
+    "dmr_stockgram_txstart_wire",
+    "dmr_tx_burstpump",
+    "dmr_tx_codec_lolor_m",
+    "dmr_tx_cycle",
+    "dmr_tx_mic_input",
+    "dmr_tx_phase_rearm",
+    "dmr_tx_terminator",
+    "dpmr_rx_cycle_emit",
+    "dpmr_rx_entry_minimal",
+    "dpmr_rx_squelch_loop",
+    "hw_dmr_rx_active",
+    "hw_dmr_rx_hunt",
+    "hw_enter_analog_rx",
+    "dmr_rx_arm_note",
+    "dmr_rx_arm_latch"
+  ],
+  "paths": {
+    "analog_rx_entry": {
+      "interlocks": [],
+      "note": "",
+      "role": "RX"
+    },
+    "cmd_dtmf": {
+      "interlocks": [
+        "io_abort_requested",
+        "keydown_check"
+      ],
+      "note": "#118 DTMF over DMR. Gates SCT field 0x08 on, airs N CHAN_D frames through dmr_tx_pump, gates it off, repeats per digit. It does NOT key the PA \u2014 it refuses unless g_tx_active \u2014 but it DOES extend a live key-down, so its interlock coverage is enforced here. \u26a0 TWO reasons it is declared by hand rather than found: the undeclared-path scan matches on NAME and nothing about 'dtmf' fits its pattern, and dtmf_send_one (the natural unit) is inlined away at -O2 so only the command survives as a symbol.",
+      "role": "SUBSTEP"
+    },
+    "dmr_drv_tx_unkey": {
+      "interlocks": [
+        "io_abort_requested",
+        "keydown_check"
+      ],
+      "note": "clean DMR TX driver .tx_unkey \u2014 terminator + PA down",
+      "role": "PRODUCTION"
+    },
+    "dmr_over": {
+      "interlocks": [
+        "io_abort_requested",
+        "keydown_check"
+      ],
+      "note": "#196 THE one DMR voice over (mode_dmr.inc.c): enter-if-stale, tx_key (fresh IV/nonce chokepoint, TX arm, PA), tx_sustain (per-slot CHAN_D relay, release/cap), tx_unkey, RX re-arm. Called by the front-panel button, dmr2 tx, the walkie loop and walkone; tx_key/tx_sustain now have this single caller and -Os inlines them here",
+      "role": "PRODUCTION"
+    },
+    "dmr_rx_arm_stale": {
+      "interlocks": [],
+      "note": "\u2605 #360 2026-11-02. The ONE 'live RX arm != settings' test (g_arm_ctx.enc != enc || g_rx_arm_relay != dmr_rx_relay_wanted(enc)) read by every re-arm decision: radio_rx_service's onset re-arm and its cooldown-covered branch, the `dmr2 rx` entry and its hand-back. A pure predicate: no wire traffic, no device call, no PA \u2014 SUBSTEP with no interlocks, like dmr_rx_ctx. Its callers keep their own reachability. Gated by check_enc_shadows.py (definition pinned + 2 mutants).",
+      "role": "SUBSTEP"
+    },
+    "dmr_rx_crypto_arm": {
+      "interlocks": [],
+      "note": "\u2605 #138 2026-09-16. The ONE per-arm RX crypto setup (voice_keyup bootstrap, aesfh_lc_pi_reset, aesfh_voice_rx_start, comfort_run, lc77_census_reset), called by BOTH dmr_drv_rx_run (the `dmr2 rx` console listen) and radio_rx_service (the background service a boot-armed/front-panel radio runs). Sibling of dmr_rx_state_reset and declared the same way: variable writes plus crypto derivation, no hold loop, no wire traffic, no PA \u2014 hence SUBSTEP with no interlocks. It exists because aesfh_voice_rx_start had a SINGLE call site on the console path, so the front panel reached the decrypt with g_vrx.seed = NULL and AES could never work from the button.",
+      "role": "SUBSTEP"
+    },
+    "dmr_rx_ctx": {
+      "interlocks": [],
+      "note": "\u2605 #271 2026-10-04. The ONE receive engine_ctx (enc = g_enc_on, RX bootstrap nonce): a pure constructor, no wire traffic, no PA. Every return-to-receive arm (control over post-TX, voice over post-TX, service per-call, boot/keep-armed) builds its context here so the decrypt gate follows the CONFIG, not the last transmission (a data over's enc=0 had left encrypted voice playing undecrypted). Gated by check_rx_ctx.py.",
+      "role": "SUBSTEP"
+    },
+    "dmr_rx_decrypt_report": {
+      "interlocks": [],
+      "note": "\u2605 #138 2026-09-16. The ONE decrypt/acquire/transport/L6-kp REPORT, called from BOTH dmr_drv_rx_run's epilogue and `dmr2 stat`. Pure reporting \u2014 reads counters and prints; no wire traffic, no device call, no hold loop, no PA \u2014 hence SUBSTEP with no interlocks, like its sibling dmr_pi_report. It exists because these blocks were CONSOLE-ONLY (the decrypt verdict in dmr_drv_rx_run, the transport/kp blocks in the `dmr2 rx` epilogue), so a boot-armed / front-panel radio driven by radio_rx_service had NO way to read whether the decrypt worked. MEASURED: uirx arm=real with TX relayed=237 and RX svc-ticks +1254 could only be scored VOID.",
+      "role": "SUBSTEP"
+    },
+    "dmr_rx_hpl_set": {
+      "interlocks": [],
+      "note": "HPL unmute/mute on RX events, with stock's shadow so an unchanged state sends no wire traffic. \u2605 2026-09-17: it now calls hw_mute()/hw_unmute() instead of sending the codec relay itself, because the literal it used to send (0x18) was a HARDCODED GAIN that clobbered the operator's volume on every over. INTERLOCKS DELIBERATELY EMPTIED: the old keydown_check reachability was INCIDENTAL, inherited from sct_send's deep call graph \u2014 this function writes a codec mute bit and cannot enable the PA. The guard is NOT lost from any keying path: its caller dmr_rx_tick still reaches keydown_check, and that is the path the audit actually protects.",
+      "role": "SUBSTEP"
+    },
+    "dmr_rx_pi_seed": {
+      "interlocks": [],
+      "note": "#337 D2 (2026-10-15) the PI/MI re-seed, extracted from dmr_rx_tick so it runs twice per tick: before the receive and again between the receive and the decrypt feed (a PI parsed by the same receive anchors before sf_total moves). Pure state (g_lcpi -> g_vrx / voice_keyup from the wire nonce); touches no device and cannot key the PA. Its caller dmr_rx_tick keeps its own reachability.",
+      "role": "SUBSTEP"
+    },
+    "dmr_rx_ring_put": {
+      "interlocks": [],
+      "note": "#207 (2026-09-25) the ONE RX ring write, extracted from dmr_rx_tick so the ordered v3 path (which can release several frames per delivery, or none while the call head is held) and the plain/legacy paths share it. Pure RAM: copies a decrypted/silenced CHAN_D frame into g_rx_ring and counts it; touches no device, so no interlock applies. Its caller dmr_rx_tick keeps its own reachability.",
+      "role": "SUBSTEP"
+    },
+    "dmr_rx_sd_close": {
+      "interlocks": [],
+      "note": "\u2605 #360 2026-11-02 stage 2. Ends a self-decoded call (Clear RX = Stock, encryption off: no deliveries exist) \u2014 on NEW_EVENT 0x0d (stock's sct_audio_out_gate(1,0)), our own un-key, a full entry or a relay arm. Pure state + counters; no wire traffic, no PA. Gated by check_terminator_rx.py rule 12.",
+      "role": "SUBSTEP"
+    },
+    "dmr_tx_pump": {
+      "interlocks": [],
+      "note": "\u2605 #361 G13 2026-11-02 (declared once the census could see dmr_tx_*). The DATA over's un-key pump: up to 4 inbound records through the request-paced relay (tx_relay_service) while the PA is still keyed, aborting on io_abort_requested; the voice un-key waits instead (dmr_tx_drain_to_terminator, inlined into dmr_drv_tx_unkey). Gated by check_burst_route.py rule 6b.",
+      "role": "SUBSTEP"
+    },
+    "dmr_rx_sd_drop": {
+      "interlocks": [],
+      "note": "\u2605 #361 R1/R5 2026-11-02. Tears a self-decoded call down WITHOUT the call-active hold (our own key / un-key, an SCT reset or self-reported reload / re-arm, `dmr2 stop`) \u2014 dmr_rx_sd_close plus g_rx_sd_end_ms = 0. Pure state + a counter; no wire traffic, no PA. Gated by check_terminator_rx.py rule 12.",
+      "role": "SUBSTEP"
+    },
+    "dmr_rxt_ev_rebase": {
+      "interlocks": [],
+      "note": "\u2605 #361 R1 2026-11-02. THE one RX-tick event-cursor re-baseline (listen start, the service's stand-offs and live latch): scans the events it skips for a self-decoded call's 0x0d, then moves g_rxt_ev_seen. Pure state; no wire traffic, no PA. Gated by check_terminator_rx.py rule 12.",
+      "role": "SUBSTEP"
+    },
+    "dmr_rx_v3_slot_want": {
+      "interlocks": [],
+      "note": "\u2605 #361 K1 2026-11-02. THE one \"which slot did the sender key in\" rule (the in-flight v3 IV + the clock + the IV slot bit): called by the #287 follower after every delivery AND, as the voice session's slot_at_lock hook, at every IV adoption inside aesfh_voice_rx_feed (blind lock, re-acquire, re-sync) so the K-LE4 held head is decrypted under the sender's slot. Pure: reads the RTC + g_vrx, writes counters; no wire traffic, no PA. Gated by check_nonce_freshness.py (#361 K1).",
+      "role": "SUBSTEP"
+    },
+    "dmr_rx_sd_open": {
+      "interlocks": [],
+      "note": "\u2605 #360 2026-11-02 stage 2. Opens a self-decoded call on stock's two audio triggers (NEW_EVENT 0x10, a voice LC) when the arm is self-decode, and clears the terminator latch as a delivery would (#119). Pure state; no wire traffic, no PA. Gated by check_terminator_rx.py rule 12.",
+      "role": "SUBSTEP"
+    },
+    "dmr_rx_state_reset": {
+      "interlocks": [],
+      "note": "resets dmr_rx_tick's cross-tick state (incl. the 0xFF event sentinel) so every listen starts fresh",
+      "role": "SUBSTEP"
+    },
+    "dmr_rx_tick": {
+      "interlocks": [
+        "keydown_check"
+      ],
+      "note": "the radio-layer unit of RX work: ONE pass of stock's RX service tick. Driven both by the BACKGROUND service (g_radio_svc_ticks) and by the foreground listen loop",
+      "role": "RX"
+    },
+    "fm_over_impl": {
+      "interlocks": [
+        "io_abort_requested",
+        "keydown_check"
+      ],
+      "note": "#196 THE one analog FM over (mode_fm.inc.c): hw_apply(HW_TX) + WORK_MODE=2 (stock analog TX-start), hold until cap/release/abort/interlock, WORK_MODE=1 (stock analog RX arm) + hw_apply(HW_RX). Called by fm_over (`hw atx`) and radio_over (the front-panel button); noinline so the census sees it",
+      "role": "PRODUCTION"
+    },
+    "rf_tx_timed": {
+      "interlocks": [
+        "keydown_check"
+      ],
+      "note": "bare keyed carrier for RF bring-up. 2026-08-06 gained an abort + the PA cap via io_abort_requested(); the census shows +keydown_check .io_abort_requested because GCC INLINES the helper \u2014 the guard is present, the call symbol is not. Bounded independently by its own secs>10 clamp.",
+      "role": "EXPERIMENT"
+    },
+    "dmr_rx_band_landed": {
+      "interlocks": [],
+      "note": "#337 F12-1/F13-1 (2026-10-17) the ONE 'landed on a new band' hook: re-runs the AT1846S receive map (digital_rx_at1846_fork) when an RX retune crosses 300 MHz in DMR mode and the radio is not keyed. Callers: fh_hop_tick, pair_park_clear (the restore), pair_park_arm (the rendezvous). It appeared as an entry once its third caller stopped the compiler inlining it. Receive-path register writes only \u2014 it is gated on !g_tx_active and cannot enable the PA; its callers keep their own reachability.",
+      "role": "SUBSTEP"
+    },
+    "dmr_rx_ring_init": {
+      "interlocks": [],
+      "note": "\u2605 #396 2026-11-05. Stock's rx_ring_reset (ring part): empty the re-inject ring, clear the SCT request latch (stock bit 17), set the first-frame flag (stock c6). The ONE ring reset, called by the 0x0d teardown, both key paths and dmr_rx_state_reset. Pure state, no wire traffic, no PA. Gated by check_rx_underrun.py rule 8 + check_terminator_rx.py.",
+      "role": "SUBSTEP"
+    },
+    "dmr_rx_reinject_one": {
+      "interlocks": [],
+      "note": "\u2605 #396 2026-11-05. The ONE RX relay re-inject send (stock's rx_reinject_send): the ring's oldest decrypted frame, else the #272 silence frame. Called only by the delivery half of stock's consume gate (a delivery answering a latched request) and the #272 second-request answer. One CHAN_D write to the SCT inside an RX call; no PA. Gated by check_rx_underrun.py rules 1, 2, 7.",
+      "role": "SUBSTEP"
+    },
+    "dmr_rx_pm82_hunt": {
+      "interlocks": [],
+      "note": "#401 2026-11-06. Stock sct_send_process_mode_1a(0x82) as teardown A (dmr_rx_teardown_a) sends it: the ONE RX 'back to HUNT' send (05 1a 82 + 2 ms). Called by dmr_rx_tick's three hunt arms only: the pre-deliver carrier/slot loss (state 1), stock's slot-lost re-hunt on 0x08/0x11 for the call's slot, and the 0x0d teardown (state 2). One SCT field write inside an RX call; cannot key the PA. Order vs the stash reset and the CALL_SLOT latch gated by check_terminator_rx.py (R15-1) and check_analog_stock.py (R4S-4).",
+      "role": "SUBSTEP"
+    },
+    "dmr_tx_unkey_wait": {
+      "interlocks": [
+        "io_abort_requested",
+        "keydown_check"
+      ],
+      "note": "\u2605 #443 2026-11-10 the voice un-key's ONE relay loop, now its own function because both of its waits call it: until the SCT takes the terminator (dmr_tx_drain_to_terminator, ready-for-next, 410 ms) and then until it reports the message complete (dmr_tx_wait_complete, the 17 0a self-report, DMR_UNKEY_DONE_WAIT_MS 2000 from the un-key start). Request-paced relay (tx_relay_service) + hop ticks while the PA is still keyed, aborting on io_abort_requested (which runs keydown_check). \u2605 #443 Fix 1b: and FIRST, before the terminator, stock's release hold (dmr_tx_release_hold, inlined: the same loop on a counter nothing moves, DMR_UNKEY_RELEASE_HOLD_MS 150; stock ptt_release_wait sleeps >=30 ticks of 5 ms before the stop). Gated by check_burst_route.py rules 6b + 6c + 6d.",
+      "role": "SUBSTEP"
+    }
+  },
+  "retired": {
+    "aes_rx_run": {
+      "note": "",
+      "removed_by": "e2c0d95c sweep: 24 retirement-orphaned functions removed \u2014 with a TOOL, ",
+      "role": "RX"
+    },
+    "digital_tx_run": {
+      "note": "legacy dPMR/DMR run loop; the dPMR PTT path still needs it",
+      "removed_by": "0a714090 legacy: DELETE the legacy DMR TX relay \u2014 it is now unreachable ",
+      "role": "EXPERIMENT"
+    },
+    "dmr_entry_replay": {
+      "note": "",
+      "removed_by": "e2c0d95c sweep: 24 retirement-orphaned functions removed \u2014 with a TOOL, ",
+      "role": "RX"
+    },
+    "dmr_rx_active_watch": {
+      "note": "",
+      "removed_by": "ba42b339 ui: ONE renderer at last \u2014 retire render_dashboard, fix the lef",
+      "role": "RX"
+    },
+    "dmr_rx_idle_loop": {
+      "note": "",
+      "removed_by": "e2c0d95c sweep: 24 retirement-orphaned functions removed \u2014 with a TOOL, ",
+      "role": "RX"
+    },
+    "dpmr_rx_entry": {
+      "note": "",
+      "removed_by": "5e77df11 cleanup batch 1: remove 41 dead g_dpmr_* symbols \u2014 PROVEN INERT",
+      "role": "RX"
+    },
+    "hw_dmr_tx_direct": {
+      "note": "the DIRECT plain path: SCT self-sources the voice (silent hold, MCU steps out) \u2014 the clean-capture stock-TX wire. Renamed from hw_dmr_tx_plain 2026-08-12. KEPT (not retired): the 2026-08-12 decode A/B proved it is CLEANER than the relay for plain (audio_err 0 vs 6), because plain needs no MCU round-trip. This is the default plain path.",
+      "removed_by": "\u26a0 CORRECTED 2026-09-04: NOT deleted. Still DEFINED at engine.inc.c:3007 (__attribute__((noinline)) static int) but UNREFERENCED, so -O2 does not emit it and the census cannot see it. 0a714090 deleted hw_dmr_tx_relay and left this sibling behind. It is DEAD CODE pending removal in the unused-function cleanup, not a retired live path. The first classification used a `^static` grep that cannot match an __attribute__ prefix.",
+      "role": "PRODUCTION"
+    },
+    "hw_dmr_tx_engine_path": {
+      "note": "engine-routed wrapper",
+      "removed_by": "0a714090 legacy: DELETE the legacy DMR TX relay \u2014 it is now unreachable ",
+      "role": "EXPERIMENT"
+    },
+    "hw_dmr_tx_relay": {
+      "note": "PM=0x02 MCU-relay TX: reads each AMBE frame off CHAN_D and feeds it back, encrypting when armed. \u2605 THE production path for ENCRYPTED voice (the round-trip is required to touch each frame). Renamed from hw_dmr_tx_aes 2026-08-12. Also does plain (encrypt=0) but the relay adds ~6 audio_err; plain should use hw_dmr_tx_direct.",
+      "removed_by": "4f03e9b7 fix: the PTT lockup (my regression) and the E-0102 codec NO REP",
+      "role": "PRODUCTION"
+    },
+    "hw_enter_dmr_rx": {
+      "note": "",
+      "removed_by": "0a714090 legacy: DELETE the legacy DMR TX relay \u2014 it is now unreachable ",
+      "role": "RX"
+    },
+    "rx_observe": {
+      "note": "",
+      "removed_by": "e2c0d95c sweep: 24 retirement-orphaned functions removed \u2014 with a TOOL, ",
+      "role": "RX"
+    },
+    "rx_push_observe": {
+      "note": "",
+      "removed_by": "e2c0d95c sweep: 24 retirement-orphaned functions removed \u2014 with a TOOL, ",
+      "role": "RX"
+    }
+  }
+}

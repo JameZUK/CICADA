@@ -1,0 +1,154 @@
+# Changelog
+
+This file lists what each release of CICADA contains, newest first. Versions follow
+[semantic versioning](https://semver.org/). Bench figures for the main features are in the [README](README.md); every
+one of them was measured into dummy loads or attenuators and says nothing about on-air behaviour (see the
+[disclaimer](DISCLAIMER.md)).
+
+## 1.0.0 — 2026-12-01 — first public release
+
+The first public release of the firmware, its cryptography library, the build checks and the bench harness, for the
+AnyTone AT-D878UV and AT-D878UVII Plus.
+
+### Voice encryption
+
+- AES-256 in counter mode over the compressed AMBE+2 voice frames, applied between the baseband's vocoder and its
+  modulator: the signal on air is an ordinary DMR burst, with no added bandwidth.
+- A key that moves with time: each transmission is keyed from the root seed and the 30-second time slot it starts in.
+  The receiver rebuilds the slot from its own clock, so the two clocks need only roughly agree.
+- A fresh IV for every transmission, never reused: pairing gives each radio its own half of the IV space. A radio with
+  no key, no IV half or no plausible clock refuses to transmit encrypted and says why, rather than air voice that
+  cannot be decoded.
+- A separate key for every channel, derived from the pairing key and the channel's frequency and colour code, with no
+  extra pairing.
+- Late entry: a receiver that missed a call's header locks onto the key stream mid-call. The start of each call is
+  held and played once it has been decrypted, so short overs lose nothing.
+- **Garble Mute** (on by default) mutes a call whose key stream stops matching instead of playing noise.
+- **Clear RX** chooses how a radio with encryption off plays a clear call: relayed through the radio's processor (the
+  default) or by the baseband alone, as stock does.
+
+### Frequency hopping
+
+- **Slow hopping**: a new channel every 8 s, from the seed, the time and the channel. The retune takes about 123 µs and
+  is hidden inside the DMR guard interval. A channel change that falls at the start of a call waits until the call has
+  started, so the start stays whole.
+- **Burst hopping**: on an encrypted call, a new channel every TDMA burst (Burst 1), or every 2nd, 3rd or 6th burst.
+  The call returns to its slow-hopping rendezvous channel for 4 of every 16 superframes, so a receiver that joined late
+  or dropped out can find it again.
+- **Cross-band hopping**: one plan can span VHF and UHF, and a call follows it across bands mid-over (**Band Change**:
+  Live, or Per Over to keep each over in one band). Plans have covered all of 400–480 MHz and 136–174 MHz together.
+- **Each channel is its own net**: its own hop plan, its own Hopping setting (Off, Slow, Burst 1/2/3/6) and its own
+  key. Radios on different channels, or different colour codes, do not hear each other.
+- **Plan sharing**: one radio is the plan master; **Send to Net** carries its plan to the paired radios,
+  **Plan Advert** repeats it every 2 minutes, **Take Master** takes over from a master that has gone, and the **Plan ID**
+  fingerprint shows at a glance whether two radios hold the same plan.
+- **TX Lead-in** (Full by default, hopping channels only) keeps the carrier on between bursts, so the receiver no longer
+  loses the first voice frame of each burst.
+- **Hop Conceal** (off by default) replaces a frame damaged by a hop with the one before it.
+- **Carrier Park** lets a burst-hopping call go when its carrier drops.
+- A keyed hop adds no measurable click to the transmitted audio: the retune writes the frequency first and switches
+  the transmitter enable in a few microseconds.
+
+### Pairing
+
+- **Pair Radios**: a wizard on both radios, one screen per step. One radio shows a six-digit code and the other types
+  it in; the radios run a SPAKE2 exchange over the air, prove to each other that they derived the same key, hand over
+  the hop plan, and both say **PAIRED**, or **NOT PAIRED** with the reason and nothing changed.
+- The wizard sets the radio up for the exchange itself (DMR, colour code 1, time slot 1, the pairing channel, hopping
+  paused) and gives every setting back however it ends.
+- **Wipe Keys** erases the pairing key.
+
+### Control messages and Radio Check
+
+- Authenticated, replay-protected control messages carried in DMR data bursts. A message to one radio is resent until
+  it is acknowledged, as DMR confirmed data is; data bursts start at Low power and step up one level per retry.
+- **Radio Check range test**: hold PTT and talk; every paired radio that heard you reports how much of the over it
+  holds, then plays the first 5 s back, and the screen scores each radio both ways. **Replay** runs it again. Each
+  report is sent twice; a radio whose report was lost but whose echo arrived reads "no report".
+- **Range Replies** (Keys & PTT) turns this radio's answers off.
+- **The silent check**: an authenticated ping that only paired radios can answer, with each radio's round trip and the
+  signal both ways.
+- A roster of who is here. Radios learn each other's names over the air and keep them across a restart.
+
+### Time
+
+- Over-the-air time sync. The plan master is the net's time authority, and the other radios follow it in the
+  background: at boot, after pairing and every **Auto Sync** period, never during a call.
+- Sub-second clock reading and correction; small offsets are corrected at every sync.
+- A radio whose clock reads earlier than its own firmware was built takes the master's time in one step, and refuses
+  to transmit encrypted until it has a plausible clock.
+- A radio whose master has gone asks less and less often (2 minutes, doubling to 32).
+- The GPS receiver is powered and its data parsed, as on stock (**Time & GPS › GPS**).
+
+### Transmit power
+
+- **Very Low, Low, Middle, High and Turbo**, each from the radio's own factory calibration, as stock reads it.
+- **Auto Power** keeps the voice level as low as the link allows, steered by authenticated probes and the strength the
+  other radio reports, and holds rather than climbing when the two radios' clocks disagree.
+- As on stock, the radio refuses to transmit with its battery below 6.01 V.
+
+### Channels and FM
+
+- 64 named memory channels, each with its own frequency, mode, power, colour code, time slot, talk group, call type,
+  encryption and FM settings. **New Channel**, **Name** and **Delete**. Channels are numbered 1–64 on the screen and in
+  the console alike.
+- Analog FM: Wide or Narrow, CTCSS (51 tones) and DCS (512 codes) sent and decoded, CTC/DCS squelch, the squelch-tail
+  tone, and a repeater split (**Tx Freq**).
+- Changing a channel between DMR and FM takes a tenth of a second or less, as on stock.
+- The FM broadcast radio (**Tools › FM Radio**) and the 1750 Hz tone burst (**TBST Send**) on a side key.
+
+### Audio
+
+- Stock's two mic levels (**Mic Level DMR**, **Mic Level FM**), **Squelch Level**, **Key Tone**, **Roger Beep** and
+  **Squelch Tail**.
+- **Sound**: stock's four "Enhance Sound" equaliser profiles (Normal, Mic Enhance, Indoor, Outdoor); Mic Enhance by
+  default.
+- **Mic Gate**: the codec's noise gate on digital transmit (on by default), so the microphone gain does not climb in a
+  pause.
+- **Vocoder**: the vocoder's noise suppression and level control (Stock, No NS, AGC, or both).
+- A clear call carries all 49 of the vocoder's voice bits.
+- **Busy Hold**: a press while a call is being received waits, and keys once the call has ended. **Talk Permit** plays
+  a short tone before the key (after a held press, or on every key).
+- **TX Timer** (off by default).
+
+### Display, menus and keys
+
+- A main screen built around the live frequency: the channel's number and name, the mode, who an over goes to,
+  `AES-256` or `Clear`, who is talking or was last heard, and on a hopping channel a ribbon showing where the channel
+  on the air sits in the hop set.
+- A status bar with stock's S-meter, encryption, hopping, time sync, data, GPS, a battery gauge with a low-battery
+  warning, and the clock.
+- A menu of nine groups laid out like the keypad (Quick, Channel, Security, Hopping, Audio, Display, Tools, Keys,
+  System). Every setting has one home and is saved as it is changed; `#` shows a row's help; an action that transmits
+  or erases asks first; inside the menu the knob moves the cursor; holding RED goes straight home.
+- **Hop View** (how well each hop channel is heard), **Signal** (the received level), **System › Status** and
+  **About** (including the baseband version as read from the chip), a fault log and a boot log.
+- Stock's programmable keys: PF1, PF2, Top, P1 and P2, each with a short and a long function.
+- The screen wakes for a received call; the top LED is green while receiving and red while transmitting.
+- Smoothed type from the Chakra Petch font, with a 5×7 fallback.
+
+### Storage
+
+- Identity, settings, channels and hop plans in a power-cut-safe store in four NAND blocks that the stock firmware
+  gives to its voice recorder. The factory calibration and the identity blocks are never written.
+- The root seed is stored sealed: encrypted and authenticated under a key bound to the MCU, so the NAND alone reveals
+  nothing; Wipe Keys forgets that key and so erases every copy.
+- The store writes nothing until a verified backup of that radio's whole NAND has armed it.
+
+### For developers
+
+- `crypto-core/`: SHA-256, SHA-512, AES-256, HMAC, HKDF, AES-CMAC, X25519, Ed25519 and SPAKE2 in freestanding C, tested
+  against published vectors on the host and compiled into the firmware unchanged.
+- The monitor console: the serial command line the firmware is developed through, with every command in its help.
+- Well over a hundred build gates, each proven by reintroducing the fault it catches; host tests of the parsers, state
+  machines and protocols; a screen renderer that draws the firmware's own screens on the host.
+- The bench harness (`bench/benchctl.py`) and its recipes.
+
+### Known limitations
+
+- Burst hopping is a weak-signal mode: at close range the RF chip's receiver restart at every hop costs about a third
+  of the sub-frames. Slow hopping is the default.
+- Two radios very close together overload each other's receivers, which costs data (pairing, reports) first.
+- A range-test request is sent once, without a retry: if the screen says "No reply", ask again.
+- A GPS fix has not yet been seen on hardware.
+- See [SECURITY.md](SECURITY.md) for the known limits of the security design.

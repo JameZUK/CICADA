@@ -1,0 +1,74 @@
+# Regenerable firmware build outputs (use `make`; curated copies live in prebuilt/)
+firmware/*/*.elf
+firmware/*/*.bin
+firmware/*/*.map
+*.o
+
+# crypto-core host test executables (rebuild with `make -C crypto-core`)
+# bindiff's baseline snapshot — a 263 KB binary scratch file, NOT source. It was committed 4x by
+# accident before this entry existed (git add -A in the cleanup commits).
+/firmware/monitor/.bindiff
+/crypto-core/test_hop_skew
+/crypto-core/test_sfc_wrap
+/crypto-core/test_replay
+/crypto-core/test_rx_resync
+/crypto-core/test_acq_span
+/crypto-core/test_acq_span_span4
+/crypto-core/test_reslip_widen
+/crypto-core/test_reslip_widen_narrow
+crypto-core/test_timesync
+/crypto-core/test_prims
+/crypto-core/test_kdf
+/crypto-core/test_curve
+/crypto-core/test_ed25519
+/crypto-core/test_identity
+/crypto-core/demo
+/crypto-core/demo_kex
+/crypto-core/demo_spake2
+/crypto-core/demo_voice
+
+# Python
+__pycache__/
+*.pyc
+
+# Editor / OS cruft
+*.swp
+*~
+.DS_Store
+crypto-core/test_interop
+crypto-core/golden_vectors
+.playwright-mcp/
+crypto-core/test_control
+backups/
+
+# Third-party RE artifacts (copyright / large / regenerable — kept local only)
+AT_Flash_Utility_v3.exe
+D868UVE.bas
+vbdec.7z
+jr.html
+*.hex
+
+# Session scratch/working dir (venv + throwaway helper scripts; not project deliverables)
+/scratchpad/
+
+/crypto-core/test_iv_reuse
+/crypto-core/test_iv_advance
+/crypto-core/test_voice_v3_e2e
+
+# crypto-core build artifacts (bare binaries; sources .c stay tracked)
+/crypto-core/test_*
+!/crypto-core/test_*.c
+/crypto-core/demo
+/crypto-core/demo_*
+!/crypto-core/demo_*.c
+/crypto-core/golden_vectors
+/crypto-core/tools/gen_v3_fixtures
+/crypto-core/v3fx_fi/
+# benchctl's teardown journal when benchctl runs from the repo (host selftests); the real one lives on the lab.
+# (A trailing `# comment` on a pattern line is PART of the pattern in gitignore — this entry never matched until 2026-11-07.)
+bench/restore_pending.json
+
+# A bench's own site file (radio serials, the shared seed, the bench host): never committed. Copy
+# bench/site.example.json to bench/site.json; bench/deploy.sh installs it beside benchlib.py on the bench host.
+/bench/site.json
+/tools/site.json

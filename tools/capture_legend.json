@@ -1,0 +1,1347 @@
+{
+  "_doc": "SINGLE SOURCE OF TRUTH for iocap capture semantics. Read by ALL tools via iocap_names.py. Do NOT hardcode lookups in any tool. conf: proven=cited authority (vendor table / datasheet / bench-RE); inferred=working hypothesis, rendered marked. Regen vendor SCT fields: `iocap_names.py --regen TABLE`. AT1846S regs and SCT/HPI fields are SEPARATE namespaces. Whenever new RE UNDERSTANDS a register/field/value/pin, ADD it here (name+conf+src) in the SAME change — this legend is the single source every analysis tool reads, so recording knowledge here makes it reusable forever. A finding not added here is lost to the next analysis.",
+  "sct_fields": {
+    "0x02": {
+      "name": "VOCODER_CMODE",
+      "conf": "proven",
+      "src": "vendor command table; bit names from CT3258 Packet Interface s1.2.2 (VOCODER_CMODE); stock's values from the D878 image and the stock captures",
+      "rw": "N",
+      "purpose": "The vocoder's mode flags. One byte, vendor default 0x08.",
+      "len": 2,
+      "layout": {
+        "byte0": "field id 0x02",
+        "byte1": "bit7 AMBE_COMP (\"AMBE compatibility\", not documented beyond its name; stock 0) | bits 6-5 reserved 0 | bit4 not named in the vendor table: stock sets it when the MCU relays the vocoder frames (0x18) and clears it otherwise (0x08) | bit3 NS = noise suppression (stock 1) | bit2 reserved 0 | bit1 TD = tone detection (stock 0) | bit0 AGC = the vocoder's own automatic gain control (stock 0; the codec chip's AGC is used instead). We send stock's two values."
+      }
+    },
+    "0x08": {
+      "name": "VOCODER_TONE",
+      "vendor_name": "VOCODE_TONE",
+      "conf": "proven",
+      "src": "CT3258 Packet Interface s1.2.5 Tables 1-11/1-12/1-13 (format, bit meanings, tone map); D878 sct_vocoder_tone @flash 0x080863d4 + its descriptor builder @0x0808c68e and the two enqueue sites 0x08069aca/0x08069b22 (stock's own values)",
+      "purpose": "\"Force the ENCODER to transmit a tone frame\" (vendor wording). This is the TRANSMITTED-tone facility: the tone is generated inside the vocoder, so it enters the AMBE stream and the FAR END hears it. Distinct from LOCAL_TONE (0x1f), which is the SCT's own generator into the codec DAC and is heard only locally. Also used in reverse to REPORT a detected DTMF/single tone to the MCU.",
+      "len": 4,
+      "layout": {
+        "byte0": "field id 0x08",
+        "byte1": "Tone Configuration: bit0 = tone on/off; bit1 = direction (0 near end, 1 far end); bit2 = optional 16-bit frequency field present; bits 7-3 reserved. Stock sends 0x03 (on + far end).",
+        "byte2": "Tone Data. 0x05-0x7A = SINGLE TONE at value * 31.25 Hz (156.25 Hz .. 3812.5 Hz). 0x80-0x8F DTMF 0-9,A-D,*,#; 0x90-0x9F KNOX; 0xa0 dial; 0xa1 ring; 0xa2 busy; 0xa3 call-progress. 0x00-0x04 and 0x7B-0x7F invalid. Vendor default 0x80.",
+        "byte3": "Amplitude scale in dB, +3 dB .. -90 dB. Vendor default -10 dB = 0xF6, which is the constant stock hardcodes at flash 0x0808c6bc.",
+        "byte4-5": "16-bit tone frequency, ONLY present when byte1 bit2 is set. Stock never sets that bit."
+      },
+      "stock_usage": "Stock's ONLY use is DTMF-over-air on a keypress during a call: sct_cmd 0x0c -> vocoder_tone_play(key) @0x08069ad0 maps the key id to a DTMF index and sends {0x03, 0x80|idx, 0xF6}; the release path sends {0x00, 0x00, 0xF6}. The key->index map is 1..10 -> 0..9 (DTMF \"0\"..\"9\"), 11 -> 14 (*), 19/20 -> 10/11 (A/B), 15/16 -> 12/13 (C/D), else 15 (#). Stock NEVER uses the 0x05-0x7A single-tone range.",
+      "dtmf_map": {
+        "chars": "0123456789ABCD*#",
+        "note": "Tone Data 0x80|index, index 0..15. The CHARACTER ORDER is the vendor's (Table 1-13: DTMF 0-9,A-D,*,#) and this is the single source for it -- firmware/monitor/src/sound/dtmf.inc.c's dtmf_idx() is gated against this string by check_vocoder_tone.py. Stock corroborates the ORDER but not the characters: its map is over its own keypad scan ids, which we have not independently identified, so only the fact that it is a bijection onto 0..15 is taken from the image.",
+        "conf": "proven",
+        "src": "CT3258 Packet Interface s1.2.5 Table 1-13; corroborated by D878 vocoder_tone_play @flash 0x08069ad0 (16 distinct indices, `add.w r0,r4,#0x80` at 0x08069b14)"
+      },
+      "rw": "Y"
+    },
+    "0x10": {
+      "name": "VOCODER_SEL",
+      "conf": "proven",
+      "src": "vendor command table (name); D878 sct_vocoder_sel_relay_10 @ELF 0x080a2304 + CT3258 Table 1-15 (values, semantics); bench per-step arm timing (cost)",
+      "values": {
+        "0x04": "AMBE+2 vocoder (CT3258 Table 1-15 'AMBE+2'). ⚠ SELECTING IT MAKES THE SCT RELOAD THE VOCODER — measured 1199 ms on a warm chip. Stock NEVER sends this value on the DMR channel-entry path.",
+        "0x0c": "active-decode relay — the value stock moves to when a CALL STARTS.",
+        "0x10": "Analog (CT3258 Table 1-15 'Analog'; D878 analog-autodetect). Stock's IDLE / SYNC-SEARCH state on a DMR channel."
+      },
+      "semantics": "Stock writes this field ONLY from sct_vocoder_sel_relay_10 (D878 ELF 0x080a2304), which GUARDS every send on the value already held (the last value sent / the configured mode) and toggles just 0x10 <-> 0x0c. Its three call sites are all in dmr_voice_slot_fsm and pass only 0 (teardown) and 1 (enter call) — nothing passes 2 — so stock never touches the vocoder from a channel entry at all; it is per-call machinery. Stock waits up to 50000 ms for the echo (sct_echo_wait), the longest budget in the image.",
+      "cost": "CHANGING the value costs a vocoder reload; re-sending the SAME value is what stock's guard exists to avoid. Our dmr_rx_enter used to send 0x04 then 0x10 — load AMBE+2, then discard it for Analog — which was 1571 ms of a 1925 ms arm and exhausted ARM_TOTAL_MS so 14 of 25 entry steps never ran. Sending only the call's value: arm 1925 -> 382 ms, arm-skip 14 -> 0.",
+      "rw": "N"
+    },
+    "0x14": {
+      "name": "bearer/heartbeat",
+      "conf": "inferred",
+      "src": "RE: cadence_probe (0x14 never arrives; role unproven)",
+      "rw": "N"
+    },
+    "0x15": {
+      "name": "LOW_POWER",
+      "conf": "proven",
+      "src": "vendor command table",
+      "rw": "N"
+    },
+    "0x16": {
+      "name": "PARITY",
+      "conf": "proven",
+      "src": "vendor command table",
+      "rw": "N"
+    },
+    "0x18": {
+      "name": "WORK_MODE_RX",
+      "conf": "proven",
+      "src": "CT3258 Packet Interface Table 1-21 (bit layout + mode values) and the CT3258 datasheet power table (Full Duplex 110.592 MHz / 37 mA vs Half Duplex 61.44 MHz / 22 mA); values corroborated on stock's wire (01/00/02 observed, 03 never)",
+      "layout": {
+        "bit7": "Two Point Modulation Disable (0 = enabled in TX)",
+        "bit6": "Special SCT3700 calibration loop enable",
+        "bits5-4": "reserved",
+        "bits3-0": "Work Mode: 0 Idle, 1 RX, 2 TX, 3 FULL DUPLEX"
+      },
+      "note": "DUPLEX IS DOCUMENTED FOR DIRECT MODE, not repeater-only: the spec's own call procedures say 'Set CT3258 in TX or DUPLEX' (s2.4.1.4, whose next step is 'CALL_START, for peer-to-peer voice call') and 'Set CT3258 in RX or DUPLEX' (s2.4.1.5), with the analog pair s2.4.9.1/2 identical. ⚠ STOCK HAS NEVER BEEN OBSERVED SENDING MODE 3 — every captured frame is 01 RX (x19), 00 Idle (x7) or 02 TX (x3) — so there is no stock sequence to copy for duplex.",
+      "rw": "Y"
+    },
+    "0x19": {
+      "name": "CARRIER",
+      "conf": "proven",
+      "src": "vendor command table",
+      "rw": "N"
+    },
+    "0x1a": {
+      "name": "PROCESS_MODE",
+      "conf": "proven",
+      "src": "vendor command table",
+      "rw": "N"
+    },
+    "0x1c": {
+      "name": "DEMOD_GAIN",
+      "conf": "proven",
+      "src": "vendor command table",
+      "rw": "Y"
+    },
+    "0x1d": {
+      "name": "REPORT_FIELD",
+      "conf": "proven",
+      "src": "vendor command table",
+      "rw": "NX"
+    },
+    "0x1e": {
+      "name": "BER_REPORT",
+      "conf": "proven",
+      "src": "vendor command table",
+      "rw": "Y"
+    },
+    "0x1f": {
+      "name": "LOCAL",
+      "conf": "proven",
+      "src": "vendor command table",
+      "rw": "N"
+    },
+    "0x20": {
+      "name": "CALL_START",
+      "conf": "proven",
+      "src": "vendor command table",
+      "rw": "N"
+    },
+    "0x21": {
+      "name": "CALL_END",
+      "conf": "proven",
+      "src": "vendor command table",
+      "rw": "N"
+    },
+    "0x22": {
+      "name": "CONNECT",
+      "conf": "proven",
+      "src": "vendor command table",
+      "rw": "NP"
+    },
+    "0x23": {
+      "name": "DISCONNECT",
+      "conf": "proven",
+      "src": "vendor command table",
+      "rw": "NP"
+    },
+    "0x24": {
+      "name": "PI-hdr-A",
+      "conf": "proven",
+      "src": "RE: PI header pair (vendor table: DPMR_ACK)",
+      "rw": "NP"
+    },
+    "0x25": {
+      "name": "PI-hdr-B",
+      "conf": "proven",
+      "src": "RE: PI header pair (vendor table: SYS_INFO)",
+      "rw": "NP"
+    },
+    "0x26": {
+      "name": "ANALOG_SUB_AUDIO",
+      "conf": "proven",
+      "src": "vendor command table"
+    },
+    "0x28": {
+      "name": "ADDRESSING_MODE",
+      "conf": "proven",
+      "src": "vendor command table",
+      "rw": "NP"
+    },
+    "0x29": {
+      "name": "GROUP_ID",
+      "conf": "proven",
+      "src": "vendor command table",
+      "rw": "YP"
+    },
+    "0x2c": {
+      "name": "MOD_GAIN",
+      "conf": "proven",
+      "src": "vendor command table",
+      "rw": "N"
+    },
+    "0x2d": {
+      "name": "CODEC_SELECT",
+      "conf": "proven",
+      "src": "vendor command table",
+      "rw": "N"
+    },
+    "0x2e": {
+      "name": "SET_I2C_ADDR",
+      "conf": "proven",
+      "src": "vendor command table",
+      "rw": "N"
+    },
+    "0x2f": {
+      "name": "SYNC_MISS_CNT",
+      "conf": "proven",
+      "src": "CT3258_packet_interface 1.2.35 + field-summary table (0x2F 'Set the number of Sync miss'); stock sends 0x01 at RX entry (its boot RX-arm capture)",
+      "semantics": "Threshold of sync miss to EXCEED before the SCT reports NEW_EVENT 8. 0-254 = threshold, 255 = never report. DEFAULT 255. Stock and we both send 1.",
+      "rw": "N"
+    },
+    "0x30": {
+      "name": "Q_PRO_VER",
+      "conf": "proven",
+      "src": "vendor command table",
+      "rw": "Y"
+    },
+    "0x31": {
+      "name": "Q_HW_VER",
+      "conf": "proven",
+      "src": "vendor command table",
+      "rw": "Y"
+    },
+    "0x32": {
+      "name": "Q_SW_VER",
+      "conf": "proven",
+      "src": "vendor command table",
+      "rw": "Y"
+    },
+    "0x39": {
+      "name": "DC_OFFSET",
+      "conf": "proven",
+      "src": "vendor command table",
+      "rw": "N"
+    },
+    "0x3c": {
+      "name": "ANALOG_CONFIG",
+      "conf": "proven",
+      "src": "vendor command table",
+      "rw": "N"
+    },
+    "0x3d": {
+      "name": "CTC_PARAM",
+      "conf": "proven",
+      "src": "vendor command table",
+      "rw": "N"
+    },
+    "0x46": {
+      "name": "DPMR_PREAMBLE_LENGTH",
+      "conf": "proven",
+      "src": "vendor command table",
+      "rw": "N"
+    },
+    "0x4b": {
+      "name": "DPMR_END_UE",
+      "conf": "proven",
+      "src": "vendor command table",
+      "rw": "YF"
+    },
+    "0x4c": {
+      "name": "DPMR_FS1",
+      "conf": "proven",
+      "src": "vendor command table",
+      "rw": "YF"
+    },
+    "0x50": {
+      "name": "DPMR_CALLED_ID",
+      "conf": "proven",
+      "src": "vendor command table"
+    },
+    "0x51": {
+      "name": "DPMR_OWN_ID",
+      "conf": "proven",
+      "src": "vendor command table"
+    },
+    "0x52": {
+      "name": "DPMR_CALLED_ID_BCD",
+      "conf": "proven",
+      "src": "vendor command table",
+      "rw": "YFP"
+    },
+    "0x53": {
+      "name": "DPMR_OWN_ID_BCD",
+      "conf": "proven",
+      "src": "vendor command table",
+      "rw": "YFP"
+    },
+    "0x54": {
+      "name": "DPMR_M_V_F",
+      "conf": "proven",
+      "src": "vendor command table",
+      "rw": "YFP"
+    },
+    "0x56": {
+      "name": "DPMR_SLD",
+      "conf": "proven",
+      "src": "vendor command table",
+      "rw": "YFP"
+    },
+    "0x57": {
+      "name": "DPMR_HT_CI",
+      "conf": "proven",
+      "src": "vendor command table",
+      "rw": "YFP"
+    },
+    "0x58": {
+      "name": "DPMR_ET",
+      "conf": "proven",
+      "src": "vendor command table"
+    },
+    "0x59": {
+      "name": "DPMR_HT",
+      "conf": "proven",
+      "src": "vendor command table"
+    },
+    "0x5a": {
+      "name": "DPMR_CI",
+      "conf": "proven",
+      "src": "vendor command table"
+    },
+    "0x5b": {
+      "name": "DPMR_STAT",
+      "conf": "proven",
+      "src": "vendor command table"
+    },
+    "0x5c": {
+      "name": "DPMR_CC",
+      "conf": "proven",
+      "src": "vendor command table",
+      "rw": "YFP"
+    },
+    "0x5d": {
+      "name": "DPMR_ARQ",
+      "conf": "proven",
+      "src": "vendor command table"
+    },
+    "0x5e": {
+      "name": "DPMR_WAIT",
+      "conf": "proven",
+      "src": "vendor command table"
+    },
+    "0x77": {
+      "name": "DMR_CC (type 0x05, outbound) / LC-burst (type 0x30, inbound)",
+      "conf": "proven",
+      "src": "CT3258_packet_interface table: DMR_CC 0x77 type 5 len 2 'DMR Color Code'; the type-0x30 inbound LC burst from RE of stock's receive captures",
+      "rw": "YD"
+    },
+    "0x01": {
+      "name": "CHAN_D(voice/AMBE)",
+      "conf": "proven",
+      "src": "RE: CHAN_D carries each AMBE frame's 49 info bits"
+    },
+    "0x0c": {
+      "name": "carrier-heartbeat",
+      "conf": "inferred",
+      "src": "RE: TX/RX port work (unproven)"
+    },
+    "0x79": {
+      "name": "DMR_CALL_OPTION",
+      "conf": "proven",
+      "src": "CT3258_packet_interface table: DMR_CALL_OPTION 0x79 type 5 len 6",
+      "rw": "ND"
+    },
+    "0x6c": {
+      "name": "SQ_LEVEL",
+      "conf": "proven",
+      "src": "CT3258_packet_interface 1.2.70 Table 1-151 (write) + read format p78; stock's factory calibration sq_factory_cal @D878 ELF 0x0809c3d0",
+      "semantics": "WRITE 13B: id | GAIN_ADJUST | EXT_LNA_GAINL | Forced-RF-Gain | OOBE_INTV(x1.333ms) | OOBE_HI_D(2) | OOBE_LO_D(2) | OOBE_HI_A(2) | OOBE_LO_A(2). Defaults HI 0x4000 LO 0x0400. READ 6B: NB_RSSI | WB_RSSI | OOBE(2) | Inband(2); real dBm = value-137. Stock's thresholds are a PER-UNIT factory calibration result (RAM 0x2000fa8e), not a constant.",
+      "rw": "YR"
+    },
+    "0x05": {
+      "name": "AFC_CONFIG",
+      "conf": "proven",
+      "src": "CT3258 Packet Interface Table 1-5 (field overview)",
+      "rw": "YR"
+    },
+    "0x06": {
+      "name": "COMPANDER_CONFI",
+      "conf": "proven",
+      "src": "CT3258 Packet Interface Table 1-5 (field overview)",
+      "rw": "N"
+    },
+    "0x0a": {
+      "name": "ANALOG_FEATURE",
+      "conf": "proven",
+      "src": "CT3258 Packet Interface Table 1-5 (field overview)",
+      "rw": "N"
+    },
+    "0x12": {
+      "name": "VOCODER_INI",
+      "conf": "proven",
+      "src": "CT3258 Packet Interface Table 1-5 (field overview)",
+      "rw": "N"
+    },
+    "0x17": {
+      "name": "ACK_MESSAGE",
+      "conf": "proven",
+      "src": "CT3258 Packet Interface Table 1-5 (field overview)",
+      "rw": "N"
+    },
+    "0x1b": {
+      "name": "NEW_EVENT",
+      "conf": "proven",
+      "src": "CT3258 Packet Interface Table 1-5 (field overview)",
+      "rw": "YX"
+    },
+    "0x27": {
+      "name": "CALL_MATCH",
+      "conf": "proven",
+      "src": "CT3258 Packet Interface Table 1-5 (field overview)",
+      "rw": "N"
+    },
+    "0x2a": {
+      "name": "SCRAMBLER_SEED",
+      "conf": "proven",
+      "src": "CT3258 Packet Interface Table 1-5 (field overview)",
+      "rw": "NP"
+    },
+    "0x33": {
+      "name": "Q_CID_SN",
+      "conf": "proven",
+      "src": "CT3258 Packet Interface Table 1-5 (field overview)",
+      "rw": "Y"
+    },
+    "0x36": {
+      "name": "DMR_GROUP_ID",
+      "conf": "proven",
+      "src": "CT3258 Packet Interface Table 1-5 (field overview)",
+      "rw": "YD"
+    },
+    "0x3e": {
+      "name": "VOCODER_IO_SET",
+      "conf": "proven",
+      "src": "CT3258 Packet Interface Table 1-5 (field overview)",
+      "rw": "NP"
+    },
+    "0x41": {
+      "name": "MODOUT_CONFIG",
+      "conf": "proven",
+      "src": "CT3258 Packet Interface Table 1-5 (field overview)",
+      "rw": "N"
+    },
+    "0x42": {
+      "name": "IQCOMP_COEF",
+      "conf": "proven",
+      "src": "CT3258 Packet Interface Table 1-5 (field overview)",
+      "rw": "YR"
+    },
+    "0x43": {
+      "name": "DIGC_DATA_FRAME",
+      "conf": "proven",
+      "src": "CT3258 Packet Interface Table 1-5 (field overview)",
+      "rw": "YFX"
+    },
+    "0x47": {
+      "name": "DPMR_CALL_OPTIO",
+      "conf": "proven",
+      "src": "CT3258 Packet Interface Table 1-5 (field overview)",
+      "rw": "N"
+    },
+    "0x55": {
+      "name": "DPMR_PROTOCOL_O",
+      "conf": "proven",
+      "src": "CT3258 Packet Interface Table 1-5 (field overview)",
+      "rw": "NP"
+    },
+    "0x5f": {
+      "name": "DPMR_SEND_SF",
+      "conf": "proven",
+      "src": "CT3258 Packet Interface Table 1-5 (field overview)",
+      "rw": "NP"
+    },
+    "0x60": {
+      "name": "DPMR_SEND_HEAD",
+      "conf": "proven",
+      "src": "CT3258 Packet Interface Table 1-5 (field overview)",
+      "rw": "NP"
+    },
+    "0x61": {
+      "name": "DPMR_SEND_END",
+      "conf": "proven",
+      "src": "CT3258 Packet Interface Table 1-5 (field overview)",
+      "rw": "NP"
+    },
+    "0x62": {
+      "name": "DPMR_SEND_AD",
+      "conf": "proven",
+      "src": "CT3258 Packet Interface Table 1-5 (field overview)",
+      "rw": "NP"
+    },
+    "0x68": {
+      "name": "DIGI_MIC_GAIN",
+      "conf": "proven",
+      "src": "CT3258 Packet Interface Table 1-5 (field overview)",
+      "rw": "N"
+    },
+    "0x69": {
+      "name": "DIGI_SPEAKER_GAI",
+      "conf": "proven",
+      "src": "CT3258 Packet Interface Table 1-5 (field overview)",
+      "rw": "N"
+    },
+    "0x6a": {
+      "name": "I2C_OPERATION",
+      "conf": "proven",
+      "src": "CT3258 Packet Interface Table 1-5 (field overview)",
+      "rw": "Y"
+    },
+    "0x6b": {
+      "name": "MISC_GAIN",
+      "conf": "proven",
+      "src": "CT3258 Packet Interface Table 1-5 (field overview)",
+      "rw": "N"
+    },
+    "0x6d": {
+      "name": "SPI_OPERATION",
+      "conf": "proven",
+      "src": "CT3258 Packet Interface Table 1-5 (field overview)",
+      "rw": "YR"
+    },
+    "0x6e": {
+      "name": "DMR_SLC",
+      "conf": "proven",
+      "src": "CT3258 Packet Interface Table 1-5 (field overview)",
+      "rw": "ND"
+    },
+    "0x6f": {
+      "name": "DMR_CALL_SLOT",
+      "conf": "proven",
+      "src": "CT3258 Packet Interface Table 1-5 (field overview)",
+      "rw": "ND"
+    },
+    "0x70": {
+      "name": "EQUALIZER_FILTER",
+      "conf": "proven",
+      "src": "CT3258 Packet Interface Table 1-5 (field overview): \"Set coefficients for audio equalizer\"; block layout and the four sequences from stock's loader, D878 flash 0x080896a0 (enh_sound_load), walked by tools/check_enh_sound.py",
+      "rw": "N",
+      "purpose": "The AUDIO equaliser (not a demodulator setting). Stock's setting Radio Set > Voice Func > Enhance Sound (0 Normal, 1 Mic Enhance, 2 Indoor, 3 Outdoor) selects one of four sequences of six blocks, sent 50 ms apart; a change of setting resends the six with no chip reset.",
+      "len": 12,
+      "layout": {
+        "byte0": "field id 0x70",
+        "byte1": "index: bits 3:0 = section 1 / 2 / 3; bit5 = which audio path (SET = the MICROPHONE / transmit path - measured; clear = the other path, the speaker by elimination); bit4 = ENABLE (clear = this block is ignored - measured). Every profile writes each section once with bit5 clear and once with it set, so six blocks replace a whole profile (measured: a Normal reload undid a test block). Measured with an all-zero test block: at index 0x31 the sender's encoded audio fell 18 dB to the vocoder's floor, at 0x21 / 0x01 / 0x11 it did not.",
+        "byte2-11": "five 16-bit words, high byte first. Read as [a1 a2 b0 b1 b2] in Q14 they are stable second-order sections at 8 kHz (inferred from stability; the vendor table does not give the order)."
+      }
+    },
+    "0x76": {
+      "name": "DMR_FLC",
+      "conf": "proven",
+      "src": "CT3258 Packet Interface Table 1-5 (field overview)",
+      "rw": "YD"
+    },
+    "0x78": {
+      "name": "DMR_CALL_START",
+      "conf": "proven",
+      "src": "CT3258 Packet Interface Table 1-5 (field overview)",
+      "rw": "ND"
+    },
+    "0x7a": {
+      "name": "DMR_OFFSET",
+      "conf": "proven",
+      "src": "CT3258 Packet Interface Table 1-5 (field overview)",
+      "rw": "ND"
+    },
+    "0x7b": {
+      "name": "DMR_SLOT_TYPE",
+      "conf": "proven",
+      "src": "CT3258 Packet Interface Table 1-5 (field overview)",
+      "rw": "ND"
+    },
+    "0x7c": {
+      "name": "DMR_EMB",
+      "conf": "proven",
+      "src": "CT3258 Packet Interface Table 1-5 (field overview)",
+      "rw": "ND"
+    },
+    "0x7d": {
+      "name": "DMR_CALLED_ID_B",
+      "conf": "proven",
+      "src": "CT3258 Packet Interface Table 1-5 (field overview)",
+      "rw": "YFD"
+    },
+    "0x7e": {
+      "name": "DMR_OWN_ID_BCD",
+      "conf": "proven",
+      "src": "CT3258 Packet Interface Table 1-5 (field overview)",
+      "rw": "YFD"
+    },
+    "0x7f": {
+      "name": "DMR_SLOT_FOUND",
+      "conf": "proven",
+      "src": "CT3258 Packet Interface Table 1-5 (field overview)",
+      "rw": "ND"
+    },
+    "_rw_doc": "rw = the CT3258 Packet Interface Table 1-5 'Note' code: Y = READ and WRITE; N = WRITE only; F = far/near end; R = only when paired with SCT3700; D = DMR only; P = DPMR only; X = interpreted per mode. The firmware's sct_query() refuses every field WITHOUT 'Y' — a read of a write-only field is not merely refused by the chip: querying CARRIER_READY 0x19 / PROCESS_MODE 0x1a wedged a bench radio's SCT until a rail cycle. A field with no rw here is treated as not readable. Mirror gated by check_ack_codes."
+  },
+  "sct_ack_codes": {
+    "0x00": {
+      "name": "no error",
+      "benign": true,
+      "conf": "proven",
+      "src": "CT3258_packet_interface §1.2.12 / Table 1-20 PACKET_FAILURE"
+    },
+    "0x01": {
+      "name": "reset-ready: CT3258 ready to receive command from host",
+      "benign": true,
+      "conf": "proven",
+      "src": "CT3258_packet_interface §1.2.12 / Table 1-20 PACKET_FAILURE"
+    },
+    "0x02": {
+      "name": "field length exceeds maximum allowed",
+      "benign": false,
+      "conf": "proven",
+      "src": "CT3258_packet_interface §1.2.12 / Table 1-20 PACKET_FAILURE"
+    },
+    "0x03": {
+      "name": "parity error",
+      "benign": false,
+      "conf": "proven",
+      "src": "CT3258_packet_interface §1.2.12 / Table 1-20 PACKET_FAILURE"
+    },
+    "0x04": {
+      "name": "unknown command error",
+      "benign": false,
+      "conf": "proven",
+      "src": "CT3258_packet_interface §1.2.12 / Table 1-20 PACKET_FAILURE"
+    },
+    "0x05": {
+      "name": "packet length does not match field length",
+      "benign": false,
+      "conf": "proven",
+      "src": "CT3258_packet_interface §1.2.12 / Table 1-20 PACKET_FAILURE"
+    },
+    "0x06": {
+      "name": "error in processing field",
+      "benign": false,
+      "conf": "proven",
+      "src": "CT3258_packet_interface §1.2.12 / Table 1-20 PACKET_FAILURE"
+    },
+    "0x07": {
+      "name": "I2C write error",
+      "benign": false,
+      "conf": "proven",
+      "src": "CT3258_packet_interface §1.2.12 / Table 1-20 PACKET_FAILURE"
+    },
+    "0x08": {
+      "name": "SLD request time out error",
+      "benign": false,
+      "conf": "proven",
+      "src": "CT3258_packet_interface §1.2.12 / Table 1-20 PACKET_FAILURE"
+    },
+    "0x09": {
+      "name": "TCH request time out error",
+      "benign": false,
+      "conf": "proven",
+      "src": "CT3258_packet_interface §1.2.12 / Table 1-20 PACKET_FAILURE"
+    },
+    "0x0a": {
+      "name": "message to far end completion indication",
+      "benign": true,
+      "conf": "proven",
+      "src": "CT3258_packet_interface §1.2.12 / Table 1-20 PACKET_FAILURE"
+    },
+    "0x0b": {
+      "name": "error in processing called ID or own ID",
+      "benign": false,
+      "conf": "proven",
+      "src": "CT3258_packet_interface §1.2.12 / Table 1-20 PACKET_FAILURE"
+    },
+    "0x0c": {
+      "name": "chip not activated",
+      "benign": false,
+      "conf": "proven",
+      "src": "CT3258_packet_interface §1.2.12 / Table 1-20 PACKET_FAILURE"
+    },
+    "0x0d": {
+      "name": "unsupported feature",
+      "benign": false,
+      "conf": "proven",
+      "src": "CT3258_packet_interface §1.2.12 / Table 1-20 PACKET_FAILURE"
+    },
+    "0x0e": {
+      "name": "function not loaded",
+      "benign": false,
+      "conf": "proven",
+      "src": "CT3258_packet_interface §1.2.12 / Table 1-20 PACKET_FAILURE"
+    },
+    "0x0f": {
+      "name": "odd byte error",
+      "benign": false,
+      "conf": "proven",
+      "src": "CT3258_packet_interface §1.2.12 / Table 1-20 PACKET_FAILURE"
+    }
+  },
+  "at1846s_regs": {
+    "0x0a": {
+      "name": "key-RMW",
+      "conf": "inferred",
+      "src": "RE: keydown read-modify-writes 0x0a; role unproven"
+    },
+    "0x1c": {
+      "name": "SQ_STATUS",
+      "conf": "proven",
+      "src": "RE: stock's RX squelch gate (bit0 sq_cmp)"
+    },
+    "0x1f": {
+      "name": "GPIO_CFG",
+      "conf": "proven",
+      "src": "RE: stock's TX key-down vs ours at GPIO5 (0x1F, PA branch)"
+    },
+    "0x21": {
+      "name": "NOISE",
+      "conf": "proven",
+      "src": "RE: stock's RX squelch gate (low nibble)"
+    },
+    "0x27": {
+      "name": "VCO_CAL",
+      "conf": "proven",
+      "src": "RE: keyab (0x27=0x8446 VCO re-cal)"
+    },
+    "0x29": {
+      "name": "FREQ_HI",
+      "conf": "proven",
+      "src": "AT1846S datasheet (LO freq high word)"
+    },
+    "0x2a": {
+      "name": "FREQ_LO",
+      "conf": "proven",
+      "src": "AT1846S datasheet (LO freq low word)"
+    },
+    "0x30": {
+      "name": "MODE_CTRL",
+      "conf": "proven",
+      "src": "RE: reg30 tx/rx states"
+    },
+    "0x35": {
+      "name": "TONE1_FREQ",
+      "conf": "proven",
+      "src": "AT1846S/AT1846SD programming guide s10 (DTMF), transposed at datasheets/transpose/AT1846S_programming_guide; D878 tbst_send @flash 0x08060bcc, byte-verified: read/modify/write via the AT1846S primitives 0x0807a73a (read) / 0x0807a6fc (write) -- 0x0807a73a is the known AT1846S-read primitive, so the anchor is confirmed, not assumed (tone1_set @0x08060bb2 computes r4*5<<1 = hz*10 and writes 0x35)",
+      "note": "tone1_freq<15:0> = frequency(Hz) * 10. 1750 Hz -> 17500 (0x445C)."
+    },
+    "0x36": {
+      "name": "TONE2_FREQ",
+      "conf": "proven",
+      "src": "AT1846S/AT1846SD programming guide s10 (DTMF), transposed at datasheets/transpose/AT1846S_programming_guide",
+      "note": "tone2_freq<15:0> = frequency(Hz) * 10. Stock's TBST uses tone1 only."
+    },
+    "0x3a": {
+      "name": "VOICE_SEL",
+      "conf": "proven",
+      "src": "AT1846S/AT1846SD programming guide s10 (DTMF), transposed at datasheets/transpose/AT1846S_programming_guide; D878 tbst_send @flash 0x08060bcc, byte-verified: read/modify/write via the AT1846S primitives 0x0807a73a (read) / 0x0807a6fc (write) -- 0x0807a73a is the known AT1846S-read primitive, so the anchor is confirmed, not assumed",
+      "note": "bits [14:12] select the TX audio source. Vendor documents 011 = 'Tx signal from frequency of tone1 and tone2'. Stock's TBST writes (0x3a & 0x8fff) | 0x1000 = 001, i.e. tone1 alone -- a value the guide does NOT enumerate, so 001='tone1 only' is INFERRED from the TBST context, not quoted. NOTE the vendor names it voice_sel<1:0> while addressing 3 bits [14:12]; that inconsistency is the vendor's."
+    },
+    "0x41": {
+      "name": "2pt-mod-route?",
+      "conf": "inferred",
+      "src": "modoutvoid hypothesis (SCT field 0x41 is the routing)"
+    },
+    "0x4e": {
+      "name": "key-detail",
+      "conf": "inferred",
+      "src": "RE: appears in the keydown; role unproven"
+    },
+    "0x59": {
+      "name": "TX_DEVIATION",
+      "conf": "proven",
+      "src": "RE: keyab (0x59 = TX deviation)"
+    },
+    "0x64": {
+      "name": "key-detail",
+      "conf": "inferred",
+      "src": "RE: appears in the keydown; role unproven"
+    },
+    "0x67": {
+      "name": "DTMF_C0",
+      "conf": "proven",
+      "src": "AT1846S programming guide register table: 67H[15:0] dtmf_c0 — 697 Hz",
+      "semantics": "Goertzel coefficient for the 697 Hz DTMF tone. The D878 writes ZERO here (DTMF decode disabled); the 868 image programs it."
+    },
+    "0x68": {
+      "name": "DTMF_C1",
+      "conf": "proven",
+      "src": "AT1846S programming guide register table: 68H[15:0] dtmf_c1 — 770 Hz",
+      "semantics": "Goertzel coefficient for the 770 Hz DTMF tone. The D878 writes ZERO here (DTMF decode disabled); the 868 image programs it."
+    },
+    "0x69": {
+      "name": "DTMF_C2",
+      "conf": "proven",
+      "src": "AT1846S programming guide register table: 69H[15:0] dtmf_c2 — 852 Hz",
+      "semantics": "Goertzel coefficient for the 852 Hz DTMF tone. The D878 writes ZERO here (DTMF decode disabled); the 868 image programs it."
+    },
+    "0x6a": {
+      "name": "DTMF_C3",
+      "conf": "proven",
+      "src": "AT1846S programming guide register table: 6aH[15:0] dtmf_c3 — 941 Hz",
+      "semantics": "Goertzel coefficient for the 941 Hz DTMF tone. The D878 writes ZERO here (DTMF decode disabled); the 868 image programs it."
+    },
+    "0x6b": {
+      "name": "DTMF_C4",
+      "conf": "proven",
+      "src": "AT1846S programming guide register table: 6bH[15:0] dtmf_c4 — 1209 Hz",
+      "semantics": "Goertzel coefficient for the 1209 Hz DTMF tone. The D878 writes ZERO here (DTMF decode disabled); the 868 image programs it."
+    },
+    "0x6c": {
+      "name": "DTMF_C5",
+      "conf": "proven",
+      "src": "AT1846S programming guide register table: 6cH[15:0] dtmf_c5 — 1336 Hz",
+      "semantics": "Goertzel coefficient for the 1336 Hz DTMF tone. The D878 writes ZERO here (DTMF decode disabled); the 868 image programs it."
+    },
+    "0x6d": {
+      "name": "DTMF_C6",
+      "conf": "proven",
+      "src": "AT1846S programming guide register table: 6dH[15:0] dtmf_c6 — 1477 Hz",
+      "semantics": "Goertzel coefficient for the 1477 Hz DTMF tone. The D878 writes ZERO here (DTMF decode disabled); the 868 image programs it."
+    },
+    "0x6e": {
+      "name": "DTMF_C7",
+      "conf": "proven",
+      "src": "AT1846S programming guide register table: 6eH[15:0] dtmf_c7 — 1633 Hz",
+      "semantics": "Goertzel coefficient for the 1633 Hz DTMF tone. The D878 writes ZERO here (DTMF decode disabled); the 868 image programs it."
+    },
+    "0x6f": {
+      "name": "DTMF_C0_2ND_HARM",
+      "conf": "proven",
+      "src": "AT1846S programming guide register table: 6fH[15:0] dtmf_c0_2nd_harm, default 0x017A \"12.8MHz and 25.6MHz\"",
+      "semantics": "Second-harmonic coefficient for DTMF tone c0, used to reject speech near a tone. Crystal-dependent, NOT per-unit or per-band."
+    },
+    "0x70": {
+      "name": "DTMF_C1_2ND_HARM",
+      "conf": "proven",
+      "src": "AT1846S programming guide register table: 70H[15:0] dtmf_c1_2nd_harm, default 0x0FE7 \"12.8MHz and 25.6MHz\"",
+      "semantics": "Second-harmonic coefficient for DTMF tone c1, used to reject speech near a tone. Crystal-dependent, NOT per-unit or per-band."
+    },
+    "0x71": {
+      "name": "DTMF_C2_2ND_HARM",
+      "conf": "proven",
+      "src": "AT1846S programming guide register table: 71H[15:0] dtmf_c2_2nd_harm, default 0x0F1C \"12.8MHz and 25.6MHz\"",
+      "semantics": "Second-harmonic coefficient for DTMF tone c2, used to reject speech near a tone. Crystal-dependent, NOT per-unit or per-band."
+    },
+    "0x72": {
+      "name": "DTMF_C3_2ND_HARM",
+      "conf": "proven",
+      "src": "AT1846S programming guide register table: 72H[15:0] dtmf_c3_2nd_harm, default 0x0D91 \"12.8MHz and 25.6MHz\"",
+      "semantics": "Second-harmonic coefficient for DTMF tone c3, used to reject speech near a tone. Crystal-dependent, NOT per-unit or per-band."
+    },
+    "0x73": {
+      "name": "DTMF_C4_2ND_HARM",
+      "conf": "proven",
+      "src": "AT1846S programming guide register table: 73H[15:0] dtmf_c4_2nd_harm, default 0x09B8 \"12.8MHz and 25.6MHz\"",
+      "semantics": "Second-harmonic coefficient for DTMF tone c4, used to reject speech near a tone. Crystal-dependent, NOT per-unit or per-band."
+    },
+    "0x74": {
+      "name": "DTMF_C5_2ND_HARM",
+      "conf": "proven",
+      "src": "AT1846S programming guide register table: 74H[15:0] dtmf_c5_2nd_harm, default 0x08DE \"12.8MHz and 25.6MHz\"",
+      "semantics": "Second-harmonic coefficient for DTMF tone c5, used to reject speech near a tone. Crystal-dependent, NOT per-unit or per-band."
+    },
+    "0x75": {
+      "name": "DTMF_C6_2ND_HARM",
+      "conf": "proven",
+      "src": "AT1846S programming guide register table: 75H[15:0] dtmf_c6_2nd_harm, default 0x081F \"12.8MHz and 25.6MHz\"",
+      "semantics": "Second-harmonic coefficient for DTMF tone c6, used to reject speech near a tone. Crystal-dependent, NOT per-unit or per-band."
+    },
+    "0x76": {
+      "name": "DTMF_C7_2ND_HARM",
+      "conf": "proven",
+      "src": "AT1846S programming guide register table: 76H[15:0] dtmf_c7_2nd_harm, default 0x0810 \"12.8MHz and 25.6MHz\"",
+      "semantics": "Second-harmonic coefficient for DTMF tone c7, used to reject speech near a tone. Crystal-dependent, NOT per-unit or per-band."
+    },
+    "0x77": {
+      "name": "UNKNOWN_77",
+      "conf": "unknown",
+      "src": "not in the AT1846S guide DTMF block; observed D878=0x2284, 868=0x2264",
+      "semantics": "UNKNOWN — named, not guessed. Sits immediately after the DTMF coefficient block. Open."
+    },
+    "0x79": {
+      "name": "DTMF_CTRL",
+      "conf": "proven",
+      "src": "AT1846S/AT1846SD programming guide s10 (DTMF), transposed at datasheets/transpose/AT1846S_programming_guide; D878 tbst_send @flash 0x08060bcc, byte-verified: read/modify/write via the AT1846S primitives 0x0807a73a (read) / 0x0807a6fc (write) -- 0x0807a73a is the known AT1846S-read primitive, so the anchor is confirmed, not assumed",
+      "note": "bit15 dtmf_direct (0=dtmf, 1=single tone); bit14 dtmf_tx (0=tx dtmf, 1=tx single tone). Stock's TBST sets BOTH via |= 0xC000. Lower bits are NOT in the vendor docs available to us and remain UNKNOWN -- the RMW preserves them. *** DO NOT CONFUSE WITH SCT FIELD 0x79 (DMR_CALL_OPTION). Different device, different bus, different namespace. An RX blocker traced to bit6 of Data[0] of the SCT descriptor (0x41->0x01) was that field, NOT this register; conflating the two has stalled work before."
+    },
+    "0x7a": {
+      "name": "DTMF_EN",
+      "conf": "proven",
+      "src": "AT1846S/AT1846SD programming guide s10 (DTMF), transposed at datasheets/transpose/AT1846S_programming_guide; D878 tbst_send @flash 0x08060bcc, byte-verified: read/modify/write via the AT1846S primitives 0x0807a73a (read) / 0x0807a6fc (write) -- 0x0807a73a is the known AT1846S-read primitive, so the anchor is confirmed, not assumed",
+      "note": "bit15 dtmf_en (1=enable dtmf); bit14 single_tone (1=enable single tone). Stock's TBST sets ONLY bit15 (|= 0x8000) and leaves bit14 clear, relying on 0x79's two selector bits to make it a single tone -- so dtmf_en reads as the tone-engine master enable. Why stock does not also set single_tone is UNKNOWN and untested."
+    },
+    "0x7b": {
+      "name": "DTMF_TIMING",
+      "conf": "proven",
+      "src": "AT1846S/AT1846SD programming guide s10 (DTMF), transposed at datasheets/transpose/AT1846S_programming_guide",
+      "note": "bits[11:6] dtmf_time0 = idle interval, bits[5:0] dtmf_time1 = dual-tone tx interval; both x2.5 ms."
+    },
+    "0x7e": {
+      "name": "DTMF_IDLE",
+      "conf": "proven",
+      "src": "AT1846S/AT1846SD programming guide s10 (DTMF), transposed at datasheets/transpose/AT1846S_programming_guide",
+      "note": "bit5 dtmf_idle, TX only: 1 = dtmf code request for tx, 0 = idle."
+    }
+  },
+  "at1846s_ranges": [
+    {
+      "lo": "0x67",
+      "hi": "0x77",
+      "name": "COEFF",
+      "conf": "proven",
+      "src": "RE: the D878 image vs the 868's (0x67-0x77 filter bank)"
+    }
+  ],
+  "rf_values": {
+    "0x30": {
+      "0x4026": {
+        "name": "RX",
+        "conf": "proven",
+        "src": "RE"
+      },
+      "0x4046": {
+        "name": "plain-DMR-TX(tx_on)",
+        "conf": "proven",
+        "src": "RE"
+      },
+      "0x4096": {
+        "name": "enc-DMR-TX(tx_on)",
+        "conf": "proven",
+        "src": "RE"
+      },
+      "0x4006": {
+        "name": "TX-prep",
+        "conf": "inferred",
+        "src": "RE: seen just before tx_on in the keydown"
+      }
+    }
+  },
+  "_gaps": [
+    "reg30 ANALOG-mode TX/RX values not yet captured — add under rf_values 0x30 when an analog capture exists (standing rule).",
+    "Unknown reg/field ids degrade GRACEFULLY: an unknown value shows the register NAME with no value-decode; a fully unknown id is left raw. Never a wrong name.",
+    "More HPI/SCT field VALUE decodes (WORK_MODE 00/01/02/03, PROCESS_MODE, CARRIER 0/1) could be added as value tables when needed.",
+    "sct_ack_codes: `benign` marks codes that are NOT failures (0x00 ok, 0x01 reset-ready, 0x0a far-end send complete). Anything counting 'nonzero errcode' as a NAK is WRONG and will cry wolf on every `sct boot 0`.",
+    "sct_fields is keyed by FIELD ID ONLY, but some ids mean different things per TYPE (0x77 = DMR_CC on type 0x05 outbound, LC-burst on type 0x30 inbound). Names now say so explicitly; a type-aware schema would be better if this recurs."
+  ],
+  "control_map": {
+    "_doc": "Front-panel CONTROL MAP, every entry RE-DERIVED FROM THE STOCK D878 IMAGE and cited to the function that proves it. Addresses are given as ELF VA (pyghidra) and flash VA (= ELF - 0x10000). This exists because panel.inc.c's hand-written annotations were WRONG on two pins and cost a bench session: cmd_btns said 'rows: PC5(0), PB1(1) - NOT PB2 (=top-red)', so matrix row 2 was disabled and front P1/P2 did nothing; and it labelled PE1 'P1' when PE1 is SIDE 1. Annotations are not evidence; the firmware is.",
+    "keypad_columns": {
+      "port": "GPIOE",
+      "pins": "PE7..PE14",
+      "masks": "0x0080..0x4000",
+      "src": "keypad_scan ELF 0x0803913e / flash 0x0802913e",
+      "conf": "proven"
+    },
+    "keypad_row0": {
+      "port": "GPIOC",
+      "mask": "0x0020",
+      "pin": "PC5",
+      "src": "keypad_scan",
+      "conf": "proven"
+    },
+    "keypad_row1": {
+      "port": "GPIOB",
+      "mask": "0x0002",
+      "pin": "PB1",
+      "src": "keypad_scan",
+      "conf": "proven"
+    },
+    "keypad_row2": {
+      "port": "GPIOB",
+      "mask": "0x0004",
+      "pin": "PB2",
+      "note": "P1 = col PE7 x row2 (stock code 0x13); P2 = col PE8 x row2 (stock code 0x14). Corroborated twice: keypad_scan's full scan AND p1_key_check, a dedicated PE7-low/PB2 check returning 1. NOT the top-red button, contrary to cmd_btns.",
+      "src": "keypad_scan + p1_key_check (flash 0x0802a02e)",
+      "conf": "proven"
+    },
+    "side1": {
+      "port": "GPIOE",
+      "mask": "0x0002",
+      "pin": "PE1",
+      "src": "side_keys_read ELF 0x0803a0a6 / flash 0x0802a0a6",
+      "conf": "proven"
+    },
+    "side2": {
+      "port": "GPIOA",
+      "mask": "0x4000",
+      "pin": "PA14",
+      "note": "PA14 is SWCLK. STOCK CLAIMS IT, so reading it matches stock rather than deviating; SWD stays reachable with connect-under-reset and USB DFU is unaffected.",
+      "src": "side_keys_read",
+      "conf": "proven"
+    },
+    "ptt": {
+      "port": "GPIOA",
+      "mask": "0x0400",
+      "pin": "PA10",
+      "note": "⚠ PD0 is NOT the PTT — it is the SCT RF_TIMING slot clock (30 ms, 50% duty). An old label said otherwise and caused a stuck-TX.",
+      "src": "side_keys_read + ptt_read (flash 0x0802a142)",
+      "conf": "proven"
+    },
+    "channel_encoder": {
+      "port": "GPIOC",
+      "pins": "PC8 (EXTI line 8) + PC9 (direction)",
+      "masks": "0x0100/0x0200",
+      "note": "Stock is INTERRUPT-driven on BOTH edges of PC8 (EXTI line 8 only; exti_setup trigger 0x10) and takes ONE step per edge, the direction from whether PC9 equals PC8 (knob_edge -> events 0x12/0x11 in event_post). Ours is the same decode (channels.inc.c chan_enc_isr_body), not a two-line gray-code walk (2 transitions a step).",
+      "src": "knob_edge ELF 0x0808c352 / flash 0x0807c352",
+      "conf": "proven"
+    },
+    "adc_volume": {
+      "channel": 12,
+      "pin": "PC2",
+      "note": "Stock scales it to a 0..15 level (volume_level). Our VOL_ADC_CH=12 AGREES. ⚠ ch12 is not 'battery / maybe ladder' and ch11 is not a key ladder, as older inline comments claimed.",
+      "src": "adc_scan_init + its consumers adc_value / battery_level",
+      "conf": "proven"
+    },
+    "adc_battery": {
+      "channel": 11,
+      "pin": "PC1",
+      "note": "Scaled then compared against thresholds 0x259/0x261 and a 4-entry table at flash 0x080ddab0 for the battery bars. Our BATT_ADC_CH=11 AGREES.",
+      "src": "adc_scan_init + adc_value",
+      "conf": "proven"
+    },
+    "adc_ch10": {
+      "channel": 10,
+      "pin": "PC0",
+      "note": "Stock CONVERTS it (rank 1 of the 3-channel DMA scan into 0x20001048) but no consumer of the result was found in the decompilation. UNRESOLVED, not proven unused - per the project rule, missing xrefs are an analysis gap, not evidence of dead code.",
+      "src": "adc_scan_init",
+      "conf": "unresolved"
+    },
+    "power_key": {
+      "port": "GPIOA",
+      "mask": "0x0001",
+      "pin": "PA0",
+      "note": "HIGH = OFF detent (level, not momentary)",
+      "src": "our io.inc.c power_poll; stock cross-check PENDING",
+      "conf": "ours-only"
+    },
+    "power_hold": {
+      "port": "GPIOC",
+      "mask": "0x0008",
+      "pin": "PC3",
+      "note": "drive LOW to cut the regulator",
+      "src": "our io.inc.c; stock cross-check PENDING",
+      "conf": "ours-only"
+    }
+  },
+  "sct_types": {
+    "0x00": {
+      "name": "CONFIG",
+      "conf": "proven",
+      "src": "RE: D878 v4.00 sender sweep (sct_hpi_set_type callers)",
+      "note": "plain field write; the default for most single-field senders"
+    },
+    "0x05": {
+      "name": "DMR",
+      "conf": "proven",
+      "src": "RE: D878 v4.00 sender sweep (sct_hpi_set_type callers)",
+      "note": "DMR-mode field write (call ids, colour code, call start)"
+    },
+    "0x20": {
+      "name": "RELAY_READ",
+      "conf": "proven",
+      "src": "RE: D878 v4.00 sender sweep (sct_hpi_set_type callers)",
+      "note": "0x6a I2C_OPERATION READ relay; used by sct_query_codec_relay_6a"
+    },
+    "0x23": {
+      "name": "QUERY",
+      "conf": "proven",
+      "src": "RE: D878 v4.00 sender sweep (sct_hpi_set_type callers)",
+      "note": "read: set type, queue the field with a ZERO payload, then sct_hpi_query_dispatch(field,dest,len,timeout). Used by Q_PRO_VER 0x30, Q_HW_VER 0x31, Q_SW_VER 0x32, 0x33, 0x6c"
+    },
+    "0x40": {
+      "name": "CODEC_RELAY",
+      "conf": "proven",
+      "src": "RE: D878 v4.00 sender sweep (sct_hpi_set_type callers)",
+      "note": "AIC3204 write relay: field 0, payload [page, reg, value], dispatch(5,...)"
+    },
+    "0x03": {
+      "name": "TYPE_03",
+      "conf": "proven",
+      "src": "vendor command table",
+      "note": "21 vendor rows use it; role not yet RE'd"
+    },
+    "0x30": {
+      "name": "LC_BURST_IN",
+      "conf": "proven",
+      "src": "legend sct_fields 0x77 note + capture type histogram",
+      "note": "inbound direction (384 packets across stock captures)"
+    },
+    "0x33": {
+      "name": "TYPE_33",
+      "conf": "proven",
+      "src": "vendor command table",
+      "note": "7 vendor rows use it; role not yet RE'd"
+    },
+    "_observed": "Packet TYPE histogram over ~23000 framed packets in every stock/oracle capture we hold: 05=12947, 00=6149, 40=3210, 30=384, 23=289, 20=204, 10=4. ⚠ TYPE 0x08 APPEARS NOWHERE -- not on the wire, not in the vendor table, not in any stock sender. If you find it in our code it is a guess, not a captured value."
+  },
+  "sct_field_len": {
+    "_doc": "Stock's per-field ON-WIRE LENGTH for an SCT/HPI field: total bytes = field id + payload. Extracted from the D878 image (array of {id,len} pairs at flash 0x080de48a, fields 0x00-0x7f) and used by sct_hpi_frame_build to decide how many payload bytes to copy. conf=proven, src='d878uv_v400_stock_raw.bin @0x080de48a (sct_hpi_frame_build length table)'. Self-validating: entry[fid].id == fid for all 128 entries. Corroborated against the vendor command table: matches a documented row for 45/45 fields. Gated by tools/check_field_len.py.",
+    "_dynamic": {
+      "_doc": "These fields get a RUNTIME length adjust on top of the base value below, so the base is a floor, not the whole story. sct_hpi_frame_build adds a per-field state byte.",
+      "0x26": "ANALOG_SUB_AUDIO: +6 if arbitrary-CTCSS, +2 if arbitrary-DCS, +0 otherwise",
+      "0x43": "CHAN_D: payload length = 2 + payload[1], i.e. payload[1] IS the AMBE byte count",
+      "0x2a": "+ a state byte",
+      "0x6a": "+ a state byte (codec relay read length)",
+      "0x6d": "+ a state byte"
+    },
+    "_query_types": "Types with bit 0x20 set (0x20 RELAY_READ, 0x23 QUERY) BYPASS this table: the payload is forced to 1 byte for fields 00/01/04/05/1e/29/39/40/43/44, 3 bytes for 0x6a, and 0 bytes for everything else - so a QUERY packet for e.g. 0x30 is the field id alone (len=1).",
+    "0x00": 2,
+    "0x01": 38,
+    "0x02": 2,
+    "0x03": 2,
+    "0x04": 2,
+    "0x05": 3,
+    "0x06": 8,
+    "0x07": 10,
+    "0x08": 4,
+    "0x09": 2,
+    "0x0a": 3,
+    "0x10": 2,
+    "0x11": 2,
+    "0x12": 2,
+    "0x13": 2,
+    "0x14": 1,
+    "0x15": 2,
+    "0x16": 2,
+    "0x17": 2,
+    "0x18": 4,
+    "0x19": 2,
+    "0x1a": 2,
+    "0x1b": 2,
+    "0x1c": 3,
+    "0x1d": 2,
+    "0x1e": 1,
+    "0x1f": 18,
+    "0x20": 2,
+    "0x21": 1,
+    "0x22": 2,
+    "0x23": 2,
+    "0x24": 2,
+    "0x25": 2,
+    "0x26": 3,
+    "0x27": 2,
+    "0x28": 2,
+    "0x29": 5,
+    "0x2a": 2,
+    "0x2b": 2,
+    "0x2c": 3,
+    "0x2d": 2,
+    "0x2e": 2,
+    "0x2f": 2,
+    "0x30": 1,
+    "0x31": 1,
+    "0x32": 1,
+    "0x33": 1,
+    "0x36": 6,
+    "0x37": 2,
+    "0x39": 13,
+    "0x3b": 5,
+    "0x3c": 12,
+    "0x3d": 23,
+    "0x3e": 2,
+    "0x40": 11,
+    "0x41": 6,
+    "0x42": 10,
+    "0x43": 3,
+    "0x44": 8,
+    "0x45": 7,
+    "0x46": 3,
+    "0x47": 6,
+    "0x48": 16,
+    "0x49": 10,
+    "0x4a": 10,
+    "0x4b": 4,
+    "0x4c": 7,
+    "0x4d": 4,
+    "0x4e": 4,
+    "0x4f": 7,
+    "0x50": 4,
+    "0x51": 4,
+    "0x52": 5,
+    "0x53": 5,
+    "0x54": 2,
+    "0x55": 2,
+    "0x56": 4,
+    "0x57": 3,
+    "0x58": 2,
+    "0x59": 2,
+    "0x5a": 3,
+    "0x5b": 2,
+    "0x5c": 4,
+    "0x5d": 2,
+    "0x5e": 2,
+    "0x5f": 1,
+    "0x60": 1,
+    "0x61": 1,
+    "0x62": 2,
+    "0x68": 3,
+    "0x69": 3,
+    "0x6a": 4,
+    "0x6b": 13,
+    "0x6c": 13,
+    "0x6d": 3,
+    "0x6f": 2,
+    "0x70": 12,
+    "0x73": 5,
+    "0x76": 4,
+    "0x77": 2,
+    "0x78": 1,
+    "0x79": 6,
+    "0x7a": 9,
+    "0x7b": 2,
+    "0x7d": 5,
+    "0x7e": 5,
+    "0x7f": 2
+  },
+  "sct_new_event": {
+    "_doc": "NEW_EVENT (field 0x1b) codes, CT3258 packet interface 1.2.16 Table 1-26. VALUES ARE DECIMAL. 12/13 are emitted ONLY when SQ detection is enabled (DMR_CALL_OPTION 0x79 Data[0] bit 6); 4/5 are what a correctly decoded digital call reports; 8 is reported when sync is missed more than SYNC_MISS_CNT (0x2f) times DURING a call.",
+    "0": "no event",
+    "1": "DMR: Data Sync received WITH FEC error",
+    "2": "dPMR: new End frame",
+    "3": "dPMR: new CCH",
+    "4": "DMR: Data SYNC received",
+    "5": "DMR: Voice SYNC received",
+    "6": "dPMR: FS3",
+    "7": "dPMR: FS4",
+    "8": "LOST SYNCHRONIZATION (see SYNC_MISS_CNT 0x2f)",
+    "9": "dPMR: FS1 pre-alert",
+    "10": "dPMR: FS2 pre-alert",
+    "11": "reserved",
+    "12": "CARRIER DETECTED (only with SQ detection enabled)",
+    "13": "CARRIER LOST (only with SQ detection enabled)",
+    "14": "unsupported call received",
+    "15": "wrong vocoder",
+    "16": "spec says reserved, but STOCK USES IT: the threshold-crossed signal polled during the factory SQ calibration search (sq_factory_cal). Seen once in the stock muted capture."
+  },
+  "aic3204_regs": {
+    "p0_0x0b": {
+      "name": "Clock Setting Register 6, NDAC Values",
+      "conf": "proven",
+      "src": "AIC3204 datasheet register map (transposed: datasheets/transpose/AIC3204_datasheet)"
+    },
+    "p0_0x0c": {
+      "name": "Clock Setting Register 7, MDAC Values",
+      "conf": "proven",
+      "src": "AIC3204 datasheet register map (transposed: datasheets/transpose/AIC3204_datasheet)"
+    },
+    "p0_0x0d": {
+      "name": "DAC OSR Setting Register 1, MSB Value",
+      "conf": "proven",
+      "src": "AIC3204 datasheet register map (transposed: datasheets/transpose/AIC3204_datasheet)"
+    },
+    "p0_0x0e": {
+      "name": "DAC OSR Setting Register 2, LSB Value",
+      "conf": "proven",
+      "src": "AIC3204 datasheet register map (transposed: datasheets/transpose/AIC3204_datasheet)"
+    },
+    "p0_0x12": {
+      "name": "Clock Setting Register 8, NADC Values",
+      "conf": "proven",
+      "src": "AIC3204 datasheet register map (transposed: datasheets/transpose/AIC3204_datasheet)"
+    },
+    "p0_0x13": {
+      "name": "Clock Setting Register 9, MADC Values",
+      "conf": "proven",
+      "src": "AIC3204 datasheet register map (transposed: datasheets/transpose/AIC3204_datasheet)"
+    },
+    "p0_0x14": {
+      "name": "ADC Oversampling (AOSR) Register",
+      "conf": "proven",
+      "src": "AIC3204 datasheet register map (transposed: datasheets/transpose/AIC3204_datasheet)"
+    },
+    "p0_0x3c": {
+      "name": "DAC Signal Processing Block Control Register",
+      "conf": "proven",
+      "src": "AIC3204 datasheet register map (transposed: datasheets/transpose/AIC3204_datasheet)"
+    },
+    "p0_0x3d": {
+      "name": "ADC Signal Processing Block Control Register",
+      "conf": "proven",
+      "src": "AIC3204 datasheet register map (transposed: datasheets/transpose/AIC3204_datasheet)"
+    },
+    "p0_0x3f": {
+      "name": "DAC Channel Setup Register 1",
+      "conf": "proven",
+      "src": "AIC3204 datasheet register map (transposed: datasheets/transpose/AIC3204_datasheet)"
+    },
+    "p0_0x40": {
+      "name": "DAC Channel Setup Register 2",
+      "conf": "proven",
+      "src": "AIC3204 datasheet register map (transposed: datasheets/transpose/AIC3204_datasheet)"
+    },
+    "p0_0x51": {
+      "name": "ADC Channel Setup Register",
+      "conf": "proven",
+      "src": "AIC3204 datasheet register map (transposed: datasheets/transpose/AIC3204_datasheet)"
+    },
+    "p0_0x52": {
+      "name": "ADC Fine Gain Adjust Register",
+      "conf": "proven",
+      "src": "AIC3204 datasheet register map (transposed: datasheets/transpose/AIC3204_datasheet)"
+    },
+    "p1_0x01": {
+      "name": "Power Configuration Register (crude AVDD-from-DVDD disable)",
+      "conf": "proven",
+      "src": "AIC3204 datasheet register map (transposed: datasheets/transpose/AIC3204_datasheet)"
+    },
+    "p1_0x02": {
+      "name": "LDO Control Register (Master Analog Power / internal LDO)",
+      "conf": "proven",
+      "src": "AIC3204 datasheet register map (transposed: datasheets/transpose/AIC3204_datasheet)"
+    },
+    "p1_0x09": {
+      "name": "Output Driver Power Control Register",
+      "conf": "proven",
+      "src": "AIC3204 datasheet register map (transposed: datasheets/transpose/AIC3204_datasheet)"
+    },
+    "p1_0x0a": {
+      "name": "Common Mode Control Register",
+      "conf": "proven",
+      "src": "AIC3204 datasheet register map (transposed: datasheets/transpose/AIC3204_datasheet)"
+    },
+    "p1_0x0c": {
+      "name": "HPL Routing Selection Register",
+      "conf": "proven",
+      "src": "AIC3204 datasheet register map (transposed: datasheets/transpose/AIC3204_datasheet)"
+    },
+    "p1_0x0d": {
+      "name": "HPR Routing Selection Register",
+      "conf": "proven",
+      "src": "AIC3204 datasheet register map (transposed: datasheets/transpose/AIC3204_datasheet)"
+    },
+    "p1_0x10": {
+      "name": "HPL Driver Gain Setting Register",
+      "conf": "proven",
+      "src": "AIC3204 datasheet register map (transposed: datasheets/transpose/AIC3204_datasheet)"
+    },
+    "p1_0x34": {
+      "name": "Left MICPGA Positive Terminal Input Routing Configuration Register",
+      "conf": "proven",
+      "src": "AIC3204 datasheet register map (transposed: datasheets/transpose/AIC3204_datasheet)"
+    },
+    "p1_0x36": {
+      "name": "Left MICPGA Negative Terminal Input Routing Configuration Register",
+      "conf": "proven",
+      "src": "AIC3204 datasheet register map (transposed: datasheets/transpose/AIC3204_datasheet)"
+    },
+    "p1_0x37": {
+      "name": "Right MICPGA Positive Terminal Input Routing Configuration Register",
+      "conf": "proven",
+      "src": "AIC3204 datasheet register map (transposed: datasheets/transpose/AIC3204_datasheet)"
+    },
+    "p1_0x39": {
+      "name": "Right MICPGA Negative Terminal Input Routing Configuration Register",
+      "conf": "proven",
+      "src": "AIC3204 datasheet register map (transposed: datasheets/transpose/AIC3204_datasheet)"
+    },
+    "p1_0x3b": {
+      "name": "Left MICPGA Volume Control Register",
+      "conf": "proven",
+      "src": "AIC3204 datasheet register map (transposed: datasheets/transpose/AIC3204_datasheet)"
+    },
+    "p1_0x3c": {
+      "name": "Right MICPGA Volume Control Register",
+      "conf": "proven",
+      "src": "AIC3204 datasheet register map (transposed: datasheets/transpose/AIC3204_datasheet)"
+    }
+  }
+}

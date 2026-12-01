@@ -1,0 +1,13 @@
+CICADA
+Copyright 2026 JameZUK and the CICADA contributors
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+It includes material from third parties under their own terms; see THIRD-PARTY.md:
+  - X25519 / Ed25519 adapted from TweetNaCl (public domain)
+  - the Chakra Petch typeface, Copyright 2018 The Chakra Petch Project Authors, SIL Open Font License 1.1
+  - the SCT3258 baseband's first-stage boot loader, copied from the manufacturer's stock firmware and NOT
+    covered by the Apache License
+
+CICADA is an educational and research project. It is provided AS IS, without warranty of any kind.
+See DISCLAIMER.md before installing or transmitting with it.

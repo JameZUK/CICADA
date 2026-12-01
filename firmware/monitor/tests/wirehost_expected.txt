@@ -1,0 +1,9 @@
+### walker+trunk
+05 02 1a 02
+05 02 77 01
+00 02 2a 00
+05 03 2c <PU:2c>
+05 04 18 00 00 00
+00 02 10 10
+05 02 6f 80
+### walker+trunk: 7 frames, 60 bytes
