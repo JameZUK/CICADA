@@ -5,7 +5,7 @@ before relying on any of it, and read the last line first: **the cryptography ha
 
 > CICADA is an educational project. Its encryption and frequency hopping are prohibited or restricted on amateur
 > bands; see [DISCLAIMER.md](../../DISCLAIMER.md) and [legal-and-safety.md](../legal-and-safety.md). Every figure on
-> this page was measured on a bench, into dummy loads and attenuators.
+> this page was measured on a bench, into dummy loads and attenuators, with the radios inside a shielded box.
 
 ## The idea in one paragraph
 

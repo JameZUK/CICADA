@@ -3,7 +3,7 @@
 This page describes the Security page: pairing two radios, and wiping this radio's keys.
 
 > **Before you transmit:** encryption is prohibited and frequency hopping restricted on amateur bands in most countries,
-> and every CICADA development transmission went into a dummy load. Pairing transmits. Read the
+> and every CICADA development transmission went into a dummy load, with the radios inside a shielded box. Pairing transmits. Read the
 > [disclaimer](../../../DISCLAIMER.md) and [legal and safety](../../legal-and-safety.md) first.
 
 <img src="../../../assets/screens/menu_encrypt.png" width="320" alt="The Security page">

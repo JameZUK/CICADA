@@ -3,7 +3,7 @@
 This page lists every page of the CICADA documentation, one line each, grouped by who it is for.
 
 > Encryption and frequency hopping are prohibited or restricted on amateur bands, and every development transmission
-> went into a dummy load. Read the [disclaimer](../DISCLAIMER.md) and [legal and safety](legal-and-safety.md) first.
+> went into a dummy load, with the radios inside a shielded box. Read the [disclaimer](../DISCLAIMER.md) and [legal and safety](legal-and-safety.md) first.
 
 ## Start here
 

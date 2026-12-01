@@ -8,8 +8,13 @@ This page explains the rules and precautions that apply before you install CICAD
 The [disclaimer](../DISCLAIMER.md) is the governing text; this is a summary, not a replacement.
 
 - CICADA is an **educational and research project**, published so others can learn from it. It is not a product.
-- Every transmission made while developing it went **into a dummy load or an attenuator on a bench**. No figure in this
-  documentation says anything about behaviour on air or at range.
+- Every transmission made while developing it went **into a dummy load or an attenuator on a bench, with the radios inside a shielded box**. No figure in
+  this documentation says anything about behaviour on air or at range.
+
+> **Correction, 1 December 2026.** The bench radios sat inside an RF-shielded box, to keep even the low-level
+> leakage from terminated transmitters off the air. The first published version of this page (v1.0.0) mentioned only
+> the dummy loads and attenuators.
+
 - **Encryption is prohibited on amateur bands in most countries, and frequency hopping is restricted.** Any use on air is
   your responsibility under your own licence and your country's law.
 - Installing it **replaces a commercial radio's firmware**, voids the warranty and can damage the radio.
@@ -41,6 +46,8 @@ Do all of your experimenting with the transmitter terminated, not radiating.
 - **To make two radios hear each other on a bench**, the leakage from two terminated radios a short distance apart is
   usually enough, or you can join them with a coaxial path through fixed attenuators. Never connect two transmitters
   directly to each other.
+- **This project's bench went one step further:** the radios also sat inside an RF-shielded box, to keep even that
+  leakage off the air.
 - **Keep the radios apart, and the power low.** Two radios side by side overload each other's receivers, and data
   (pairing, Radio Check, time sync) suffers first. The pairing wizard asks for the radios to be 2-3 m apart. Use **Very
   Low** or **Low** power for bench work.

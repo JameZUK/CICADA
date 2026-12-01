@@ -3,7 +3,7 @@
 This page shows how to pair two radios, so that they share the secret every encrypted call and every hop is derived from.
 
 > **Before you transmit:** encryption is prohibited and frequency hopping restricted on amateur bands in most countries,
-> and every CICADA development transmission went into a dummy load. Pairing transmits. Read the
+> and every CICADA development transmission went into a dummy load, with the radios inside a shielded box. Pairing transmits. Read the
 > [disclaimer](../../DISCLAIMER.md) and [legal and safety](../legal-and-safety.md) first.
 
 ## What pairing does

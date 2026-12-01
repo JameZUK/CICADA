@@ -5,7 +5,7 @@ can compute — the schedule, the hop plan it draws from, how plans are shared, 
 the tests.
 
 > Frequency hopping is restricted on amateur bands. See [DISCLAIMER.md](../../../DISCLAIMER.md) and
-> [legal-and-safety.md](../../legal-and-safety.md). All figures here were measured on a bench, into dummy loads.
+> [legal-and-safety.md](../../legal-and-safety.md). All figures here were measured on a bench, into dummy loads, with the radios inside a shielded box.
 
 ## What it is for
 

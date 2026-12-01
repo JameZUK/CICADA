@@ -4,7 +4,7 @@ This page explains how to move around CICADA's menu, edit a value, type a name a
 groups, each with its own page.
 
 > **Before you transmit:** encryption is prohibited and frequency hopping restricted on amateur bands in most countries,
-> and every CICADA development transmission went into a dummy load. Read the [disclaimer](../../../DISCLAIMER.md) and
+> and every CICADA development transmission went into a dummy load, with the radios inside a shielded box. Read the [disclaimer](../../../DISCLAIMER.md) and
 > [legal and safety](../../legal-and-safety.md) first.
 
 ## Opening and leaving

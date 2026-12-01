@@ -44,7 +44,7 @@ Everything was done in software:
   stock the same way.
 - **No probes inside a radio.** There were no oscilloscope or logic-analyser connections to a radio's circuit board.
   The radios were observed from the outside: over their USB serial console, through the firmware's own counters and
-  logs, and over the air with a software-defined radio, with every transmission going into a dummy load or attenuator.
+  logs, and over the air with a software-defined radio, with every transmission going into a dummy load or attenuator and the radios inside a shielded box.
 - **One casualty.** Early in development, one radio's transmitter power amplifier was damaged when its drive level was
   accidentally left at full scale, roughly twice its rated power, during a test. Since then every path in the firmware
   that sets the amplifier's drive goes through a single function that clamps it to that radio's own calibrated maximum

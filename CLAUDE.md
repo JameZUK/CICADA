@@ -7,7 +7,7 @@ A short orientation for AI coding assistants (and new contributors) working in t
 CICADA is educational, open-source firmware for AnyTone AT-D878UV DMR handhelds (Apache-2.0). Two radios share a secret
 root seed; from the seed and the time each derives the AES-256 key for every transmission and a frequency-hopping
 schedule. The stock D878 firmware has AES with a static codeplug key and no hopping. Encryption and hopping are
-prohibited or restricted on amateur bands; every development transmission went into a dummy load (`DISCLAIMER.md`).
+prohibited or restricted on amateur bands; every development transmission went into a dummy load, with the radios inside a shielded box (`DISCLAIMER.md`).
 
 Hardware: GD32F303VGT6 MCU (Cortex-M4F), SiComm SCT3258 baseband (on-chip AMBE+2 vocoder and 4FSK modem), AT1846S RF
 transceiver, TLV320AIC3204 audio codec, ST7735S 160×128 display. The application starts at `0x08004000`; the

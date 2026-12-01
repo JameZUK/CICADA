@@ -19,7 +19,7 @@ A recipe's output is a measurement only when:
 5. it says which path it measured (the console, or the front-panel path an operator uses).
 
 Measured figures in these docs carry their `n` and conditions for that reason. All of them were taken on a bench, two
-radios a short distance apart into attenuators; none says anything about on-air range.
+radios a short distance apart inside a shielded box, into attenuators; none says anything about on-air range.
 
 ## Harness, set-up and recovery
 

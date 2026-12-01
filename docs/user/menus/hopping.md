@@ -5,7 +5,7 @@ plan adverts, and the advanced receive and transmit behaviour. A channel's own h
 [Channel](channels.md) page.
 
 > **Before you transmit:** encryption is prohibited and frequency hopping restricted on amateur bands in most countries,
-> and every CICADA development transmission went into a dummy load. Read the [disclaimer](../../../DISCLAIMER.md) and
+> and every CICADA development transmission went into a dummy load, with the radios inside a shielded box. Read the [disclaimer](../../../DISCLAIMER.md) and
 > [legal and safety](../../legal-and-safety.md) first.
 
 <img src="../../../assets/screens/menu_hop.png" width="320" alt="The Hopping page">

@@ -4,7 +4,7 @@ This page explains `benchctl`, the one program that drives the bench: what it gu
 recipe, the site file that describes your bench, and how to write a recipe.
 
 > The bench transmits. Read [safety.md](safety.md), [DISCLAIMER.md](../../DISCLAIMER.md) and
-> [legal-and-safety.md](../legal-and-safety.md) first. Every transmission goes into a dummy load or an attenuator.
+> [legal-and-safety.md](../legal-and-safety.md) first. Every transmission goes into a dummy load or an attenuator, with the radios inside a shielded box.
 
 ## The rule
 

@@ -3,7 +3,7 @@
 This page describes the Quick page, which puts the four channel settings you change most on one page.
 
 > **Before you transmit:** encryption is prohibited and frequency hopping restricted on amateur bands in most countries,
-> and every CICADA development transmission went into a dummy load. Read the [disclaimer](../../../DISCLAIMER.md) and
+> and every CICADA development transmission went into a dummy load, with the radios inside a shielded box. Read the [disclaimer](../../../DISCLAIMER.md) and
 > [legal and safety](../../legal-and-safety.md) first.
 
 <img src="../../../assets/screens/menu_sub.png" width="320" alt="The Quick page on a DMR channel"> <img src="../../../assets/screens/menu_radio_fm.png" width="320" alt="The Quick page on an FM channel">

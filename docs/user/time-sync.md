@@ -4,7 +4,7 @@ This page explains why CICADA's radios need to agree on the time, how they keep 
 when a clock is wrong.
 
 > **Before you transmit:** encryption is prohibited and frequency hopping restricted on amateur bands in most countries,
-> and every CICADA development transmission went into a dummy load. Time sync transmits short data bursts. Read the
+> and every CICADA development transmission went into a dummy load, with the radios inside a shielded box. Time sync transmits short data bursts. Read the
 > [disclaimer](../../DISCLAIMER.md) and [legal and safety](../legal-and-safety.md) first.
 
 ## Why time matters

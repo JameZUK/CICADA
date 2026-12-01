@@ -3,7 +3,7 @@
 This page explains what CICADA's voice encryption does, how to turn it on, what it protects and what it does not.
 
 > **Before you transmit:** encryption is prohibited on amateur bands in most countries, and every CICADA development
-> transmission went into a dummy load. Read the [disclaimer](../../DISCLAIMER.md) and
+> transmission went into a dummy load, with the radios inside a shielded box. Read the [disclaimer](../../DISCLAIMER.md) and
 > [legal and safety](../legal-and-safety.md) before you turn encryption on. The cryptography has not been independently
 > audited: do not rely on it to protect anything that matters.
 
@@ -67,7 +67,7 @@ noise. CICADA's encryption does not interoperate with AnyTone's own AES.
 
 ## How well it works
 
-Measured on the bench, two radios a short distance apart, transmitters into dummy loads or attenuators, at a realistic
+Measured on the bench, two radios a short distance apart inside a shielded box, transmitters into dummy loads or attenuators, at a realistic
 link level: about **98 % of voice frames decrypted exactly** (97.3-98.6 % over 12 overs in 3 runs), against about 99 % for
 unencrypted voice through the same receiver. With one radio's clock set three hours wrong, not one of 1,140 test frames
 decrypted, although every over was received.

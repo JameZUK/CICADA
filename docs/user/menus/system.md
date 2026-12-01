@@ -6,7 +6,7 @@ and resetting the menu settings.
 ![The System menu](../../../assets/screens/menu_system.png)
 
 > **Before you transmit:** encryption is prohibited and frequency hopping restricted on amateur bands in most countries,
-> and every CICADA development transmission went into a dummy load. Sync Now transmits. Read the
+> and every CICADA development transmission went into a dummy load, with the radios inside a shielded box. Sync Now transmits. Read the
 > [disclaimer](../../../DISCLAIMER.md) and [legal and safety](../../legal-and-safety.md) first.
 
 | Row | Values | Default | What it does |

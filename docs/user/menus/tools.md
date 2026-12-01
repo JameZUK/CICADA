@@ -5,7 +5,7 @@ This page describes the Tools page: four full-screen views you open to check the
 ![The Tools menu](../../../assets/screens/menu_tools.png)
 
 > **Before you transmit:** encryption is prohibited and frequency hopping restricted on amateur bands in most countries,
-> and every CICADA development transmission went into a dummy load. Radio Check transmits. Read the
+> and every CICADA development transmission went into a dummy load, with the radios inside a shielded box. Radio Check transmits. Read the
 > [disclaimer](../../../DISCLAIMER.md) and [legal and safety](../../legal-and-safety.md) first.
 
 | Row | What it opens | Transmits? |

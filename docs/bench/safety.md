@@ -10,7 +10,13 @@ and the console.
 ## Every transmission goes into a load
 
 - **Terminate every antenna port**: a dummy load, or attenuators into a receiver. Encrypted and hopping emissions are
-  never radiated. Every figure in these docs was measured that way, with the radios a short distance apart.
+  never radiated. Every figure in these docs was measured that way, with the radios a short distance apart inside an
+  RF-shielded box, which keeps even the leakage between terminated radios off the air.
+
+> **Correction, 1 December 2026.** The bench radios sat inside an RF-shielded box, to keep even the low-level
+> leakage from terminated transmitters off the air. The first published version of this page (v1.0.0) mentioned only
+> the dummy loads and attenuators.
+
 - **Mind the levels.** Two radios side by side overload each other's receivers, data first. Use enough attenuation,
   and measure at a realistic link level (the site file records the transmit level that gives one on your bench, and the
   frequencies it was measured on — see [harness.md](harness.md#the-site-file)).

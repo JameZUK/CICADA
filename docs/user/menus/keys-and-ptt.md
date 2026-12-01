@@ -6,7 +6,7 @@ other radios' range tests, and what the programmable keys do. These settings app
 ![The Keys & PTT menu](../../../assets/screens/menu_keys.png)
 
 > **Before you transmit:** encryption is prohibited and frequency hopping restricted on amateur bands in most countries,
-> and every CICADA development transmission went into a dummy load. Read the [disclaimer](../../../DISCLAIMER.md) and
+> and every CICADA development transmission went into a dummy load, with the radios inside a shielded box. Read the [disclaimer](../../../DISCLAIMER.md) and
 > [legal and safety](../../legal-and-safety.md) first.
 
 | Row | Mode | Values | Default | What it does |

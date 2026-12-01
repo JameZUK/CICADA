@@ -4,7 +4,7 @@ This page explains CICADA's frequency hopping: the two kinds, the hop plan each 
 share it, and what hopping costs.
 
 > **Before you transmit:** encryption is prohibited and frequency hopping restricted on amateur bands in most countries,
-> and every CICADA development transmission went into a dummy load. Read the [disclaimer](../../DISCLAIMER.md) and
+> and every CICADA development transmission went into a dummy load, with the radios inside a shielded box. Read the [disclaimer](../../DISCLAIMER.md) and
 > [legal and safety](../legal-and-safety.md) before you turn hopping on.
 
 ## How it works
@@ -130,7 +130,7 @@ Four settings under **Hopping > Advanced** change how hopping calls are sent and
 
 ## What hopping costs
 
-Measured on the bench, two radios a short distance apart, transmitters into dummy loads or attenuators. None of these
+Measured on the bench, two radios a short distance apart inside a shielded box, transmitters into dummy loads or attenuators. None of these
 figures says anything about range or about behaviour on air.
 
 - **Slow hopping within a band costs nothing measurable.** A hop inside a call took 123 µs, measured on the radio.

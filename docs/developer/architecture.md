@@ -5,7 +5,7 @@ threads, the hardware engine, the single-translation-unit build, and the transmi
 for someone about to change the code.
 
 > Encryption and frequency hopping are prohibited or restricted on amateur bands; every development transmission
-> went into a dummy load. See [DISCLAIMER.md](../../DISCLAIMER.md) and [legal-and-safety.md](../legal-and-safety.md).
+> went into a dummy load, with the radios inside a shielded box. See [DISCLAIMER.md](../../DISCLAIMER.md) and [legal-and-safety.md](../legal-and-safety.md).
 
 ## The hardware blocks
 

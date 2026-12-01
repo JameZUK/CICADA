@@ -1,6 +1,6 @@
 > [!CAUTION]
 > **CICADA is an educational and research project, not a product.** Every transmission made while developing it went
-> into a dummy load or an attenuator on a test bench. Encryption is prohibited, and frequency hopping restricted, on
+> into a dummy load or an attenuator on a test bench, with the radios inside a shielded box. Encryption is prohibited, and frequency hopping restricted, on
 > amateur bands in most countries: any use on air is your responsibility under your own licence. CICADA is provided
 > **as is**, and its cryptography has not been independently audited. Read the **[disclaimer](DISCLAIMER.md)** first.
 
@@ -31,7 +31,7 @@ cannot synchronise to them.*
 
 ## What works today
 
-Every figure below was measured on a test bench: two radios a short distance apart, each transmitting into a dummy
+Every figure below was measured on a test bench: two radios a short distance apart inside a shielded box, each transmitting into a dummy
 load or an attenuator. The figures say nothing about range or on-air behaviour. *n* is the number of runs, overs or
 exchanges behind a figure.
 

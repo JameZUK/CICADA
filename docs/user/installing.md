@@ -3,7 +3,7 @@
 This page takes one radio from stock firmware to a checked CICADA install, and back again. Repeat it for each radio.
 
 > **Before you transmit:** encryption is prohibited and frequency hopping restricted on amateur bands in most countries,
-> and every CICADA development transmission went into a dummy load. Read the [disclaimer](../../DISCLAIMER.md) and
+> and every CICADA development transmission went into a dummy load, with the radios inside a shielded box. Read the [disclaimer](../../DISCLAIMER.md) and
 > [legal and safety](../legal-and-safety.md) first.
 
 Flashing CICADA writes only the radio's application area of internal flash (`0x08004000` and up). It does not touch the

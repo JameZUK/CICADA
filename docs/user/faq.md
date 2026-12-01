@@ -6,7 +6,7 @@ This page answers the questions people ask most about using CICADA. For anything
 ## Is it legal to use?
 
 On amateur bands, encryption is prohibited in most countries and frequency hopping is restricted. CICADA was developed
-entirely into dummy loads. Using it on air, on any band, is your responsibility under your own licence. Read the
+entirely into dummy loads, with the radios inside a shielded box. Using it on air, on any band, is your responsibility under your own licence. Read the
 [disclaimer](../../DISCLAIMER.md) and [legal and safety](../legal-and-safety.md).
 
 ## Is it secure?

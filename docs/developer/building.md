@@ -6,7 +6,7 @@ change leaves the image byte-identical.
 
 > Building is safe. **Flashing a radio and transmitting are not**: read [DISCLAIMER.md](../../DISCLAIMER.md) and
 > [legal-and-safety.md](../legal-and-safety.md) first. Encryption and frequency hopping are prohibited or restricted
-> on amateur bands, and every development transmission went into a dummy load.
+> on amateur bands, and every development transmission went into a dummy load, with the radios inside a shielded box.
 
 ## What you need
 

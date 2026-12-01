@@ -4,7 +4,7 @@ This page explains Radio Check, the screen that shows which paired radios are he
 each paired radio that heard you plays your words back.
 
 > **Before you transmit:** encryption is prohibited and frequency hopping restricted on amateur bands in most countries,
-> and every CICADA development transmission went into a dummy load. Radio Check transmits, and so does every radio that
+> and every CICADA development transmission went into a dummy load, with the radios inside a shielded box. Radio Check transmits, and so does every radio that
 > answers it. Read the [disclaimer](../../DISCLAIMER.md) and [legal and safety](../legal-and-safety.md) first.
 
 Open it from **Menu > Tools > Radio Check**, or from a side key set to **Radio Check** ([Keys & PTT](menus/keys-and-ptt.md)).
@@ -113,7 +113,7 @@ no recording of a clear over and answers `no voice`.
 
 ## How well it works
 
-Measured on the bench, two radios into dummy loads a short distance apart, on the radios' own stored two-band,
+Measured on the bench, two radios into dummy loads a short distance apart inside a shielded box, on the radios' own stored two-band,
 burst-hopping, encrypted channel at their own power:
 
 - 10 of 10 range-test exchanges completed (6 asked from one radio, 4 from the other).

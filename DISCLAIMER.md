@@ -6,10 +6,15 @@ learn from it. It is not a product.
 
 ## How it was tested
 
-Every transmission made while developing CICADA went **into a dummy load or an attenuator on a test bench**, not on air.
+Every transmission made while developing CICADA went **into a dummy load or an attenuator on a test bench, with the radios inside a shielded box**,
+not on air.
 The figures quoted in this repository (decode rates, range-test results, timings) were measured that way, between radios
-a short distance apart on the bench. They say nothing about how the firmware behaves on air, at range, or in any other
+a short distance apart in the box. They say nothing about how the firmware behaves on air, at range, or in any other
 setting.
+
+> **Correction, 1 December 2026.** The bench radios sat inside an RF-shielded box, to keep even the low-level
+> leakage from terminated transmitters off the air. The first published version of this page (v1.0.0) mentioned only
+> the dummy loads and attenuators.
 
 ## The law is yours to follow
 

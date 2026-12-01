@@ -4,7 +4,7 @@ This page helps you find out what is wrong with a CICADA radio: where it records
 means, the common symptoms and their causes, and how to recover a radio through its bootloader.
 
 > **Before you transmit:** encryption is prohibited and frequency hopping restricted on amateur bands in most countries,
-> and every CICADA development transmission went into a dummy load. Read the [disclaimer](../../DISCLAIMER.md) and
+> and every CICADA development transmission went into a dummy load, with the radios inside a shielded box. Read the [disclaimer](../../DISCLAIMER.md) and
 > [legal and safety](../legal-and-safety.md) first.
 
 ## Where the radio tells you

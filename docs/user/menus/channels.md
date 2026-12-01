@@ -4,7 +4,7 @@ This page describes the Channel page, which holds everything about the **channel
 power, encryption, hopping and hop plan, its DMR and FM details, and the memory-channel list.
 
 > **Before you transmit:** encryption is prohibited and frequency hopping restricted on amateur bands in most countries,
-> and every CICADA development transmission went into a dummy load. Read the [disclaimer](../../../DISCLAIMER.md) and
+> and every CICADA development transmission went into a dummy load, with the radios inside a shielded box. Read the [disclaimer](../../../DISCLAIMER.md) and
 > [legal and safety](../../legal-and-safety.md) first.
 
 ## Memory channels

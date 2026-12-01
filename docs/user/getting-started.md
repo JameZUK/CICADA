@@ -4,7 +4,7 @@ This page lists what you need to run CICADA on a pair of radios and the order to
 encrypted, frequency-hopping call.
 
 > **Before you transmit:** encryption is prohibited and frequency hopping restricted on amateur bands in most countries,
-> and every CICADA development transmission went into a dummy load. Read the [disclaimer](../../DISCLAIMER.md) and
+> and every CICADA development transmission went into a dummy load, with the radios inside a shielded box. Read the [disclaimer](../../DISCLAIMER.md) and
 > [legal and safety](../legal-and-safety.md) first.
 
 ## What CICADA does
@@ -63,7 +63,7 @@ memory channels, colour codes, talk groups, CTCSS and DCS, side-key functions.
 
 ## What to expect
 
-These figures were all measured on the bench, between two radios a short distance apart, with every transmitter into a
+These figures were all measured on the bench, between two radios a short distance apart inside a shielded box, with every transmitter into a
 dummy load or attenuator. They say nothing about range or about behaviour on air.
 
 - **Encrypted voice:** about 98 % of voice frames decrypted exactly (97.3-98.6 % over 12 overs in 3 runs), against about

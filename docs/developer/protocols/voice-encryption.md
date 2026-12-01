@@ -5,7 +5,7 @@ in-band IV that lets a receiver join at any point, the timing, what a receiver d
 all of it is tested.
 
 > Encryption is prohibited on amateur bands in most countries. See [DISCLAIMER.md](../../../DISCLAIMER.md) and
-> [legal-and-safety.md](../../legal-and-safety.md). All figures here were measured on a bench, into dummy loads.
+> [legal-and-safety.md](../../legal-and-safety.md). All figures here were measured on a bench, into dummy loads, with the radios inside a shielded box.
 
 ## What it is for
 

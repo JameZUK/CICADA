@@ -2,8 +2,16 @@
 
 This file lists what each release of CICADA contains, newest first. Versions follow
 [semantic versioning](https://semver.org/). Bench figures for the main features are in the [README](README.md); every
-one of them was measured into dummy loads or attenuators and says nothing about on-air behaviour (see the
+one of them was measured into dummy loads or attenuators, with the radios inside a shielded box, and says nothing about on-air behaviour (see the
 [disclaimer](DISCLAIMER.md)).
+
+## Unreleased
+
+- **Correction to the documentation:** the bench radios sat inside an RF-shielded box, as well as transmitting into
+  dummy loads or attenuators. The v1.0.0 pages mentioned only the loads; the disclaimer, the legal and safety page, the
+  bench pages and every page banner now say so.
+- Build: the bench `vbert` recipe's selftest counts only live processes, so it passes in a CI job container whose PID 1
+  never reaps zombies; a failing recipe selftest now prints its output in the build log.
 
 ## 1.0.0 — 2026-12-01 — first public release
 
