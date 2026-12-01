@@ -87,7 +87,7 @@ conditions, is in **[bench results](docs/bench/results.md)**.
 |---|---|
 | AnyTone **AT-D878UV** | ✅ Developed and bench-tested on |
 | AnyTone **AT-D878UVII Plus** | ✅ Bench-tested; its bootloader reports itself as a D878UV |
-| AnyTone AT-D868UV / AT-D868UVE | ❌ Same family, but never run on one: not supported |
+| AnyTone **AT-D868UV / AT-D868UVE** | ⚠️ Runs: same MCU, baseband and RF chip, and where the project began. Current builds have not been bench-tested on one to the same standard |
 
 CICADA uses each radio's own factory calibration, as the stock firmware does, and never writes to it. Radios with the
 AT1846N variant of the RF chip are handled in the code but tested on the host only.
