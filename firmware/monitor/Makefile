@@ -545,7 +545,7 @@ gateselftests: compilecheck
 	@# every RECIPE that declares a --selftest runs it here (R-C4): a recipe's parser can silently stop matching
 	@# the firmware's output (ctlrx's reasm parser and seen=, for one).
 	@for r in $$(grep -l -- '--selftest' ../../bench/recipes/*.py | grep -v '/selftest.py$$'); do \
-	   python3 $$r --selftest >/dev/null || { echo "recipe selftest FAILED: $$r"; exit 1; }; done
+	   out=$$(python3 $$r --selftest 2>&1) || { echo "$$out" | tail -40; echo "recipe selftest FAILED: $$r"; exit 1; }; done
 	@# the bench selftest's HOST suites (T16-T28, radios stubbed) guard every teardown restore: run here too
 	@python3 ../../bench/recipes/selftest.py --host >/dev/null || { echo "selftest.py --host FAILED (T16-T28 teardown restores + recipe arg checks, stubbed)"; exit 1; }
 

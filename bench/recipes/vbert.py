@@ -2954,8 +2954,27 @@ def _selftest():
     client.inner_pat = "[h]ackrf_transfer -r " + re.escape(tiq2)
     time.sleep(0.5)
     _ref_discard((tiq, pr)); _ref_discard(("/nonexistent.iq", sh)); _ref_discard((tiq2, client))
-    time.sleep(0.5)
-    kids = _sp.run(["pgrep", "-g", str(sh.pid)], stdout=_sp.PIPE, text=True).stdout.split()
+    # A killed grandchild whose parent died too is reparented to PID 1. Where PID 1 never reaps (a CI job container runs
+    # `tail -f /dev/null` as PID 1 and each step through `docker exec`), it stays a zombie: dead, but still listed by
+    # pgrep. So only LIVE group members count. And wait for the kills to land, up to 10 s, instead of a fixed pause; a
+    # discard that kills nothing still fails every check below once the 10 s are up.
+    def _live(pids):
+        out = []
+        for p in pids:
+            try:
+                state = open("/proc/%s/stat" % p).read().rsplit(")", 1)[1].split()[0]
+            except (OSError, IndexError):
+                continue                                   # gone between pgrep and the read: not alive
+            if state != "Z":
+                out.append(p)
+        return out
+    _until = time.time() + 10.0
+    while True:
+        kids = _live(_sp.run(["pgrep", "-g", str(sh.pid)], stdout=_sp.PIPE, text=True).stdout.split())
+        if (not kids and not os.path.exists(tiq) and pr.poll() is not None and inner.poll() is not None
+                and client.poll() is not None) or time.time() > _until:
+            break
+        time.sleep(0.1)
     check("B3 _ref_discard removes the IQ and kills the capture", not os.path.exists(tiq) and pr.poll() is not None, [])
     check("B2-8 _ref_discard kills the capture's whole GROUP (the process inside, not just the leader)", not kids, [])
     check("B3-2 _ref_discard kills the capture INSIDE the container (no group of ours; found by its -r path)",
