@@ -54,14 +54,16 @@ static int bps_write_ms(uint16_t ms_term, uint8_t is_master){
     return nvs_put(NVO_BPS, BPS_VER, &c, sizeof c);
 }
 
-/* The wipe takes the plans too (radio_cfg_wipe — `cfg wipe` / Wipe Keys): the radio's record (mastership + the base plan)
- * and every channel's own plan. A wipe that left them would let a wiped radio's re-migrated default channels hop the old
- * owner's plans under the old mastership term. 1 = every object gone (an absent one is nothing to delete — nvs_del). */
+/* The wipe takes the plans too (radio_cfg_wipe — `cfg wipe` / Wipe Keys): the radio's record (mastership + the base plan),
+ * every channel's own plan and the net's member registry (net_reg.inc.c). A wipe that left them would let a wiped radio's
+ * re-migrated default channels hop the old owner's plans under the old mastership term. 1 = every object gone (an absent
+ * one is nothing to delete — nvs_del). */
 static int bpc_store_wipe(void){
     int ok = 1;
 #ifndef BPC_FAULT_WIPE_KEEPS        /* R-C3: settingsstorehost t_plan_wipe FAILS */
     ok &= nvs_del(NVO_BPS);
     for(uint32_t gi = 0; gi < NVO_NPLAN; gi++) ok &= nvs_del(NVO_PLAN0 + gi);
+    ok &= nvs_del(NVO_REG);
 #endif
     return ok;
 }

@@ -10,7 +10,7 @@
 
 <p align="center"><img src="assets/cicada-logo-horizontal.svg" alt="CICADA" width="560"></p>
 
-<!-- status-reviewed: 2026-12-01 -->
+<!-- status-reviewed: 2026-12-04 -->
 
 # CICADA
 
@@ -19,12 +19,13 @@ transmission, on a channel that hops.**
 
 ## What it does
 
-- **A new AES-256 key for every transmission.** Two paired radios each work it out from a shared secret and the clock.
-  No key is ever sent over the air.
-- **Frequency hopping.** The same secret and clock give both radios the same hop schedule: a new channel every 8
-  seconds, or on every 60 ms burst. There is no hop pattern to listen for and no sync beacon to follow.
+- **A new AES-256 key for every transmission.** Every radio of a net works it out from a shared secret, the clock and
+  the sender's DMR ID. No key is ever sent over the air.
+- **Frequency hopping.** The same secret and clock give every radio of the net the same hop schedule: a new channel
+  every 8 seconds, or on every 60 ms burst. There is no hop pattern to listen for and no sync beacon to follow.
 - **Pairing with a six-digit code.** One radio shows a code and the other types it in. A password-authenticated key
-  exchange (SPAKE2) agrees the shared secret over the air, once.
+  exchange (SPAKE2) agrees the shared secret over the air, once. More radios join the net the same way, invited by
+  its master, with no set limit on their number.
 - **Ordinary DMR on every channel.** Each burst is a standard 12.5 kHz 4FSK DMR burst, made by the radio's own baseband
   and AMBE+2 vocoder.
 - **And more:** authenticated control messages, over-the-air time sync, a range test that plays your own voice back to
@@ -36,7 +37,7 @@ transmission, on a channel that hops.**
 |---|---|---|
 | **Voice encryption** | AES with one static key in the codeplug: a recovered key opens every call | A new key for every transmission, from the shared secret and the time |
 | **Channel** | Fixed | Hops, slowly (every 8 s) or on every burst (60 ms) |
-| **Setting up two radios** | Program the same key into both | Pair once, over the air, with a six-digit code |
+| **Setting up radios** | Program the same key into every radio | Pair once, over the air, with a six-digit code; more radios join the same way |
 
 *Why "CICADA": cicadas chirp, which is the spread-spectrum term, and emerge on prime-numbered cycles so that predators
 cannot synchronise to them.*
@@ -54,9 +55,9 @@ The screenshots are drawn by the firmware's own display code on the host, and th
 
 ## What works
 
-Measured on a bench: two radios inside a shielded box, each transmitting into a dummy load or an attenuator. The
-figures say nothing about range or on-air behaviour, and *n* is the number of runs or overs. Every figure, with its
-conditions, is in **[bench results](docs/bench/results.md)**.
+Measured on a bench: two radios (four, for nets) inside a shielded box, each transmitting into a dummy load or an
+attenuator. The figures say nothing about range or on-air behaviour, and *n* is the number of runs or overs. Every
+figure, with its conditions, is in **[bench results](docs/bench/results.md)**.
 
 | Feature | Bench result |
 |---|---|
@@ -66,6 +67,7 @@ conditions, is in **[bench results](docs/bench/results.md)**.
 | Burst hopping (every 60 ms) | VHF 98.7–99.3 %, UHF 95.4–99.3 % in 240 s overs (n = 2 per direction) |
 | Cross-band hopping (VHF and UHF) | slow 95.8–98.5 % (n = 4), burst 88.0–95.1 % (n = 5) |
 | Pairing over the air | 8 of 8 completed; a wrong code is refused (n = 1) |
+| Nets of more than two radios | two radios joined a running net; four radios on one key, encrypted voice in all 12 directions: fixed channel median 96.8 % (n = 36 overs), burst hopping median 97.5 % (n = 35 overs); one time slot and one IV give each radio its own key (n = 3 slots) |
 | Range test (Radio Check) | 10 of 10 exchanges completed |
 | Time sync | a correction lands within 7–31 ms (n = 3); a pair stays within about ±10–20 ms |
 | Control messages | 9 of 9 acknowledged at the first attempt |

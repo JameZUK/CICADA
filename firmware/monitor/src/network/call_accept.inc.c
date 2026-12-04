@@ -91,6 +91,16 @@ static int call_lc_from_burst(const uint8_t *b, int n, call_lc *out)
 #endif
 }
 
+/* The talker an LC burst names: the SRC of a voice LC header, the embedded LC of a voice superframe or the terminator,
+ * parsed by call_lc_from_burst (a group or private call); 0 for every other burst (a PI, a data header, a talker alias,
+ * an LC whose FLCO is not understood) and for SRC 0. It is the DMR ID an encrypted call's voice key is derived for
+ * (voice_session.h, the talker): the receiver keys with exactly what the transmitter put in its LC. */
+static uint32_t call_lc_talker(const uint8_t *b, int n)
+{
+    call_lc l;
+    return call_lc_from_burst(b, n, &l) > 0 ? l.src : 0u;
+}
+
 /* The decision. Order matters: a genuine address match is reported as such even when promiscuous
  * mode is on, so `monitor` never disguises a call that was really for this radio. */
 static call_verdict call_accept(call_cfg *c, const call_lc *l)

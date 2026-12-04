@@ -17,12 +17,14 @@
  * the units included later (ctl_msg, radio_cfg, settings_apply, radio_id), and the `cfg` console command (save / wipe /
  * show of the persistent radio config). Console thread only; nothing here keys the radio.
  */
+#include "registry.h"   /* AESFH_REG_IDX_END: the net's member index space, 0..0xFFFD (crypto-core) */
 static int ctlm_enc_ready(void);   /* ctl_msg.inc.c (included later): the encrypted-send gate */
 static void phn(const uint8_t *b, int n){ for(int i=0;i<n;i++) puthex(b[i],2); }
 static uint32_t ctrl_epoch(void){ return (uint32_t)(rtc_read()/3600u); }   /* per-hour epoch */
 /* defined in radio_id.inc.c, which the amalgamation includes AFTER this file */
 static uint32_t rid_dmr_id(void);
-static uint16_t g_my_idx = 0;                              /* this radio's net index = its v3 role (v3lease_idx_sync) */
+static uint16_t g_my_idx = 0;                              /* this radio's net index: its net identity's — granted, or
+                                                            * its v3 role (v3lease_idx_sync, net_ident.inc.c nid_my_idx) */
 
 /* The persistent radio config lives in radio_cfg.inc.c, which is included after this file (it needs panel.inc.c's
  * ramfunc_flash_wrblock and dfu.inc.c's crc32). Its operations are subcommands of `cfg`, not a rival command. */
@@ -35,6 +37,7 @@ static int  radio_cfg_wipe(void);   /* 1 = both banks + the menu store verified 
 static void radio_cfg_show(int argc, char *argv[]);
 
 static int rid_busy(void);   /* radio_id.inc.c (later): a call is up (TX keyed or RX call) */
+static void nid_cfg_idx(int argc, char *argv[]);   /* net_ident.inc.c (later): `cfg idx` */
 static void cmd_cfg(int argc, char *argv[])
 {
     const char *s = argc>1 ? argv[1] : "";
@@ -59,8 +62,9 @@ static void cmd_cfg(int argc, char *argv[])
                ui_notify(UI_WARN, "WIPE FAILED"); }
         return; }
     if (streq(s,"show") || streq(s,"")){ radio_cfg_show(argc,argv); return; }
+    if (streq(s,"idx")){ nid_cfg_idx(argc,argv); return; }   /* the member index (net_ident.inc.c) */
     /* There is no `cfg digest`: the plan digest has one implementation, and `plan show` prints it (P1). */
-    puts_("cfg save | wipe | show   (the hop plan's digest: `plan show`)\n");
+    puts_("cfg save | wipe | show | idx [<n>]   (the hop plan's digest: `plan show`)\n");
 }
 
 /* Auto Power (the law's window, its state and `txpwr`) lives in ping_wire.inc.c: the Radio Check is what feeds it, so

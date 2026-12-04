@@ -1,4 +1,4 @@
-/* voice_cmds.inc.c — the `voice` command-dispatch surface: `voice keyup | rng | health | enc on|off | txapc |
+/* voice_cmds.inc.c — the `voice` command-dispatch surface: `voice keyup | kcv | rng | health | enc on|off | txapc |
  * modgain | modscale | txdev | calinit`, plus the answers for retired words.
  *
  * main.c #includes this immediately after voice.inc.c, so every static global/function defined earlier in the TU
@@ -28,6 +28,27 @@ static void cmd_voice(int argc, char *argv[])
         voice_keyup(nonce);
         puts_("voice keyed: slot="); putdec((uint32_t)g_voice_key_slot);
         puts_(" tx_nonce="); puthex32(nonce); puts_(argc>2?" (fixed)\n":" (ADC-CSPRNG)\n");
+    } else if (streq(s,"kcv")){
+        /* `voice kcv <slot> [iv0] [sender]` — the check value of the voice key an over (slot, IV_0) is keyed with: the
+         * N-radio nets' keystream probe (bench recipe ksprobe). Derived by aesfh_voice_tx_start_v3 — the call voice_keyup
+         * makes on every key-down — under this channel's key (ckey()), for this radio's LC source (dmr_lc_src(), the
+         * sender voice_keyup keys every over for) or the sender given. Prints 3 bytes of a fixed label encrypted under
+         * superframe 0's K_tx: equal keys give equal values, and the label is no CTR counter block, so no keystream is
+         * shown. Into a LOCAL TX state, wiped: keys nothing, leaves the real one (g_vtx) alone. */
+        int o = 1;
+        const uint32_t slot = argc>2 ? parse_dec(argv[2], MP_DEC_BAD) : MP_DEC_BAD;
+        const uint32_t iv0  = argc>3 ? parse_num(argv[3], &o) : 0u;
+        const uint32_t snd  = argc>4 ? parse_dec(argv[4], MP_DEC_BAD) : dmr_lc_src();
+        if(slot == MP_DEC_BAD || !o || snd == MP_DEC_BAD){ puts_("usage: voice kcv <slot DEC> [iv0 HEX] [sender DEC]\n"); return; }
+        static const uint8_t KCV_LBL[17] = "CICADA KCV v2 sf";       /* 16 bytes used */
+        aesfh_voice_tx vt; uint8_t blk[16];
+        if(aesfh_voice_tx_start_v3(&vt, ckey(), slot, iv0, snd) != 0){
+            aesfh_wipe(&vt, sizeof vt);
+            puts_("voice kcv: REFUSED — sender 0 or above 24 bits\n"); return; }
+        aes256_encrypt_block(&vt.ses.enc, KCV_LBL, blk);
+        puts_("voice kcv: slot="); putdec(slot); puts_(" iv0="); puthex32(iv0); puts_(" sender="); putdec(snd);
+        puts_(" kcv="); puthex(((uint32_t)blk[0] << 16) | ((uint32_t)blk[1] << 8) | blk[2], 6); putc_('\n');
+        aesfh_wipe(&vt, sizeof vt); aesfh_wipe(blk, sizeof blk);
     } else if (streq(s,"rng")){
         int o=1; uint32_t cnt = argc>2 ? parse_num(argv[2],&o) : 4u;
         /* bounded: `voice rng ffffffff` would loop for hours with no abort until the IWDG reset the radio */
@@ -178,7 +199,7 @@ static void cmd_voice(int argc, char *argv[])
         puts_("voice "); puts_(g_voice_keyed?"KEYED":"idle");
         puts_("  slot="); putdec((uint32_t)g_voice_key_slot); puts_(" nonce="); puthex32(g_tx_nonce);
         puts_(" frame="); putdec(g_voice_fidx);
-        puts_("\n  voice keyup [nonce] | rng [n] | health [n] | enc on|off\n");
+        puts_("\n  voice keyup [nonce] | kcv <slot> [iv0] [sender] | rng [n] | health [n] | enc on|off\n");
     }
 }
 

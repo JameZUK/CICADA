@@ -31,10 +31,11 @@ def _now():
     return datetime.datetime.now(UTC)
 
 LAB = os.path.dirname(os.path.abspath(__file__))
-# ⇒ THE BENCH DIRECTORY AND THE RADIO PAIR ARE DERIVED, never defined here. Both come through benchlib from the bench's
+# ⇒ THE BENCH DIRECTORY AND THE RADIOS ARE DERIVED, never defined here. Both come through benchlib from the bench's
 #   site file (R-S3): HOME is its lab.dir — where deploy.sh installs this file, beside benchlib.py and site.json — and the
 #   pair resolves env DMR_TX_ID/DMR_RX_ID -> <lab dir>/radios.json -> the site's roles, so it has exactly ONE source and
-#   an operator overrides it for a run without editing code. See benchlib.tx_id()/rx_id().
+#   an operator overrides it for a run without editing code. See benchlib.tx_id()/rx_id(). The bench's other monitor
+#   radios are the site's other members (benchlib.members()).
 # ⚠ EVERY RECIPE IMPORTS THESE, so a stale value here would silently aim the whole bench at a radio that is not present —
 #   and `who=recover` resolves a DFU radio by PORT, so it would happily write to whatever now sits in that port while
 #   calling it by the old name. One definition, updated once.
@@ -48,6 +49,22 @@ sys.path.insert(0, HOME)
 LOCK_PATH = "/var/tmp/dmr-bench.lock"
 RUNS = os.path.join(HOME, "runs")
 TX_ID, RX_ID = _BL.tx_id(), _BL.rx_id()
+# EVERY MONITOR RADIO ON THE BENCH, not only the pair a recipe keys: the site's members beyond tx and rx. The preflight puts
+# each in the bench's known state and every teardown proves each one's PA off and hands each back, whether or not the run
+# used it — a radio left keyed is a radio on the bench, wherever the experiment was. These are module globals read at call
+# time, so a test that points the roles at stubs points this list at stubs too.
+MORE_IDS = tuple(s for s in _BL.members() if s not in (TX_ID, RX_ID))
+
+
+def bench_ids():
+    """Every monitor radio this run keeps safe -> [(tag, serial)]: the tx and rx roles as they resolve for the run, then
+    each other member, tagged m<its member index>. THE one list every preflight, teardown, restore and status loop walks."""
+    return _BL.tagged(TX_ID, RX_ID, MORE_IDS)
+
+
+def bench_serials():
+    """bench_ids() without the tags -> [serial]."""
+    return [s for _, s in bench_ids()]
 
 # ONE DURATION CONSTANT — the 5-minute PA interlock, and nothing else is a hard limit.
 # ⚠ MIRROR of MP_PA_INTERLOCK_S in firmware/monitor/src/console/monparse.h, which is THE source of truth.
@@ -372,7 +389,7 @@ def journal_load(log):
             st = json.load(f)
     except (OSError, ValueError):
         return
-    ours = {TX_ID, RX_ID}               # only the bench's radios: anything else is a stub's serial, never commanded
+    ours = set(bench_serials())        # only the bench's radios: anything else is a stub's serial, never commanded
     fhen = {k: v for k, v in (st.get("fhen") or {}).items() if k in ours and v in ("on", "off")}
     pwr = {k: v for k, v in (st.get("pwr") or {}).items() if k in ours and isinstance(v, int) and 0 <= v <= PWR_AUTO}
     cc = {k: v for k, v in (st.get("cc") or {}).items() if k in ours and isinstance(v, int) and 0 <= v <= 15}
@@ -714,6 +731,19 @@ def _await_reenumeration(serial):
     return None
 
 
+def port_wait(serial):
+    """The radio's port NOW, for any console connection: resolved per call and, through a transient USB drop, the
+    bounded wait mon() has always used (_await_reenumeration). Raises BenchError when it does not come back — never
+    returns None: `Mon(B.resolve(sid))` handed None to the client and crashed the run with an AttributeError (2026-12-02
+    21:40Z, a third member's port dropping during con's keying preparation). selftest T39 holds every caller to it."""
+    port = resolve(serial)
+    if port is None:
+        port = _await_reenumeration(serial)
+    if port is None:
+        raise BenchError("radio %s is not enumerated" % serial)
+    return port
+
+
 def mon(serial, command, read_secs=12, idle_gap=None):
     """One monitor command. argv only — there is no shell here, so failure 4 cannot recur.
 
@@ -723,11 +753,7 @@ def mon(serial, command, read_secs=12, idle_gap=None):
     per phase), so a correct run was flagged SUSPECT. A guard that cannot tell a deliberate clear
     from a reset is a false-alarm generator, and this is the only place that sees every command."""
     from mon_client import Mon
-    port = resolve(serial)
-    if port is None:
-        port = _await_reenumeration(serial)
-    if port is None:
-        raise BenchError("radio %s is not enumerated" % serial)
+    port = port_wait(serial)
     if is_fault_clear(command) and serial in _FAULT_BASE:
         _FAULT_BASE[serial] = 0
     if is_fh_enable_write(command) and serial not in _FH_EN0:
@@ -801,7 +827,7 @@ PLAN_DIGEST = re.compile(r"digest=([0-9a-f]{16})")
 
 
 def plan_net_check(digests, log):
-    """THE TWO RADIOS MUST BE ONE NET. One radio came back from a stock flash with NO hop plan
+    """THE BENCH RADIOS MUST BE ONE NET. One radio came back from a stock flash with NO hop plan
     (v0.0, digest f9899a77…) while the other kept v2.4 armed: between runs the master hopped 2000 channels and the slave sat
     on 440.000, so its background time asks went unanswered (served 0 in 35 idle minutes) — and every preflight printed
     "tx FH: ARMED / rx FH: off" without comparing them. digests: {sid: digest|None}. Returns True when they agree.
@@ -811,7 +837,7 @@ def plan_net_check(digests, log):
         log("  PREFLIGHT plan net: a radio's plan digest did not read (%s) — cannot say the radios are one net" % vals)
         return False
     if len(set(vals.values())) == 1:
-        log("  PREFLIGHT plan net: both radios on plan digest %s — one net" % next(iter(vals.values())))
+        log("  PREFLIGHT plan net: all %d radios on plan digest %s — one net" % (len(vals), next(iter(vals.values()))))
         return True
     log("  ⚠ PREFLIGHT plan net: the radios hold DIFFERENT hop plans (%s) — between runs they are NOT one net (FH on "
         "different hopsets; background time sync/Auto Power go unanswered). Restore: `benchctl run ctlqual what=plan "
@@ -975,7 +1001,7 @@ def _pa_first(log):
     pass breaks every radio's console loop, cancels its press schedule and drops its PA before anything slow runs. make_safe's
     per-radio loop below repeats `pa safe` and reads the interlocks back: that loop is still the PROOF (pa_state); this pass
     only makes it FAST. Best-effort per command, but every reply is checked (R-C1)."""
-    for sid in (TX_ID, RX_ID):
+    for sid in bench_serials():
         # BREAK ANY RUNNING LOOP FIRST. A radio inside `dmr2 rx`/`dmr2 rx ... ptt` is not
         # reading the REPL, so every command below is swallowed and make_safe reports "PA state
         # UNKNOWN" for a radio that is merely busy. Mon.abort() sends bare ESCs (no newline — a
@@ -1020,7 +1046,7 @@ def make_safe(procs, log, journal=True):
     ok = True
     _answered = []
     _pa_first(log)
-    for sid in (TX_ID, RX_ID):
+    for sid in bench_serials():
         # BEST-EFFORT, BUT NOT UNCHECKED. This is the PA-safety teardown, and a command
         # placed here whose failure is swallowed can rot silently: if `dmr2 stop` is ever renamed or
         # missing from the flashed build, the REPL answers "? unknown", the except swallows it, and the
@@ -1155,7 +1181,7 @@ def restore_chan(log, _mon=None, sids=None):
     the between-runs state relies on; a fresh flash re-arms it), is left on its hop: restore_fh would not re-arm it,
     so the retune would strand it on 440 and cost the next arm the full cold entry (R-R7)."""
     _mon = _mon or mon; ok = True
-    for sid in (sids if sids is not None else (TX_ID, RX_ID)):
+    for sid in (sids if sids is not None else bench_serials()):
         if sid not in _FH_TOUCHED:
             try:
                 h = _mon(sid, "hop", read_secs=10) or ""
@@ -1184,7 +1210,7 @@ def restore_diag(log, _mon=None):
     """switch OFF every test state this run left on (_DIAG_OFF), checked against the reply text. Returns False if
     any could not be confirmed off — the run is then NOT safe=True, because the radio would air a tone or a pattern."""
     _mon = _mon or mon; ok = True
-    for sid in (TX_ID, RX_ID):
+    for sid in bench_serials():
         for key in sorted(_DIAG_ON.get(sid, ())):
             off, want = _DIAG_OFF[key]
             if key == "tape":
@@ -1235,7 +1261,7 @@ def restore_fh(log, _mon=None):
     concealment override (`hop burst conceal on|off`) back to the radio's Hop Conceal setting; an active one prints BENCH
     OVERRIDE in the same words, so this one check covers both."""
     _mon = _mon or mon; ok = True
-    for sid in (TX_ID, RX_ID):
+    for sid in bench_serials():
         if sid not in _FH_TOUCHED:
             continue
         try:
@@ -1267,7 +1293,7 @@ def restore_fh(log, _mon=None):
             log("  ⚠ FH %s: stored-plan reload FAILED (%s) — power-cycle it to re-arm FH" % (sid, e))
             continue
         _FH_TOUCHED.discard(sid)         # only a CONFIRMED reload leaves the journal; a failed one is retried
-    _FH_TOUCHED.intersection_update({TX_ID, RX_ID})
+    _FH_TOUCHED.intersection_update(set(bench_serials()))
     # the persisted FH enable, put back where this run's `hop on|off` changed it
     for sid in sorted(_FH_EN0):
         want = _FH_EN0[sid]
@@ -1292,13 +1318,13 @@ def restore_fh(log, _mon=None):
 
 
 def restore_utc(log, _set=None):
-    """A run that wrote either radio's clock leaves BOTH on host UTC (both: the slave follows the master
-    over the air, so a skewed master drags it too). Checked — the reply must say `rtc set`; never silent."""
+    """A run that wrote any radio's clock leaves EVERY bench radio on host UTC (all: a slave follows the master over the
+    air, so a skewed master drags the rest). Checked — the reply must say `rtc set`; never silent."""
     if not _RTC_TOUCHED:
         return True
     _set = _set or rtc_set_utc
     who = ", ".join(sorted(_RTC_TOUCHED)); ok = True
-    for sid in (TX_ID, RX_ID):
+    for sid in bench_serials():
         try:
             v, r = _set(sid)
             good = "rtc set" in r.lower()
@@ -1529,12 +1555,60 @@ def knob_check(mon, log, tag, restore=True, role=None):
     return ok
 
 
-def preflight(run, rx_required=True, stock_role=None, keep_ts=False):
+DMRID_RE = re.compile(r"src ID\s+(\d+)")      # `dmrid` (radio_id.inc.c): "  src ID  <decimal>"
+
+
+def dmr_id_check(live, log, want=None):
+    """THE MEMBERS ARE DISTINCT RADIOS TO THE NET. A member's voice key is derived from its DMR ID and mastership names a
+    radio by the ID's low 16 bits, so two bench radios answering to one ID would share keystream and fight over
+    mastership — and a radio whose ID is not the one the site records is not the radio the site describes. live:
+    {serial: the DMR ID the radio reports, or None}; want: the site's {serial: DMR ID} (default the site's own). -> True
+    when every ID read agrees with the site and the set passes benchlib.dmr_id_problems. An unread ID is said, and
+    proves nothing either way."""
+    want = _BL.site()["dmr_ids"] if want is None else want
+    ok, read = True, {}
+    for sid, v in live.items():
+        if v is None:
+            log("  PREFLIGHT DMR ID %s: UNREADABLE (`dmrid`) — not compared" % sid)
+            continue
+        read[sid] = v
+        if sid in want and want[sid] != v:
+            log("  ⛔ PREFLIGHT DMR ID %s: the radio says %d, the site file says %d — not the radio the site describes"
+                % (sid, v, want[sid])); ok = False
+    for p in _BL.dmr_id_problems(read):
+        log("  ⛔ PREFLIGHT DMR IDs: %s — the radios would share keystream / mastership as one" % p); ok = False
+    if ok and read:
+        log("  PREFLIGHT DMR IDs: %s — distinct" % ", ".join("%s=%d" % kv for kv in sorted(read.items())))
+    return ok
+
+
+def disk_free_check(run, info):
+    """The bench disk has room for a run's captures (>= 5 GB free under HOME) -> bool; logged, and recorded in info. Its
+    own function so a self-test that drives preflight on stub radios does not depend on the disk of the host it runs on
+    (a bench host's /tmp can be a small tmpfs)."""
+    st = os.statvfs(HOME)
+    free_gb = st.f_bavail * st.f_frsize / 1e9
+    info["free_gb"] = round(free_gb, 1)
+    run.log("  PREFLIGHT disk free %.1f GB" % free_gb)
+    if free_gb < 5:
+        run.log("  PREFLIGHT: less than 5 GB free")
+        return False
+    return True
+
+
+def preflight(run, rx_required=True, stock_role=None, keep_ts=False, all_members=False):
+    """Every bench radio is checked and put in the bench's known state before the recipe runs -> (ok, info). The tx and rx
+    roles must be healthy (rx_required=False lets the receiver be absent or silent); a member the run does not use (not
+    tx/rx, and all_members False) may be absent from USB or have a silent baseband — said, not refused — but is
+    otherwise prepared like the others (FH cleared, time sync paused, knobs, clock), because its own transmissions would
+    land in the run's measurement. A remote radio that cannot be reached is refused, whatever the recipe."""
     import benchlib as B
     from mon_client import Mon
     ok, info = True, {}
-    _DIGESTS = {}                         # each radio's plan digest, compared once both are read
-    for role, sid in (("tx", TX_ID), ("rx", RX_ID)):
+    _DIGESTS = {}                         # each radio's plan digest, compared once every radio is read
+    _LIVE_IDS = {}                        # each radio's DMR ID, as it reports it
+    for role, sid in bench_ids():
+        spare = role not in ("tx", "rx") and not all_members    # a member this run does not use
         # A recipe declaring STOCK_TARGET drives the radio named by its `target=` on a patched STOCK
         # image (`flash who=recover stock=1`), which has no monitor console to preflight. Skip THAT
         # role only, loudly; the other radio is preflighted as normal.
@@ -1568,9 +1642,13 @@ def preflight(run, rx_required=True, stock_role=None, keep_ts=False):
                         " receiver, so the run continues. ⚠ NO sub-frames figure from this run may be"
                         " read as a receiver result, and its PA state cannot be proven." % sid)
                 continue
+            if spare:
+                run.log("  PREFLIGHT %s (%s): NOT ENUMERATED — a member this run does not use, so the run continues."
+                        " ⚠ its PA state cannot be proven" % (role, sid))
+                continue
             run.log("  PREFLIGHT %s (%s): NOT ENUMERATED" % (role, sid)); ok = False; continue
         try:
-            r = Mon(port).cmd("id", read_secs=12)
+            r = Mon(port_wait(sid)).cmd("id", read_secs=12)
         except Exception as e:
             run.log("  PREFLIGHT %s (%s): no answer (%s)" % (role, sid, e)); ok = False; continue
         build = ""
@@ -1587,11 +1665,16 @@ def preflight(run, rx_required=True, stock_role=None, keep_ts=False):
                     % (role, sid, raw[:400] if raw else "(EMPTY: opened and read, got nothing)"))
             ok = False; continue
         info[role] = {"serial": sid, "port": port, "build": build}
-        run.log("  PREFLIGHT %s (%s) %s build=%s" % (role, sid, port, build))
+        run.log("  PREFLIGHT %s (%s) %s build=%s%s" % (role, sid, port, build, "  (a member this run does not use)" if spare else ""))
+        try:
+            _dm = DMRID_RE.search(Mon(port_wait(sid)).cmd("dmrid", read_secs=8) or "")
+        except Exception:
+            _dm = None
+        _LIVE_IDS[sid] = int(_dm.group(1)) if _dm else None
         # FAULT BASELINE — see parse_faults(). Without this, teardown cannot tell a
         # fault raised by THIS run from one left over from a previous one.
         try:
-            _fc, _fl = parse_faults(Mon(port).cmd("fault", read_secs=10))
+            _fc, _fl = parse_faults(Mon(port_wait(sid)).cmd("fault", read_secs=10))
         except Exception:
             _fc, _fl = None, ""
         _FAULT_BASE[sid] = _fc
@@ -1610,13 +1693,16 @@ def preflight(run, rx_required=True, stock_role=None, keep_ts=False):
         # per-call guard tripped. Check it up front, name
         # the radio, and refuse — a run that cannot produce an admissible call should not start.
         try:
-            v = B.sct_version(Mon(port))
+            v = B.sct_version(Mon(port_wait(sid)))
             if v == B.SCT_REQUIRED:
                 run.log("  PREFLIGHT %s SCT %s — OK" % (role, v))
             elif v is None and role == "rx" and not rx_required:
                 run.log("  PREFLIGHT rx (%s): SCT boot-0 bank is SILENT — but this recipe does not"
                         " measure the receiver, so the run continues. ⚠ NO sub-frames figure from"
                         " this run may be read as a receiver result." % sid)
+            elif spare:
+                run.log("  PREFLIGHT %s (%s): SCT is %s, required %s — a member this run does not use, so the run"
+                        " continues" % (role, sid, v or "SILENT", B.SCT_REQUIRED))
             elif v is None:
                 # a bank found SILENT is a death nobody saw — capture the boot-armed HPI tape (the lead-up) BEFORE
                 # the re-init below rewrites the wire. Saved + re-armed by the one helper.
@@ -1628,7 +1714,7 @@ def preflight(run, rx_required=True, stock_role=None, keep_ts=False):
                 # Try the free, non-destructive thing before condemning a working baseband.
                 run.log("  PREFLIGHT %s (%s): SCT boot-0 bank did not answer — re-initialising"
                         " (bank cycle, NOT a reflash)" % (role, sid))
-                v = B.sct_reinit(Mon(port))
+                v = B.sct_reinit(Mon(port_wait(sid)))
                 if v == B.SCT_REQUIRED:
                     run.log("  PREFLIGHT %s SCT %s — recovered by re-init" % (role, v))
                 else:
@@ -1652,18 +1738,18 @@ def preflight(run, rx_required=True, stock_role=None, keep_ts=False):
         # (fhrejoin/fhreboot/hopauto/hopidle) arms its OWN `hop range` in its body — so a clear here
         # only drops a stale arm they were about to overwrite. Mirrors the require_sct guardrail.
         try:
-            if not fh_clear_home(Mon(port), run.log, "PREFLIGHT %s" % role, sid):
+            if not fh_clear_home(Mon(port_wait(sid)), run.log, "PREFLIGHT %s" % role, sid):
                 ok = False
         except Exception as _fe:
             run.log("  PREFLIGHT %s (%s): FH check failed (%s)" % (role, sid, _fe)); ok = False
         try:
-            _pd = PLAN_DIGEST.search(Mon(port).cmd("plan", read_secs=10) or "")
+            _pd = PLAN_DIGEST.search(Mon(port_wait(sid)).cmd("plan", read_secs=10) or "")
             _DIGESTS[sid] = _pd.group(1) if _pd else None
         except Exception:
             _DIGESTS[sid] = None
         if not keep_ts:
             try:
-                if not ts_quiet(Mon(port), run.log, "PREFLIGHT %s" % role, sid):
+                if not ts_quiet(Mon(port_wait(sid)), run.log, "PREFLIGHT %s" % role, sid):
                     ok = False
             except Exception as _te:
                 run.log("  PREFLIGHT %s (%s): time-sync pause failed (%s)" % (role, sid, _te)); ok = False
@@ -1674,27 +1760,25 @@ def preflight(run, rx_required=True, stock_role=None, keep_ts=False):
     # `qualify` with no arms at all — came back relayed=8/SHORT. Two wrong causes were published off those calls before
     # anyone thought to query the knob.
     # So every run VERIFIES the RF-critical knobs itself and RESTORES any that drifted, loudly.
-    for role in ("tx", "rx"):
+    for role, _sid in bench_ids():
         if role not in info:
             continue
-        if not knob_check(Mon(info[role]["port"]), run.log, "PREFLIGHT %s" % role, role=role):
+        if not knob_check(Mon(port_wait(_sid)), run.log, "PREFLIGHT %s" % role, role=role):
             ok = False
-    if len(_DIGESTS) == 2:
+    if len(_DIGESTS) >= 2:
         info["plan_net"] = plan_net_check(dict(_DIGESTS), run.log)     # a warning, never a refusal
-    # ── invariant 8c: BOTH RADIOS ARE ON UTC, AND ON IT TOGETHER — see clock_check ──
-    _roles = [(role, sid) for role, sid in (("tx", TX_ID), ("rx", RX_ID)) if role in info]
+    if not dmr_id_check(_LIVE_IDS, run.log):
+        ok = False
+    # ── invariant 8c: EVERY RADIO IS ON UTC, AND ON IT TOGETHER — see clock_check ──
+    _roles = [(role, sid) for role, sid in bench_ids() if role in info]
     _cok, _offs = clock_check([(sid, "PREFLIGHT %s (%s)" % (role, sid)) for role, sid in _roles], run.log)
     for role, sid in _roles:
         info[role]["clock_off_s"] = _offs.get(sid)
     if not _cok:
         ok = False
 
-    st = os.statvfs(HOME)
-    free_gb = st.f_bavail * st.f_frsize / 1e9
-    info["free_gb"] = round(free_gb, 1)
-    run.log("  PREFLIGHT disk free %.1f GB" % free_gb)
-    if free_gb < 5:
-        run.log("  PREFLIGHT: less than 5 GB free"); ok = False
+    if not disk_free_check(run, info):
+        ok = False
     with open(run.artifact("preflight.json"), "w") as f:
         json.dump(info, f, indent=2)
     return ok, info
@@ -1783,9 +1867,11 @@ def cmd_run(ns):
             else:
                 _kt = getattr(mod, "KEEP_TIMESYNC", False)     # a recipe that exercises time sync keeps it running
                 if callable(_kt): _kt = bool(_kt(args))
+                _am = getattr(mod, "ALL_MEMBERS", False)       # a recipe that drives every member needs every one healthy
+                if callable(_am): _am = bool(_am(args))
                 ok, info = preflight(run, rx_required=getattr(mod, "RX_REQUIRED", True),
                                      stock_role=(args.get("target") if getattr(mod, "STOCK_TARGET", False)
-                                                 else None), keep_ts=_kt)
+                                                 else None), keep_ts=_kt, all_members=_am)
             # a refusal is an OUTCOME, not an early return: `return 3` here left rc at its initial 1,
             # so the rc file and "RUN END" said 1 (recipe failed) while the process said 3, and — worse — the return
             # bypassed `rc if safe else 4`, so a refusal whose teardown could NOT prove the PA off still exited 3.
@@ -1812,7 +1898,7 @@ def cmd_run(ns):
             # aborted pb9void left the PA bias rail at 1.4% duty and the next five calls, two of them
             # a qualify with NO arms at all, came back SHORT. Teardown runs in all of
             # those cases, exactly like the PA safe-check, so a leak dies with the run that made it.
-            for _role, _sid in (("tx", TX_ID), ("rx", RX_ID)):
+            for _role, _sid in bench_ids():
                 _port = resolve(_sid)
                 if _port is None:
                     continue
@@ -1947,14 +2033,14 @@ def _lock_held():
 
 
 def cmd_knobs(ns):
-    """Report every sticky knob on both radios: at-default or leaked. `--fix` restores.
+    """Report every sticky knob on every bench radio: at-default or leaked. `--fix` restores.
 
     Read-only by default and it never keys the PA, so it is safe to run any time - including while
     deciding whether earlier numbers are trustworthy. Reports only; use --fix to restore.
     """
     from mon_client import Mon
     bad = 0
-    for role, sid in (("tx", TX_ID), ("rx", RX_ID)):
+    for role, sid in bench_ids():
         port = resolve(sid)
         if port is None:
             print("  %s (%s): NOT ENUMERATED" % (role, sid)); bad += 1; continue
@@ -2067,14 +2153,14 @@ def cmd_status(_ns):
     except Exception as e:
         print("lock unreadable: %s" % e)
     if busy:
-        for sid in (TX_ID, RX_ID):
-            print("  %s: PA state UNKNOWN — probe SKIPPED, the running recipe owns this port" % sid)
+        for tag, sid in bench_ids():
+            print("  %s %s: PA state UNKNOWN — probe SKIPPED, the running recipe owns this port" % (tag, sid))
         print("  ⚠ opening it here would steal bytes from that run's stream and corrupt it.")
         print("    The run reports its own PA state; `benchctl safe` stops the run and PROVES PA off.")
         return 0
-    for sid in (TX_ID, RX_ID):
+    for tag, sid in bench_ids():
         keyed, raw = pa_state(sid)
-        print("  %s: %s" % (sid, "NO ANSWER (%s)" % raw if keyed is None
+        print("  %s %s: %s" % (tag, sid, "NO ANSWER (%s)" % raw if keyed is None
                             else ("*** KEYED reg30=%s ***" % raw if keyed else "reg30=%s PA off" % raw)))
     return 0
 

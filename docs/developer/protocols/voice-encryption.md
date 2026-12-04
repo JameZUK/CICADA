@@ -49,14 +49,35 @@ bits.)
 | channel key | `HKDF-SHA256(salt "AESFH/chan/v1", ikm = root, info = net)`, net = (channel kHz << 4) \| colour code |
 | time slot | the start second of the current 8 s hop dwell, divided by 30; computed whether or not the channel hops |
 | IV | 32 bits: `role << 31 | over << 12 | superframe` |
+| sender | the transmitting radio's 24-bit DMR ID: the SRC of the call's own LC |
 
 For each superframe:
 
 ```
-K_enc ‖ K_mac = HKDF-SHA256(ikm = channel key, salt = time slot (8 B, big-endian) ‖ IV (4 B), info "AESFH/keys/v1")
+K_enc ‖ K_mac = HKDF-SHA256(ikm = channel key, salt = time slot (8 B, big-endian) ‖ IV (4 B),
+                            info "AESFH/keys/v2" ‖ sender DMR ID (3 B, big-endian))
 keystream     = AES-256-CTR(K_enc, counter block = IV (4 B) ‖ sub-frame index 0–17 (4 B) ‖ 0 (8 B))
 voice bits    = voice bits XOR keystream
 ```
+
+### The sender
+
+The transmitter keys every superframe for its own DMR ID, read from the LC it puts on the air, so the key's sender
+and the talker every receiver sees are one value. The receiver takes the talker from the call's LC: the voice LC
+header at call start, the embedded LC that every superframe repeats, or the terminator. Its phase lock needs only the
+in-band IV, so it can lock before it knows the talker, but it decrypts nothing until the LC names one. A frame whose
+place in the stream is known waits for the talker in the output queue (the same 18 sub-frames as the call-start hold)
+and is decrypted when the talker arrives; one that waits longer is released muted. Voice frames carry no
+authentication tag, so the receiver never guesses a talker.
+
+A talker that changes in the middle of a received call (a new over whose start was missed) is a new key: frames the
+previous talker's key decrypted that have not been played yet are muted, and nothing after the change is decrypted
+under the previous key. Each call's receive starts with no talker; nothing carries over from the previous call.
+
+Why: each radio draws its IVs from its own space, so in a net of more than two radios two members can send on the same
+IV. The sender in the derivation keeps their keystreams unrelated without spending IV bits on a member number.
+Radios running the earlier `"AESFH/keys/v1"` derivation (no sender) cannot open these calls, and the other way round:
+every radio of a net is updated together.
 
 `K_mac` is derived but not used: there is no room for a tag in a voice frame (see
 [../security-model.md](../security-model.md#limits)).
@@ -64,7 +85,7 @@ voice bits    = voice bits XOR keystream
 ### The IV
 
 - **`role`** (bit 31) is 0 or 1, assigned to the two radios at pairing. Each radio's IVs come from its own half of
-  the space, so the two can never collide.
+  the space, so the two can never collide; and the sender in the key keeps two radios apart even when their IVs do.
 - **`over`** (bits 30–12) is a per-radio counter. It is persisted before use in a power-loss-safe log in internal
   flash (two pages, append-only, each record written with its complement), so after any reboot or power cut the next
   over starts above every value that might have been used.
@@ -73,7 +94,8 @@ voice bits    = voice bits XOR keystream
   interlock ends every over long before that.
 
 A radio with no role, or one that cannot record its counter, refuses to key encrypted ("NO KEY: PAIR FIRST"); so
-does one whose clock was never set ("NO KEY: CLOCK NOT SET").
+does one whose clock was never set ("NO KEY: CLOCK NOT SET"), and one whose DMR ID is not the one frozen with its net
+key ("DMR ID NOT THE NET'S"; see [pairing.md](pairing.md#the-net-identity)).
 
 ## The in-band IV channel
 
@@ -133,6 +155,6 @@ On the bench (two radios into attenuators, at a realistic link level, the front-
 
 | Where | Test |
 |---|---|
-| crypto-core | `test_iv_reuse` (no IV is used twice, across both roles; injected faults: a short IV span, no role bit), `test_iv_advance`, `test_iv_lease` (a power cut at any write), `test_sfc_wrap` (the end of an over's IV space), `test_voice_v3_e2e` (encrypt to decrypt under loss), `test_v3_pianchor` and `test_v3_multicand` (on real captured overs), `test_v3_reacq`, `test_voice_slot` (the slot from the PI key ID), `test_interop` (another channel's key gets nothing) |
-| firmware gates | every key-down draws a fresh IV through one chokepoint (`check_nonce_freshness`); the IV lease page stays put across firmware updates (`check_flash_map`); the 300 s limit stays far below the IV space (`check_keydown_caps`) |
+| crypto-core | `test_kdf_v2` (the sender in the derivation: pinned vectors, two senders on one IV), `test_voice_talker` (through the session: pinned keystream, two senders on one IV, nothing decrypted without a talker, a late talker releases what waited, a talker change mid-call; six injected faults), `test_iv_reuse` (no IV is used twice, across both roles; injected faults: a short IV span, no role bit), `test_iv_advance`, `test_iv_lease` (a power cut at any write), `test_sfc_wrap` (the end of an over's IV space), `test_voice_v3_e2e` (encrypt to decrypt under loss), `test_v3_pianchor` and `test_v3_multicand` (on real captured overs), `test_v3_reacq`, `test_voice_slot` (the slot from the PI key ID), `test_interop` (another channel's key gets nothing) |
+| firmware gates | every key-down draws a fresh IV through one chokepoint, keys for the SRC of its own LC, and the receiver keys for the LC's talker (`check_nonce_freshness`); `nidhost` (the frozen DMR ID, its migration and a downgrade to the previous release); `callhost` (the talker from captured LC bursts); the IV lease page stays put across firmware updates (`check_flash_map`); the 300 s limit stays far below the IV space (`check_keydown_caps`) |
 | bench | `qualify` (three calls before any measurement), `vbert` (a streaming bit-error test with a known pattern, encrypted and clear, fixed and hopping, both directions, controls first and last), `ivlease` (no IV re-issued across a reboot), `uirx` (the front-panel receive path decrypts) — see [../../bench/recipes.md](../../bench/recipes.md) |

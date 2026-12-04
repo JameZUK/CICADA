@@ -42,6 +42,48 @@ def seed_id(text):
     return ("%s:%s" % (m.group(1), m.group(2).lower())) if m else None
 
 
+# THE BENCH'S MEMBERS, for a recipe that drives more than the pair. The list is the one benchctl preflighted and will tear
+# down (bench_ids(): the tx role, the rx role, then the site's other members), so a recipe never drives a radio the
+# harness has not prepared and will not prove safe. A recipe that needs every member healthy declares ALL_MEMBERS.
+def members():
+    """Every monitor radio of this run, in order -> [serial]: members()[0] is the tx role, members()[1] the rx role."""
+    return B.bench_serials()
+
+
+def member(i):
+    """members()[i] -> serial; BenchError when the bench has no member i."""
+    m = members()
+    if not isinstance(i, int) or not 0 <= i < len(m):
+        raise B.BenchError("no member %r: this bench has %d (0 = tx, 1 = rx, 2.. the others)" % (i, len(m)))
+    return m[i]
+
+
+def by_tag(tag, ids=None):
+    """A bench radio named as the run log tags it (tx, rx, m<i>) -> serial, or None for a name that is none of them: the
+    one reader of a recipe's who=, so an unknown name is refused instead of read as one of the pair. `ids`: [(tag,
+    serial)], default benchctl.bench_ids()."""
+    return dict(B.bench_ids() if ids is None else ids).get(tag)
+
+
+def member_tag(sid):
+    """The name a run log gives a radio: tx, rx, or m<its member index> (the radio's serial when it is none of these)."""
+    return {s: t for t, s in B.bench_ids()}.get(sid, sid)
+
+
+def pairs(ids=None):
+    """Every ORDERED (sender, receiver) pair of `ids` (default members()), sender by sender: n radios -> n*(n-1)
+    directions, each radio sending to every other and receiving from every other."""
+    ids = list(members() if ids is None else ids)
+    return [(a, b) for a in ids for b in ids if a != b]
+
+
+def dir_label(snd, rcv):
+    """A direction's name in a run log and in an artifact's file name: the pair keeps tx2rx / rx2tx; a direction with any
+    other member is <sender tag>-<receiver tag> (tx-m2, m2-rx)."""
+    a, b = member_tag(snd), member_tag(rcv)
+    return "%s2%s" % (a, b) if {a, b} == {"tx", "rx"} else "%s-%s" % (a, b)
+
+
 OVER_REFUSED = re.compile(r"REFUSED|RETIRED|unknown word|NOT keyed|key REFUSED|usage:")
 
 
@@ -448,7 +490,7 @@ def reboot(sid, ctx, keep_fh=False):
         raise B.BenchError("%s did not come back within 60 s of reset" % sid)
     ctx.log("  %s: back after %.0f s" % (sid, time.time() - t0))
     from mon_client import Mon
-    m = Mon(B.resolve(sid))
+    m = Mon(B.port_wait(sid))
     if not keep_fh and not B.fh_clear_home(m, ctx.log, "post-reboot %s" % sid, sid):
         raise B.BenchError("%s came back but could not be put on the bench channel" % sid)
     # a reset clears the RUN's RAM-only state: the time-sync pause (`rtc sync pause`) and the APC cap (txapc=).

@@ -232,8 +232,12 @@ def main():
     wc = re.sub(r"/\*.*?\*/", "", w, flags=re.S)
     need(not re.search(r"\(void\)\s*bandplan_save\s*\(", wc),
          "bandplan_wire.inc.c discards a bandplan_save() verdict — a failed plan/term save is silent")
-    need(re.search(r"int saved = bandplan_save\(\);", wc) and "pair_plan_arrived(saved);" in wc,
+    need(re.search(r"\bsaved = bandplan_save\(\);", wc) and "pair_plan_arrived(saved);" in wc,
          "the adopted plan's save verdict does not reach the pairing wizard (pair_plan_arrived)")
+    # #114: a pairing plan filed on another channel has its own save (bpw_filed_commit) — its verdict too reaches the wizard
+    need(not re.search(r"\(void\)\s*bpw_filed_commit\s*\(", wc)
+         and re.search(r"\bsaved = pair_pend_defer_plan\(&g_pend\) \? 1 : bpw_filed_commit\(\);", wc),
+         "a pairing plan filed on another channel drops its save verdict (bpw_filed_commit) before pair_plan_arrived")
     # ONE mastership seizure: `plan force` and the menu's Take Master both run bp_force_master (term+1 AND seq 0);
     # nothing outside it calls ms_force on the live g_ms. And the menu's result is persisted (held mid-call).
     bs = re.sub(r"/\*.*?\*/", "", open(fwsrc.path("bandplan_store.inc.c")).read(), flags=re.S)
@@ -279,7 +283,10 @@ def selftest():
          "    if (!pwz_active()) return 0;\n    puts_(\"the over-the-air", "    if (1) return 0;\n    puts_(\"the over-the-air"),
         # --- the adopted plan's save verdict ---
         ("an adopted plan's save verdict dropped", "bandplan_wire.inc.c",
-         "    int saved = bandplan_save();", "    int saved = 1; (void)bandplan_save();"),
+         "        saved = bandplan_save();", "        saved = 1; (void)bandplan_save();"),
+        ("a filed plan's save verdict dropped (#114)", "bandplan_wire.inc.c",
+         "        saved = pair_pend_defer_plan(&g_pend) ? 1 : bpw_filed_commit();",
+         "        saved = 1; (void)bpw_filed_commit();"),
         # --- the wizard's DONE screen tells the truth about the save ---
         ("the save verdict is not published", "pair_wire.inc.c",
          "        g_pwz.save_failed = (uint8_t)((kok && pok) ? 0u : 1u);", ""),
@@ -312,7 +319,7 @@ def selftest():
         # mutates one file per case. That is the honest limitation, and the deserialiser comparison
         # strips comments and whitespace precisely so a legitimate paired edit stays green.
         ("a term bump that keeps its seq (anti-rollback inverted)", "bandplan_store.inc.c",
-         "    g_bp_seq = 0u;\n    return 1;", "    return 1;"),
+         "    g_bp_seq = 0u;\n    /* The member registry travels with mastership", "    /* The member registry travels with mastership"),
         # --- bpw_service keys under g_bus ---
         ("the periodic advert keys without taking the bus", "bandplan_wire.inc.c",
          "    if (!bpw_key_begin()) return;\n    if (bpw_advert())", "    if (bpw_advert())"),

@@ -48,7 +48,13 @@
  *
  * ── Turns. Several radios answer one request. Each waits (its rank among the present roster radios other than the asker,
  *   by net index) x ECHO_SLOT_MS before its report; its echo follows its report. Radios whose rosters agree get distinct
- *   slots; where they do not, the forced busy hold is what keeps one echo from keying over another.
+ *   slots; where they do not, the forced busy hold is what keeps one echo from keying over another. The asker waits for
+ *   every present radio's turn; it keeps a row for the first ECHO_MAX_ROW reports (radiocheck.h).
+ *
+ * ── Who is asked. The request's target is one byte: a net index 0..254, or AESFH_ECHO_ALL (255) = every radio, each in
+ *   its turn. A WIRE-FIELD LIMIT, kept rather than widened under a new message version: a radio is addressed alone by
+ *   index only up to 254; a member with a higher index (a net that has handed out more than 255 indices under its key)
+ *   answers a request to all, never one addressed to the low byte of its index.
  *
  * ── Clocks. Exchange timers are xch_now() (ping_wire's rule); the recording's are k_ticks (the receive service stamps it). */
 #define MON_UNIT_ECHOWIRE 1
@@ -215,8 +221,9 @@ static int echo_request(uint8_t flags, uint8_t target)
 #endif
     { const uint32_t sf = g_txlast_relayed * 3u; g_echo_sent_sf = (uint16_t)(sf > RXCAP_SF ? RXCAP_SF : sf); }
     g_echo_nonce = gen_tx_nonce();
+    /* every present radio's turn is waited for (the deadline), not only as many as there are rows */
     { unsigned n = (target == AESFH_ECHO_ALL) ? pb_present() : 1u;
-      g_echo_expect = (uint8_t)(n ? (n < PNG_MAX_REPLY ? n : PNG_MAX_REPLY) : 1u); }
+      g_echo_expect = (uint8_t)(n ? (n < 255u ? n : 255u) : 1u); }
     g_echo_deadline = xch_now() + 60000u;             /* until the request has aired (echo_req_sent sets the real one) */
     g_echo_state = ECHO_ST_WAITING;
     for (i = 0; i < sizeof s; i++) p[i] = 0;
@@ -243,11 +250,15 @@ static int echo_rx_ctl(uint8_t type, uint16_t from_idx, const uint8_t *msg, unsi
 
     if (type == AESFH_CT_ECHO_REQ) {
         uint32_t nonce = 0; uint8_t flags = 0, target = 0; int peer; xch_spec s; unsigned i; uint8_t *p = (uint8_t *)&s;
-        peer = aesfh_echo_req_check(msg, mlen, ckey(), AESFH_PB_MAX, ctrl_epoch(), 1, &nonce, &flags, &target, 0);
+        peer = aesfh_echo_req_check(msg, mlen, ckey(), AESFH_REG_IDX_END, ctrl_epoch(), 1, &nonce, &flags, &target, 0);
         if (peer < 0) { g_echo_bad++; return 1; }
         g_echo_reqs_rx++;
 #ifndef ECHO_FAULT_ANSWERS_FOR_OTHERS  /* R-C3: a request addressed to one radio is answered by all -> pingtshost FAILS */
+#ifndef ECHO_FAULT_TARGET_LOW_BYTE     /* R-C3: index 256 answers a request for radio 0 -> pingtshost FAILS */
+        if (target != AESFH_ECHO_ALL && (g_my_idx >= AESFH_ECHO_ALL || target != g_my_idx)) { g_echo_notme++; return 1; }
+#else
         if (target != AESFH_ECHO_ALL && target != (uint8_t)g_my_idx) { g_echo_notme++; return 1; }
+#endif
 #endif
 #ifndef ECHO_FAULT_SECOND_REQUEST_REPLACES   /* R-C3 */
         if (g_echo_b != ECHO_B_IDLE) { g_echo_dropped++; return 1; }   /* already answering one: about to key, or keying */
@@ -283,11 +294,11 @@ static int echo_rx_ctl(uint8_t type, uint16_t from_idx, const uint8_t *msg, unsi
     /* ECHO_RPT */
     { uint8_t st = 0, fr = 0; int8_t they = 0; int peer;
       if (g_echo_state != ECHO_ST_WAITING) { g_echo_late++; return 1; }        /* unsolicited, or after the close */
-      peer = aesfh_echo_rpt_check(msg, mlen, ckey(), AESFH_PB_MAX, ctrl_epoch(), 1, g_echo_nonce, &st, &fr, &they, 0);
+      peer = aesfh_echo_rpt_check(msg, mlen, ckey(), AESFH_REG_IDX_END, ctrl_epoch(), 1, g_echo_nonce, &st, &fr, &they, 0);
       if (peer < 0) { g_echo_bad++; return 1; }          /* bad MAC, another request's nonce, unknown sender, bad status */
       g_echo_rpts_ok++;
       for (unsigned i = 0; i < g_echo_nrow; i++) if (g_echo_row[i].idx == (uint16_t)peer) return 1;
-      if (g_echo_nrow >= PNG_MAX_REPLY) return 1;
+      if (g_echo_nrow >= ECHO_MAX_ROW) return 1;
       { echo_row_t *r = &g_echo_row[g_echo_nrow];
         r->idx = (uint16_t)peer; r->status = st; r->frames = fr; r->they = they; r->we = png_rel8(g_ctlm_rssi);
         r->back = 0u; r->echoed = 0u; r->rpt_tk = k_ticks;
@@ -366,7 +377,7 @@ static void echo_service(void)
         }
         if (m) { m->back = echo_rec_voiced(); m->echoed = 1u; }
 #ifndef ECHO_FAULT_NORPT_UNSEEN        /* R-C3: an echo with no report row is ignored (the screen says "no reply") -> pingtshost FAILS */
-        else if (te && g_echo_nrow < PNG_MAX_REPLY) {
+        else if (te && g_echo_nrow < ECHO_MAX_ROW) {
             unsigned have = 0;
             for (unsigned i = 0; i < g_echo_nrow; i++) if (g_echo_row[i].idx == te->idx) have = 1u;
             if (!have) {
@@ -401,7 +412,7 @@ static void echo_cmd(int argc, char *argv[])
     if (streq(s, "go") || streq(s, "replay")) {
         uint8_t target = AESFH_ECHO_ALL;
         if (argc > 3) { uint32_t v = parse_dec(argv[3], MP_DEC_BAD);
-                        if (v >= AESFH_PB_MAX) { puts_("ctl echo: REFUSED — the radio is a net index (decimal)\n"); return; }
+                        if (v >= AESFH_ECHO_ALL) { puts_("ctl echo: REFUSED — one radio: index 0..254, decimal\n"); return; }
                         target = (uint8_t)v; }
         puts_("ctl echo: range test — KEYS THE PA (this request; each answering radio then keys its report and its echo)\n");
         puts_(echo_request(streq(s, "go") ? AESFH_ECHO_F_LAST : AESFH_ECHO_F_REPLAY, target)

@@ -37,6 +37,8 @@ static uint8_t  g_ts_ready;
 static uint32_t g_ts_req_nonce, g_ts_t0_ms;
 static uint8_t  g_ts_awaiting;
 static uint32_t g_ts_reqs, g_ts_resps, g_ts_served, g_ts_applied, g_ts_subsec, g_ts_txfail, g_ts_badresp;
+/* a net of more than two: replies dropped for a better one heard first, and asks not answered (no time authority) */
+static uint32_t g_ts_quieted, g_ts_noauth;
 static uint32_t g_ts_trimmed;   /* small remainders (< TS_TRIM_MS) applied at once: the routine correction, one per sync */
 /* a radio whose clock is wrong (not just off): coarse sets taken, and out-of-window requests answered / held back */
 static uint32_t g_ts_coarse_failed;   /* a coarse set the RTC refused (E-0701) — not a set, not an UNAPPLIED fine step */
@@ -79,6 +81,22 @@ static uint32_t tsw_msg_epoch(void) { return tsw_epoch_of(g_ctlm_last_ctr); }
  * way a Radio Check PONG mirrors its PING. Otherwise a far radio whose request needed High would be answered at the
  * responder's first Auto level (Very Low), every time, and never sync. */
 #define TS_REPLY_WAIT_MS 4000u
+/* ── Replies in a net of more than two, without a storm
+ * Every radio that hears a TIMEREQ could answer it, at the asker's end of call: N-1 replies keyed at once. Instead each
+ * answers in its TURN, TS_TURN_MS (one reply over, ~1.4 s with the identity tail, + margin) apart:
+ *   the plan master first (turn 0) — the one radio every asker follows;
+ *   any other radio after it, in net-index order: its position = its index - (the asker's index is below it); turn =
+ *   1 + position mod TS_TURNS, or position mod TS_TURNS when the asker is the master (it does not answer itself).
+ *   Distinct while the net has handed out at most TS_TURNS indices under its key (indices are granted densely from 0,
+ *   never reused); in a net of two the one responder always has turn 0, as before.
+ * A radio waiting for its turn that hears another reply to the same request (its echo) from a rank as good as its own
+ * or better drops its own (g_ts_quieted): in a net that hears its master, the master's reply is the only one aired.
+ * A radio with no time authority (TS_STRATUM_NONE) does not answer at all in a net of more than two — the asker's policy
+ * would refuse it, and the first reply ends the asker's wait. In a net of two it still answers (the master's own ask).
+ * The asker waits for the last turn it can expect: TS_REPLY_WAIT_MS, plus (its roster's index span - 1) turns in a net
+ * of more than two. */
+#define TS_TURN_MS 2000u
+#define TS_TURNS   AESFH_PB_MAX       /* turns cycle over the roster's capacity, as Radio Check's (ping_wire.inc.c) */
 static uint8_t  g_ts_step;            /* the try being waited on: 0 = first (Very Low under AUTO) */
 static uint32_t g_ts_sent_tick;       /* xch_now() when that try went out */
 static uint32_t g_ts_retries, g_ts_noreply;
@@ -122,6 +140,7 @@ static void ts_stage_bursts(ts_stage_t *s)
     s->bcmd[i] = 0; } }
 static uint32_t tsw_last_asks_since(void) { return g_ts_last_valid ? g_ts_reqs - g_ts_last_at_reqs : g_ts_reqs; }
 static uint32_t g_ts_resp_echo;
+static uint8_t  g_ts_resp_turn;       /* the queued reply's turn (TS_TURN_MS) */
 /* the last authenticated reply: who, at what rank, which flags, and what the policy decided */
 static uint16_t g_ts_last_peer = 0xFFFFu;
 static uint8_t  g_ts_last_rank = TS_STRATUM_NONE, g_ts_last_flags, g_ts_last_action = 0xFFu;
@@ -237,7 +256,15 @@ static void tsw_req_sent(int ok, uint32_t air_ms, uint8_t level)
     if (g_ts_step == 0u) g_ts_reqs++; else g_ts_retries++;
 }
 static int      tsw_req_stop(void) { return !g_ts_awaiting; }         /* the reply was taken (or the ask gave up) */
-static uint32_t tsw_req_gap(void)  { return TS_REPLY_WAIT_MS; }
+static uint32_t tsw_net_end(void);     /* below: one past the highest net index this radio knows (at least its own + 1) */
+static uint32_t tsw_req_gap(void)
+{
+    const uint32_t end = tsw_net_end();
+#ifdef TSW_FAULT_FIXED_WAIT            /* R-C3: the asker waits a net of two's time, whatever the net -> pingtshost FAILS */
+    return TS_REPLY_WAIT_MS;
+#endif
+    return TS_REPLY_WAIT_MS + (end > 2u ? ((end < TS_TURNS + 1u ? end : TS_TURNS + 1u) - 1u) * TS_TURN_MS : 0u);
+}
 
 /* The TIMERESP — this radio's clock, read at send time (the honest T2), and how long it held the request (NTP). */
 static unsigned tsw_build_resp(uint8_t *m, uint8_t level, uint16_t try_n)
@@ -377,6 +404,25 @@ static void tsw_auto_changed(void)
  * moves for CALL/CALL_ACK signalling — a plain PTT over, sent or received, leaves it idle, so a foreground ACCEPT (or a
  * coarse set) could otherwise move the hop slot and the time-rotating key under a received voice over. */
 static int tsw_in_call(void){ return g_call.phase != CALL_ST_IDLE || g_tx_active || radio_rx_call_active(); }
+/* One past the highest net index this radio knows: its roster's, and its own. */
+static uint32_t pb_idx_end(void);   /* phonebook.inc.c */
+static uint32_t tsw_net_end(void)
+{ uint32_t e = pb_idx_end(); return e > (uint32_t)g_my_idx + 1u ? e : (uint32_t)g_my_idx + 1u; }
+/* This radio's turn to answer `asker` (see TS_TURN_MS), and whether it answers at all: 0xFF = it does not. */
+static uint8_t tsw_turn(uint16_t asker)
+{
+    uint32_t pos;
+    if (bp_is_master()) return 0u;
+    if (tsw_net_end() <= 2u) return 0u;                    /* a net of two: the one responder, at once (as before) */
+#ifndef TSW_FAULT_NOAUTH_ANSWERS       /* R-C3: a radio with no time authority answers in a net of any size -> pingtshost FAILS */
+    if (tsw_rank() >= TS_STRATUM_NONE) return 0xFFu;
+#endif
+    pos = ((uint32_t)g_my_idx - (asker < g_my_idx ? 1u : 0u)) % TS_TURNS;
+#ifdef TSW_FAULT_ONE_TURN              /* R-C3: every responder answers at once -> pingtshost FAILS */
+    pos = 0u;
+#endif
+    return (uint8_t)(tsw_chain_master(asker) == asker ? pos : 1u + pos);   /* the master asked: it takes no turn */
+}
 static int tsw_rx_ctl(uint8_t type, uint16_t from_idx, const uint8_t *msg, unsigned mlen)
 {
     /* from_idx is deliberately unused, and that is the safer design rather than an oversight.
@@ -389,15 +435,15 @@ static int tsw_rx_ctl(uint8_t type, uint16_t from_idx, const uint8_t *msg, unsig
     tsw_init();
 
     if (type == AESFH_CT_TIMEREQ) {
-        /* Answer with this radio's clock. It answers even at TS_STRATUM_NONE and says so in the stratum
-         * field — the asker's policy decides whether it is worth listening to (rule 1: strictly
-         * better only). Lying by silence would just look like a lost packet. */
+        /* Answer with this radio's clock, in its turn (tsw_turn). In a net of two it answers even at TS_STRATUM_NONE and
+         * says so in the stratum field — the asker's policy decides whether it is worth listening to (rule 1: strictly
+         * better only); in a larger net such a reply would only end the asker's wait for a better one. */
         uint32_t echo = 0; uint8_t lvl = 0; int asker; aesfh_ident who;
         /* The echo is read from the verified payload. `msg` is the whole frame (header | payload | 8 B CMAC tag), so
          * its last 4 bytes are the tail of the tag, not the nonce — and the wire is little-endian.
          * crypto-core/test_timesync round-trips request -> check -> response -> check, and keeps the tail echo as a
          * refused case. */
-        asker = aesfh_time_req_check(msg, mlen, ckey(), AESFH_PB_MAX, tsw_msg_epoch(), 1, &echo, &lvl, 0, &who);
+        asker = aesfh_time_req_check(msg, mlen, ckey(), AESFH_REG_IDX_END, tsw_msg_epoch(), 1, &echo, &lvl, 0, &who);
         if (asker < 0) {
             g_ts_badresp++; return 1;
         }
@@ -422,6 +468,9 @@ static int tsw_rx_ctl(uint8_t type, uint16_t from_idx, const uint8_t *msg, unsig
          * name / DMR ID to its own older values (private calls to the stale ID) until its next in-window message. */
         if (!g_ctlm_last_oow) pb_learn((uint16_t)asker, who.dmr_id, who.name, who.len);   /* who asked (in window: not a replay) */
 #endif
+        { const uint8_t turn = tsw_turn((uint16_t)asker);
+          if (turn == 0xFFu) { g_ts_noauth++; return 1; }  /* no time authority to offer a net of more than two */
+          g_ts_resp_turn = turn; }
         g_ts_resp_echo = echo;
         g_ts_resp_rx_ms = tsw_arrival_ms();              /* NTP's T1 — when the request arrived */
         ts_stage_bursts(&g_tsst_srv); g_tsst_srv.done = xch_now(); g_tsst_srv.key = 0; g_tsst_srv.air = 0;   /* the responder's stages */
@@ -432,6 +481,7 @@ static int tsw_rx_ctl(uint8_t type, uint16_t from_idx, const uint8_t *msg, unsig
           rs.dst = g_dmr_tg; rs.group = 1u; rs.pwr = lvl; rs.tries = 1u;   /* explicit: the request's level (mirrored) */
           rs.after_eoc = 1u;                     /* answer at the asker's end of call (as stock) */
           rs.eoc_have = 1u; rs.eoc_base = ctlb_msg_eoc0d();  /* the TIMEREQ's own arrival baseline */
+          rs.delay_ms = (uint32_t)g_ts_resp_turn * TS_TURN_MS;   /* this radio's turn (TS_TURN_MS) */
           xch_request(XCH_TIMERESP, &rs); }
         return 1;
     }
@@ -448,12 +498,22 @@ static int tsw_rx_ctl(uint8_t type, uint16_t from_idx, const uint8_t *msg, unsig
         aesfh_ident who;                                 /* the responder's identity, if its reply carried one */
         int32_t  off;
         ts_action a;
+        /* Another radio's reply to the request this radio is waiting to answer, from a rank as good or better: this
+         * radio's reply would add nothing — dropped before it keys (see TS_TURN_MS). Read with the request's own echo;
+         * the CMAC and the echo make it that request's reply. */
+        if (xch_busy(XCH_TIMERESP)
+            && aesfh_time_resp_check(msg, mlen, ckey(), AESFH_REG_IDX_END, tsw_msg_epoch(), 1, g_ts_resp_echo,
+                                     0, 0, &strat, 0, 0, 0, 0, 0) >= 0
+#ifndef TSW_FAULT_NO_QUIET             /* R-C3: a reply is aired after a better one was heard -> pingtshost FAILS */
+            && strat <= tsw_rank()
+#else
+            && 0
+#endif
+            ) { xch_cancel(XCH_TIMERESP); g_ts_quieted++; return 1; }
         if (!g_ts_awaiting) { g_ts_badresp++; return 1; }   /* unsolicited: this radio asked nobody */
-        /* nmax = how many radio indices to scan when resolving the responder's pseudonym.
-         * AESFH_PB_MAX (32) is the roster capacity — an index beyond it cannot be a known
-         * peer, so scanning further would cost time to resolve someone that could not be named.
-         * There is no AESFH_MAX_RADIOS. */
-        peer = aesfh_time_resp_check(msg, mlen, ckey(), AESFH_PB_MAX, tsw_msg_epoch(), 1,
+        /* the responder is the index its authenticated header names, any in the net's space (its pseudonym is checked for
+         * that index alone: 3 HMACs whatever the net's size) */
+        peer = aesfh_time_resp_check(msg, mlen, ckey(), AESFH_REG_IDX_END, tsw_msg_epoch(), 1,
                                      g_ts_req_nonce, &epoch_s, &frac, &strat, &flags, &hold, &rair, &hw, &who);
         if (peer < 0) {
             g_ts_badresp++; return 1;                        /* bad MAC, wrong echo, or replay */
@@ -675,6 +735,8 @@ static void tsw_cmd(int argc, char *argv[])
         puts_("\n  reqs=");  putdec((int)g_ts_reqs);
         puts_(" resps=");    putdec((int)g_ts_resps);
         puts_(" served=");   putdec((int)g_ts_served);
+        puts_(" quieted=");  putdec(g_ts_quieted);     /* own replies dropped: a better one to the same ask was heard */
+        puts_(" noauth=");   putdec(g_ts_noauth);      /* asks not answered: no time authority, net of more than two */
         puts_(" bad=");      putdec((int)g_ts_badresp);
         puts_(" txfail=");   putdec((int)g_ts_txfail);
         puts_(" retries=");  putdec(g_ts_retries);     /* re-asks one level up */

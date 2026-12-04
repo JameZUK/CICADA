@@ -72,6 +72,21 @@ static int chan_get(int slot, cs_rec *r){
     *r = g.r[(uint32_t)slot % CHG_PER];
     return 1;
 }
+/* The channel a plan for channel net `net` belongs to on this radio — net = (Rx kHz << 4) | Colour Code, hop_net()'s
+ * identity (the one a channel's key and plan adverts are tied to): `prefer` when it is a DMR channel of that net, else
+ * the lowest-numbered DMR channel of it, else `prefer` (no channel of it here). A joiner files the net's plan by it
+ * (bandplan_wire.inc.c, #114; operator 2026-12-02 "Same freq + CC channel"). */
+static int chan_slot_for_net(uint32_t net, int prefer){
+    cs_rec r;
+#ifndef CHAN_FAULT_NET_PREFER_ONLY   /* R-C3: bpwrxhost t_join_files_by_net FAILS (the plan stays on the channel in use) */
+    if(chan_get(prefer, &r) && !r.type && ((r.rx_khz << 4) | cs_cc_of(&r)) == net) return prefer;
+    for(int s = 0; s < (int)CS_SLOTS; s++)
+        if(chan_get(s, &r) && !r.type && ((r.rx_khz << 4) | cs_cc_of(&r)) == net) return s;
+#else
+    (void)r; (void)net;
+#endif
+    return prefer;
+}
 /* write (r) or delete (r = 0) one slot: its group read, changed, stored. 1 = committed and read back. */
 static int chan_slot_put(int slot, const cs_rec *r){
     if(slot < 0 || slot >= (int)CS_SLOTS) return 0;

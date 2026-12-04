@@ -36,6 +36,18 @@ typedef struct {
 void aesfh_session_init(aesfh_session *s, const uint8_t seed[32],
                         uint64_t time_slot, uint32_t tx_nonce);
 
+/* ── VOICE KEY v2: the sender's DMR ID in the derivation ─────────────────────────────────────────────────────────
+ *   K_sf = HKDF-SHA256(salt = time_slot(8, BE) | iv(4, BE), ikm = key,
+ *                      info = "AESFH/keys/v2" | sender DMR ID(3, BE))           -> K_tx(32) | K_mac(32), as v1
+ * In a net of more than two radios two members can pick the same IV (each radio's IV space is its own), and under v1
+ * they would share keystream. Naming the sender in the derivation keeps every member's keystream unrelated with the IV
+ * format and the over budget unchanged. A receiver needs the sender's DMR ID (from the call's LC) before it can derive
+ * the key; an unknown sender is 0, which this refuses.
+ * Returns 0, or -1 when sender_id is 0 or above 24 bits — and then *s is wiped, so no earlier key survives in it.
+ * Two radios must run the same version: a v1 receiver does not open a v2 sender (test_kdf_v2). */
+int aesfh_session_init_v2(aesfh_session *s, const uint8_t key[32], uint64_t time_slot, uint32_t iv,
+                          uint32_t sender_id);
+
 /* AES-256-CTR over one voice frame. out may alias in. Each (tx_nonce,frame_index)
  * gets a unique 128-bit counter region, so no keystream is ever reused. Symmetric:
  * call again on ciphertext to decrypt. */

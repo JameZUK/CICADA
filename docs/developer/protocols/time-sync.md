@@ -58,6 +58,22 @@ Time requests and replies are accepted even when the clocks are more than 2 h ap
 refused then), and an out-of-window request is answered at most once every 30 s, so a radio with a wrong clock can
 always get its time back.
 
+### Replies in a net of more than two
+
+Every radio that hears a request could answer it at the same moment. Instead each answers in its **turn**, 2 s apart
+(one reply takes about 1.4 s):
+
+- the master first, at once — the one radio every asker follows;
+- every other radio after it, in net-index order (the asker and, when the master asked, the master take no turn);
+- a radio waiting for its turn that hears another reply to the same request, from a rank as good as its own or
+  better, drops its own (`rtc sync` counts `quieted=`): in a net that hears its master, the master's is the only reply;
+- a radio with no rank (unsynced) does not answer at all (`noauth=`): the asker would refuse it, and the first reply
+  ends the asker's wait;
+- the asker waits for the last turn it can expect: 4 s, plus 2 s for every other radio its roster knows (up to 32
+  turns).
+
+In a net of two the one responder answers at once, and an unsynced radio still answers its master, as before.
+
 ## Estimating the offset
 
 The asker stamps `t0` when it sends and `t1` when the reply **reached the radio** (taken from the baseband's delivery,

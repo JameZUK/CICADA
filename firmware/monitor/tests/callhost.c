@@ -86,7 +86,17 @@ int main(void)
       ck(call_lc_from_burst(PI, 13, &p) == 0, "★ a PI header is NOT an LC (it read as a group call to 0x10f500)");
       ck(call_lc_from_burst(DATAHDR, 13, &p) == 0, "a data header is not an LC");
       ck(call_lc_from_burst(SHORT1F, 5, &p) == 0, "a short 0x1f burst is not an LC");
-      ck(call_lc_from_burst(VH_ENC, 11, &p) == 0, "a header cut short of its source ID is not parsed"); }
+      ck(call_lc_from_burst(VH_ENC, 11, &p) == 0, "a header cut short of its source ID is not parsed");
+      /* the talker an encrypted call's voice key is derived for (call_lc_talker): every LC that names one, nothing else */
+      ck(call_lc_talker(VH_ENC, 12) == 0x101a2bu && call_lc_talker(VH_11, 12) == 0x105e6fu
+         && call_lc_talker(TERM, 12) == 0x105e6fu,
+         "★ the voice key's talker: the SRC of the header, of its 0x11 variant (the embedded LC) and of the terminator");
+      ck(!call_lc_talker(PI, 13) && !call_lc_talker(DATAHDR, 13) && !call_lc_talker(SHORT1F, 5) && !call_lc_talker(VH_ENC, 11),
+         "★ ...and none from a PI, a data header, a short burst or a header cut short of its SRC");
+      { uint8_t ta[12]; memcpy(ta, VH_ENC, 12); ta[3] = 0x04u;   /* FLCO 4: a talker-alias block, no SRC in it */
+        ck(!call_lc_talker(ta, 12), "a talker-alias block names no talker");
+        memcpy(ta, VH_ENC, 12); ta[9] = ta[10] = ta[11] = 0u;
+        ck(!call_lc_talker(ta, 12), "an LC with SRC 0 names no talker (0 is the unknown talker)"); } }
 
     printf("\nPROMISCUOUS MODE:\n");
     { call_cfg c; call_cfg_init(&c, ME); call_tg_add(&c, TG9);

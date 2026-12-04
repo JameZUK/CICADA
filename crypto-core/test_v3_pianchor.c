@@ -29,7 +29,7 @@
 static int g_last_kp;                                     /* run()'s known-plaintext count, for the hold comparison */
 static int run(const char *name, const unsigned char (*rec)[9], int n, uint32_t iv0, unsigned want_phase, int min_kp)
 {
-    aesfh_voice_rx rx; aesfh_voice_rx_start(&rx, V3_FIXTURE_SEED, 0);
+    aesfh_voice_rx rx; aesfh_voice_rx_start(&rx, V3_FIXTURE_SEED, 0); aesfh_voice_rx_set_sender(&rx, V3_FIXTURE_SENDER);
     aesfh_voice_rx_pi_anchor(&rx, iv0);
     int kp = 0, wrong = 0;
     for (int i = 0; i < n; i++) {
@@ -52,7 +52,7 @@ static int run(const char *name, const unsigned char (*rec)[9], int n, uint32_t 
  * plaintext count must reach `min_kp` — the air ceiling once the anchor's lock latency no longer costs frames. */
 static int run_hold(const char *name, const unsigned char (*rec)[9], int n, uint32_t iv0, int nohold_kp, int min_kp)
 {
-    aesfh_voice_rx rx; aesfh_voice_rx_start(&rx, V3_FIXTURE_SEED, 0); rx.hold_head = 1;
+    aesfh_voice_rx rx; aesfh_voice_rx_start(&rx, V3_FIXTURE_SEED, 0); aesfh_voice_rx_set_sender(&rx, V3_FIXTURE_SENDER); rx.hold_head = 1;
     aesfh_voice_rx_pi_anchor(&rx, iv0);
     int kp = 0, popped = 0, first_kp = -1;
     for (int i = 0; i < n; i += 3) {                       /* a CHAN_D frame = 3 sub-frames, as the radio feeds */
@@ -86,7 +86,7 @@ static int run_longhead(void)
     uint32_t x = 0x9E3779B9u;
     for (int i = 0; i < PRE; i++) for (int j = 0; j < 9; j++) { x ^= x << 13; x ^= x >> 17; x ^= x << 5; rec[i][j] = (unsigned char)x; }
     memcpy(rec[PRE], pianchor2_rec, sizeof pianchor2_rec);
-    aesfh_voice_rx rx; aesfh_voice_rx_start(&rx, V3_FIXTURE_SEED, 0); rx.hold_head = 1;
+    aesfh_voice_rx rx; aesfh_voice_rx_start(&rx, V3_FIXTURE_SEED, 0); aesfh_voice_rx_set_sender(&rx, V3_FIXTURE_SENDER); rx.hold_head = 1;
     aesfh_voice_rx_pi_anchor(&rx, PIANCHOR2_IV0);
     int n = PRE + PIANCHOR2_N, kp = 0, wrong = 0, popped = 0;
     for (int i = 0; i < n; i += 3) {
@@ -109,7 +109,7 @@ static int run_longhead(void)
  * whatever held_n says — drift there spins the RX service with g_bus held. Force the drift and check. */
 static int run_queued_invariant(void)
 {
-    aesfh_voice_rx rx; aesfh_voice_rx_start(&rx, V3_FIXTURE_SEED, 0);
+    aesfh_voice_rx rx; aesfh_voice_rx_start(&rx, V3_FIXTURE_SEED, 0); aesfh_voice_rx_set_sender(&rx, V3_FIXTURE_SENDER);
     rx.oq_head = 0; rx.oq_n = 3; rx.oq_st[0] = 2; rx.oq_st[1] = 1; rx.oq_st[2] = 0;
     rx.held_n = 0;                                   /* drifted: says nothing is held, but the head IS */
     int q = aesfh_voice_rx_queued(&rx); uint8_t b[9];
@@ -128,7 +128,7 @@ static int run_queued_invariant(void)
  * head is counted as released muted */
 static int run_drop_queue(void)
 {
-    aesfh_voice_rx rx; aesfh_voice_rx_start(&rx, V3_FIXTURE_SEED, 0);
+    aesfh_voice_rx rx; aesfh_voice_rx_start(&rx, V3_FIXTURE_SEED, 0); aesfh_voice_rx_set_sender(&rx, V3_FIXTURE_SENDER);
     rx.oq_head = 5; rx.oq_n = 4; rx.oq_st[5] = 1; rx.oq_st[6] = 1; rx.oq_st[7] = 2; rx.oq_st[8] = 2; rx.held_n = 2;
     uint32_t m0 = rx.sf_muted, d0 = rx.held_dropped;
     aesfh_voice_rx_drop_queue(&rx); uint8_t b[9];
@@ -152,11 +152,11 @@ static int run_drop_queue(void)
 enum { OPERATOR_HOLD_CAP_SF = 18 };
 static int run_blind_hold(const char *name, const unsigned char (*rec)[9], int n)
 {
-    aesfh_voice_rx rx; aesfh_voice_rx_start(&rx, V3_FIXTURE_SEED, 0);
+    aesfh_voice_rx rx; aesfh_voice_rx_start(&rx, V3_FIXTURE_SEED, 0); aesfh_voice_rx_set_sender(&rx, V3_FIXTURE_SENDER);
     int blind_kp = 0;
     for (int i = 0; i < n; i++) { uint8_t b[9]; memcpy(b, rec[i], 9); if (aesfh_voice_rx_subframe(&rx, b) == AESFH_RX_OK && !memcmp(b, KP, 5)) blind_kp++; }
     unsigned blind_lock = rx.dbg_first_sync;
-    aesfh_voice_rx_start(&rx, V3_FIXTURE_SEED, 0); rx.hold_head = 1;
+    aesfh_voice_rx_start(&rx, V3_FIXTURE_SEED, 0); aesfh_voice_rx_set_sender(&rx, V3_FIXTURE_SENDER); rx.hold_head = 1;
     int kp = 0, wrong = 0, popped = 0, fed = 0, maxlag = 0;
     for (int i = 0; i < n; i += 3) {
         int k = (n - i) < 3 ? (n - i) : 3;
@@ -187,7 +187,7 @@ static int g_hook_calls;
 static int slot0_hook(void *ctx, uint32_t iv, uint64_t *slot) { (void)ctx; (void)iv; g_hook_calls++; *slot = 0; return 1; }
 static int blind_slot_once(const unsigned char (*rec)[9], int n, int hook, int *wrong_out)
 {
-    aesfh_voice_rx rx; aesfh_voice_rx_start(&rx, V3_FIXTURE_SEED, 1); rx.hold_head = 1;     /* armed in the NEXT slot */
+    aesfh_voice_rx rx; aesfh_voice_rx_start(&rx, V3_FIXTURE_SEED, 1); aesfh_voice_rx_set_sender(&rx, V3_FIXTURE_SENDER); rx.hold_head = 1;     /* armed in the NEXT slot */
     if (hook) rx.slot_at_lock = slot0_hook;
     int kp = 0, wrong = 0;
     for (int i = 0; i < n; i += 3) {
@@ -206,7 +206,7 @@ static int run_blind_slot(const char *name, const unsigned char (*rec)[9], int n
     g_hook_calls = 0;
     int kp_ref = 0;
     {   /* the reference: the same over armed in the RIGHT slot (0) — what the hook must reach */
-        aesfh_voice_rx rx; aesfh_voice_rx_start(&rx, V3_FIXTURE_SEED, 0); rx.hold_head = 1;
+        aesfh_voice_rx rx; aesfh_voice_rx_start(&rx, V3_FIXTURE_SEED, 0); aesfh_voice_rx_set_sender(&rx, V3_FIXTURE_SENDER); rx.hold_head = 1;
         for (int i = 0; i < n; i += 3) {
             int k = (n - i) < 3 ? (n - i) : 3;
             aesfh_voice_rx_feed(&rx, rec[i], k * 9);
@@ -229,7 +229,7 @@ static int run_blind_slot(const char *name, const unsigned char (*rec)[9], int n
  * desync re-acquire) is muted as before — holding there would push the rest of a running over later. */
 static int run_midcall_not_held(void)
 {
-    aesfh_voice_rx rx; aesfh_voice_rx_start(&rx, V3_FIXTURE_SEED, 0); rx.hold_head = 1;
+    aesfh_voice_rx rx; aesfh_voice_rx_start(&rx, V3_FIXTURE_SEED, 0); aesfh_voice_rx_set_sender(&rx, V3_FIXTURE_SENDER); rx.hold_head = 1;
     rx.have_session = 1; rx.v3_locked = 0;          /* locked earlier in this call, now re-acquiring */
     int q = 0;
     for (int i = 0; i < 12; i += 3) q += aesfh_voice_rx_feed(&rx, pianchor2_rec[60 + i], 27);
@@ -251,7 +251,7 @@ static int run_superframe_rival(void)
     enum { N = 180 };
     static uint8_t ct[N][9];
     const uint32_t iv0 = 0x01231000u;
-    aesfh_voice_tx tx; aesfh_voice_tx_start_v3(&tx, V3_FIXTURE_SEED, 0, iv0);
+    aesfh_voice_tx tx; aesfh_voice_tx_start_v3(&tx, V3_FIXTURE_SEED, 0, iv0, V3_FIXTURE_SENDER);
     for (int i = 0; i < N; i++) { uint8_t f[9] = {0}; memcpy(f, KP, 5); aesfh_voice_tx_subframe(&tx, f); memcpy(ct[i], f, 9); }
     uint8_t e0[AESFH_MI_NIBBLES], e1[AESFH_MI_NIBBLES];
     aesfh_iv_encode(iv0, e0); aesfh_iv_encode(iv0 + 1u, e1);
@@ -261,7 +261,7 @@ static int run_superframe_rival(void)
                ct[5][AESFH_MI_BYTE] & AESFH_MI_MASK, e0[5], e1[5]); return 1;
     }
     ct[5][AESFH_MI_BYTE] = (uint8_t)((ct[5][AESFH_MI_BYTE] & ~AESFH_MI_MASK) | e1[5]);   /* the one-bit channel error */
-    aesfh_voice_rx rx; aesfh_voice_rx_start(&rx, V3_FIXTURE_SEED, 0);
+    aesfh_voice_rx rx; aesfh_voice_rx_start(&rx, V3_FIXTURE_SEED, 0); aesfh_voice_rx_set_sender(&rx, V3_FIXTURE_SENDER);
     aesfh_voice_rx_pi_anchor(&rx, iv0);
     int kp = 0, wrong = 0;
     for (int i = 0; i < N; i++) {
@@ -284,13 +284,13 @@ static int run_midover_lag(void)
     enum { N = 540, DROP_AT = 120, SETTLE = 54 };
     static uint8_t ct[N][9];
     const uint32_t iv0 = 0x01231000u;
-    aesfh_voice_tx tx; aesfh_voice_tx_start_v3(&tx, V3_FIXTURE_SEED, 0, iv0);
+    aesfh_voice_tx tx; aesfh_voice_tx_start_v3(&tx, V3_FIXTURE_SEED, 0, iv0, V3_FIXTURE_SENDER);
     for (int i = 0; i < N; i++) { uint8_t f[9] = {0}; memcpy(f, KP, 5); aesfh_voice_tx_subframe(&tx, f); memcpy(ct[i], f, 9); }
     static const int Ls[] = {0, 1, 2, 3, 6, 9, 12, 15, 17, 18, 21, 33};
     int fail = 0, worst = 1 << 30;
     for (unsigned li = 0; li < sizeof Ls / sizeof Ls[0]; li++) for (int guard = 0; guard <= 1; guard++) {
         const int L = Ls[li];
-        aesfh_voice_rx rx; aesfh_voice_rx_start(&rx, V3_FIXTURE_SEED, 0); rx.nib_guard_on = (uint8_t)guard;
+        aesfh_voice_rx rx; aesfh_voice_rx_start(&rx, V3_FIXTURE_SEED, 0); aesfh_voice_rx_set_sender(&rx, V3_FIXTURE_SENDER); rx.nib_guard_on = (uint8_t)guard;
         aesfh_voice_rx_pi_anchor(&rx, iv0);
         int fed = 0, kp = 0, wrong = 0;
         for (int i = 0; i < N; i++) {

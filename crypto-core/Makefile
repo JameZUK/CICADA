@@ -10,7 +10,7 @@ ASYM     = sha512.c ed25519.c                 # signatures / PAKE / certs
 
 all: test
 
-test: test_golay24 test_prims test_kdf test_curve test_ed25519 demo demo_kex demo_spake2 demo_voice test_ambe49 test_ambe_fec test_identity test_interop test_control test_ctrl_bounds test_mi test_mi_v2 test_voice_v3_e2e test_v3_multicand test_v3_reacq test_v3_pianchor test_hop_skew test_wipe test_sfc_wrap test_iv_reuse test_iv_advance test_iv_lease test_replay test_rx_resync test_timesync test_ping test_echo test_voice_slot test_burst_fh tools/gen_v3_fixtures
+test: test_golay24 test_prims test_kdf test_curve test_ed25519 demo demo_kex demo_spake2 demo_voice test_ambe49 test_ambe_fec test_identity test_interop test_control test_ctrl_bounds test_mi test_mi_v2 test_voice_v3_e2e test_v3_multicand test_v3_reacq test_v3_pianchor test_hop_skew test_wipe test_sfc_wrap test_iv_reuse test_iv_advance test_iv_lease test_replay test_rx_resync test_timesync test_ping test_echo test_voice_slot test_burst_fh test_siv test_replay_window test_registry test_kdf_v2 test_voice_talker tools/gen_v3_fixtures
 	@echo "── Golay(24,12) decoder == exhaustive search, all 2^24 (#187) ──" && ./test_golay24
 	@echo "── Golay decoder fault-inject (#187) ──" && $(MAKE) --no-print-directory test_golay24_faultinject
 	@echo "── primitives ──"            && ./test_prims
@@ -27,10 +27,12 @@ test: test_golay24 test_prims test_kdf test_curve test_ed25519 demo demo_kex dem
 	@echo "── #133 IV advance fault-inject ──"      && $(MAKE) --no-print-directory test_iv_advance_faultinject
 	@echo "── FH hop skew ──"          && ./test_hop_skew
 	@echo "── kdf / cmac ──"            && ./test_kdf
+	@echo "── voice key v2: the sender in the derivation ──" && ./test_kdf_v2 && $(MAKE) --no-print-directory test_kdf_v2_faultinject
 	@echo "── x25519 (RFC7748) ──"      && ./test_curve
 	@echo "── ed25519 (RFC8032) ──"     && ./test_ed25519
 	@echo "── derivation demo ──"       && ./demo
 	@echo "── kex/pairing/ratchet ──"   && ./demo_kex
+	@echo "── SIV wrap with AD: group + join ──" && ./test_siv && $(MAKE) --no-print-directory test_siv_faultinject
 	@echo "── spake2 PAKE demo ──"      && ./demo_spake2
 	@echo "── AES voice bridge ──"      && ./demo_voice
 	@echo "── DMR AMBE-49 round-trip ──" && ./test_ambe49
@@ -47,10 +49,12 @@ test: test_golay24 test_prims test_kdf test_curve test_ed25519 demo demo_kex dem
 	  if ./test_interop_mut >/dev/null 2>&1; then echo "  FAULT-INJECT FAILED: a channel key that ignores the net passed test_interop (Stage 4)"; rm -f test_interop_mut; exit 1; fi; \
 	  rm -f test_interop_mut; echo "  ok: Stage 4 mutant (every channel the same key) FAILS test_interop"
 	@echo "── control channel ──"      && ./test_control
+	@echo "── control replay window per sender ──" && ./test_replay_window && $(MAKE) --no-print-directory test_replay_window_faultinject
+	@echo "── net member registry ──" && ./test_registry && $(MAKE) --no-print-directory test_registry_faultinject
 	@echo "── control LEN bound (#301) ──" && ./test_ctrl_bounds
 	@echo "── time sync wire ──"       && ./test_timesync
 	@echo "── #454 time-sync identity fault-inject (plain / tail ignored) ──" && $(MAKE) --no-print-directory test_timesync_faultinject
-	@echo "── radio check PING/PONG ──" && ./test_ping
+	@echo "── radio check PING/PONG ──" && ./test_ping && $(MAKE) --no-print-directory test_ping_faultinject
 	@echo "── range test ECHO_REQ/ECHO_RPT (#78) ──" && ./test_echo
 	@for d in ECHO_FAULT_FLAGS_UNCHECKED ECHO_FAULT_TARGET_UNCHECKED ECHO_FAULT_NONCE_UNCHECKED; do \
 	  $(CC) $(CFLAGS) -D$$d $(CORE) control.c test_echo.c -o test_echo_fi || { echo "  FAULT-INJECT BROKEN: $$d does not compile"; exit 1; }; \
@@ -72,6 +76,7 @@ test: test_golay24 test_prims test_kdf test_curve test_ed25519 demo demo_kex dem
 	@echo "── v3 multi-candidate fault-inject ──"   && $(MAKE) --no-print-directory test_v3_multicand_faultinject
 	@echo "── v3 re-acquire new-over (#181) ──" && ./test_v3_reacq
 	@echo "── v3 re-acquire fault-inject ──"    && $(MAKE) --no-print-directory test_v3_reacq_faultinject
+	@echo "── voice key v2 through the session: the talker ──" && ./test_voice_talker && $(MAKE) --no-print-directory test_voice_talker_faultinject
 	@echo "── v3 time-rotating key: slot from PI key-ID (#179) ──" && ./test_voice_slot
 	@echo "── v3 slot adoption fault-inject (#179) ──" && $(MAKE) --no-print-directory test_voice_slot_faultinject
 	@echo "── #258 burst FH: shared clock + schedule + conceal ──" && ./test_burst_fh
@@ -203,8 +208,10 @@ test_wipe_faultinject:
 	@if /tmp/aesfh_wipe_mut3 > /dev/null 2>&1; then echo "  FAULT-INJECT FAILED: an unwiped SPAKE2 refusal passed test_wipe (#337 K2-2)"; exit 1; \
 	 else echo "  fault-inject OK: an unwiped SPAKE2 refusal (w*N) is found in dead stack"; fi
 	@$(CC) $(CFLAGS) -Wno-uninitialized -Wno-maybe-uninitialized -DKEX_FAULT_NO_WIPE $(WIPE_SRC) -o /tmp/aesfh_wipe_mut4
-	@if /tmp/aesfh_wipe_mut4 > /dev/null 2>&1; then echo "  FAULT-INJECT FAILED: an unwiped group-unwrap schedule passed test_wipe (#337 K3-3)"; exit 1; \
-	 else echo "  fault-inject OK: an unwiped group-unwrap AES schedule is found in dead stack"; fi
+	@if /tmp/aesfh_wipe_mut4 > /tmp/aesfh_wipe_mut4.log 2>&1; then echo "  FAULT-INJECT FAILED: an unwiped group-unwrap schedule passed test_wipe (#337 K3-3)"; exit 1; \
+	 elif ! grep -q "group unwrap: opens; .*FOUND" /tmp/aesfh_wipe_mut4.log || ! grep -q "join unwrap: opens; .*FOUND" /tmp/aesfh_wipe_mut4.log; then \
+	   echo "  FAULT-INJECT FAILED: failed, but not in both the group- and the join-unwrap checks:"; cat /tmp/aesfh_wipe_mut4.log; exit 1; \
+	 else echo "  fault-inject OK: an unwiped group-unwrap AES schedule and an unwiped join-unwrap plaintext are each found in dead stack"; fi
 	@$(CC) $(CFLAGS) -Wno-uninitialized -Wno-maybe-uninitialized -DCTRL_FAULT_NO_WIPE $(WIPE_SRC) -o /tmp/aesfh_wipe_mut5
 	@if /tmp/aesfh_wipe_mut5 > /dev/null 2>&1; then echo "  FAULT-INJECT FAILED: unwiped control subkeys passed test_wipe (#337 K4-2)"; exit 1; \
 	 else echo "  fault-inject OK: unwiped control subkeys (CTRL_WIPE) are found in dead stack"; fi
@@ -271,6 +278,17 @@ test_hop_skew: $(CORE) test_hop_skew.c
 	$(CC) $(CFLAGS) $(CORE) test_hop_skew.c -o $@
 test_kdf: $(CORE) test_kdf.c
 	$(CC) $(CFLAGS) $(CORE) test_kdf.c -o $@
+# The voice key v2 (derive.c aesfh_session_init_v2): pinned vectors, two senders on one IV, v1 != v2. R-C3: with the
+# sender left out of the info (KDF2_FAULT_NO_SENDER) two senders on one IV share keystream, so test_kdf_v2 must FAIL,
+# and in the two-senders check specifically (R-C5).
+test_kdf_v2: $(CORE) derive.h test_kdf_v2.c
+	$(CC) $(CFLAGS) $(CORE) test_kdf_v2.c -o $@
+.PHONY: test_kdf_v2_faultinject
+test_kdf_v2_faultinject: $(CORE) derive.h test_kdf_v2.c
+	@$(CC) $(CFLAGS) -DKDF2_FAULT_NO_SENDER $(CORE) test_kdf_v2.c -o test_kdf_v2_fi || { echo "  FAULT-INJECT BROKEN: KDF2_FAULT_NO_SENDER does not compile"; exit 1; }; \
+	  if ./test_kdf_v2_fi > test_kdf_v2_fi.log 2>&1; then echo "  FAULT-INJECT FAILED: a v2 key without the sender passed test_kdf_v2"; rm -f test_kdf_v2_fi test_kdf_v2_fi.log; exit 1; fi; \
+	  if ! grep -q "FAIL  sender: no keystream block" test_kdf_v2_fi.log; then echo "  FAULT-INJECT FAILED: failed, but not in the two-senders check:"; grep FAIL test_kdf_v2_fi.log; rm -f test_kdf_v2_fi test_kdf_v2_fi.log; exit 1; fi; \
+	  rm -f test_kdf_v2_fi test_kdf_v2_fi.log; echo "  ok: KDF2_FAULT_NO_SENDER FAILS test_kdf_v2 (two senders on one IV share keystream)"
 test_curve: curve25519.c test_curve.c
 	$(CC) $(CFLAGS) curve25519.c test_curve.c -o $@
 test_ed25519: $(ASYM) test_ed25519.c
@@ -279,6 +297,18 @@ demo: $(CORE) demo.c
 	$(CC) $(CFLAGS) $(CORE) demo.c -o $@
 demo_kex: $(KEX) demo_kex.c
 	$(CC) $(CFLAGS) $(KEX) demo_kex.c -o $@
+# The SIV wrap with associated data (kex.c): the group wrap's pinned bytes, the join handover's vector, and what the
+# join is bound to. R-C3: with the AD left out of the tag (KEX_FAULT_AD_UNBOUND) a wrap opens for another joiner, so
+# test_siv must FAIL, and in the joiner-ID check specifically (R-C5).
+SIV_SRC = $(KEX) $(ASYM) spake2.c test_siv.c
+test_siv: $(SIV_SRC) kex.h spake2.h
+	$(CC) $(CFLAGS) $(SIV_SRC) -o $@
+.PHONY: test_siv_faultinject
+test_siv_faultinject: $(SIV_SRC) kex.h spake2.h
+	@$(CC) $(CFLAGS) -DKEX_FAULT_AD_UNBOUND $(SIV_SRC) -o test_siv_fi || { echo "  FAULT-INJECT BROKEN: KEX_FAULT_AD_UNBOUND does not compile"; exit 1; }; \
+	  if ./test_siv_fi > test_siv_fi.log 2>&1; then echo "  FAULT-INJECT FAILED: a tag without the AD passed test_siv"; rm -f test_siv_fi test_siv_fi.log; exit 1; fi; \
+	  if ! grep -q "FAIL  another joiner's DMR ID" test_siv_fi.log; then echo "  FAULT-INJECT FAILED: failed, but not in the joiner-ID check:"; cat test_siv_fi.log; rm -f test_siv_fi test_siv_fi.log; exit 1; fi; \
+	  rm -f test_siv_fi test_siv_fi.log; echo "  ok: KEX_FAULT_AD_UNBOUND FAILS test_siv (a wrap opens for another joiner)"
 demo_spake2: $(CORE) $(ASYM) curve25519.c spake2.c demo_spake2.c
 	$(CC) $(CFLAGS) $(CORE) $(ASYM) curve25519.c spake2.c demo_spake2.c -o $@
 demo_voice: $(CORE) demo_voice.c
@@ -308,6 +338,10 @@ test_control: $(CORE) control.c test_control.c
 	  if ./test_control_mut > test_control_mut.log 2>&1; then echo "  FAULT-INJECT FAILED: #461 AESFH_PC_FAULT_$$m passed test_control"; rm -f test_control_mut test_control_mut.log test_control; exit 1; fi; \
 	  if ! grep -q "FAIL\] power#461 $$t" test_control_mut.log; then echo "  FAULT-INJECT FAILED: #461 AESFH_PC_FAULT_$$m failed, but not in its own check (power#461 $$t):"; grep FAIL test_control_mut.log; rm -f test_control_mut test_control_mut.log test_control; exit 1; fi; \
 	done; rm -f test_control_mut test_control_mut.log; echo "  ok: #461 mutants (unconfirmed no-reply, unbounded no-reply, no seek-down) each FAIL test_control in their own check"
+	@for m in AESFH_PB_FAULT_PRESENT_ONLY AESFH_PB_FAULT_NO_BOUND; do \
+	  $(CC) $(CFLAGS) -D$$m $(CORE) control.c test_control.c -o test_control_mut || { echo "  FAULT-INJECT BROKEN: $$m does not compile"; exit 1; }; \
+	  if ./test_control_mut >/dev/null 2>&1; then echo "  FAULT-INJECT FAILED: #116 $$m passed test_control"; rm -f test_control_mut test_control; exit 1; fi; \
+	done; rm -f test_control_mut; echo "  ok: #116 mutants (the stored hour never used, heard once = expected for ever) each FAIL test_control"
 	@$(CC) $(CFLAGS) -DCFG_FAULT_LONG_BLOB $(CORE) control.c test_control.c -o test_control_mut || { echo "  FAULT-INJECT BROKEN: CFG_FAULT_LONG_BLOB does not compile (#38 G1)"; exit 1; }; \
 	  if ./test_control_mut >/dev/null 2>&1; then echo "  FAULT-INJECT FAILED: #337 K4 an over-long config blob passed test_control"; rm -f test_control_mut test_control; exit 1; fi; \
 	  rm -f test_control_mut; echo "  ok: #337 K4 an over-long config blob judged on its digest FAILS test_control"
@@ -320,6 +354,33 @@ test_ctrl_bounds: $(CORE) control.c test_ctrl_bounds.c
 	  if ./test_ctrl_bounds_mut >/dev/null 2>&1; then echo "  FAULT-INJECT FAILED: the plen bound removed and test_ctrl_bounds still passes"; rm -f _ctrl_mut*.c test_ctrl_bounds_mut test_ctrl_bounds; exit 1; fi; \
 	  rm -f _ctrl_mut*.c test_ctrl_bounds_mut; echo "  ok: plen-bound mutant FAILS test_ctrl_bounds"
 
+# The control plane's per-sender replay window (replay_window.c). R-C3: each mutant must FAIL test_replay_window in its
+# own check (R-C5) — a plain high-water ("window:"), a full table that evicts a current-key sender ("full:"), a duplicate
+# processed a second time ("dup:").
+test_replay_window: replay_window.c replay_window.h test_replay_window.c
+	$(CC) $(CFLAGS) replay_window.c test_replay_window.c -o $@
+.PHONY: test_replay_window_faultinject
+test_replay_window_faultinject: replay_window.c replay_window.h test_replay_window.c
+	@for m in AESFH_RW_FAULT_NO_WINDOW:window AESFH_RW_FAULT_EVICT:full AESFH_RW_FAULT_DUP_NEW:dup; do d=$${m%%:*}; c=$${m##*:}; \
+	  $(CC) $(CFLAGS) -D$$d replay_window.c test_replay_window.c -o test_replay_window_fi || { echo "  FAULT-INJECT BROKEN: $$d does not compile"; exit 1; }; \
+	  if ./test_replay_window_fi > test_replay_window_fi.log 2>&1; then echo "  FAULT-INJECT FAILED: $$d still passed test_replay_window"; rm -f test_replay_window_fi test_replay_window_fi.log; exit 1; fi; \
+	  if ! grep -q "FAIL  $$c:" test_replay_window_fi.log; then echo "  FAULT-INJECT FAILED: $$d failed, but not in a '$$c:' check:"; grep FAIL test_replay_window_fi.log; rm -f test_replay_window_fi test_replay_window_fi.log; exit 1; fi; \
+	  echo "  ok: $$d FAILS test_replay_window in a '$$c:' check"; \
+	done; rm -f test_replay_window_fi test_replay_window_fi.log
+# The net's member registry (registry.c). R-C3: each mutant must FAIL test_registry in its own check (R-C5) — a DMR
+# ID admitted twice, a low-16 clash admitted, reserved IDs admitted, a merge that resolves conflicts silently, a merge
+# that takes next from the other registry (an index handed out twice), a deserialiser that accepts non-canonical blobs.
+test_registry: registry.c registry.h test_registry.c
+	$(CC) $(CFLAGS) registry.c test_registry.c -o $@
+.PHONY: test_registry_faultinject
+test_registry_faultinject: registry.c registry.h test_registry.c
+	@for m in AESFH_REG_FAULT_DUP_OK:dup AESFH_REG_FAULT_LOW16_OK:low16 AESFH_REG_FAULT_RESERVED_OK:reserved \
+	         AESFH_REG_FAULT_MERGE_SILENT:merge AESFH_REG_FAULT_NEXT_FROM_SRC:grow AESFH_REG_FAULT_DESER_LAX:deser; do d=$${m%%:*}; c=$${m##*:}; \
+	  $(CC) $(CFLAGS) -D$$d registry.c test_registry.c -o test_registry_fi || { echo "  FAULT-INJECT BROKEN: $$d does not compile"; exit 1; }; \
+	  if ./test_registry_fi > test_registry_fi.log 2>&1; then echo "  FAULT-INJECT FAILED: $$d still passed test_registry"; rm -f test_registry_fi test_registry_fi.log; exit 1; fi; \
+	  if ! grep -q "FAIL  $$c:" test_registry_fi.log; then echo "  FAULT-INJECT FAILED: $$d failed, but not in a '$$c:' check:"; grep FAIL test_registry_fi.log; rm -f test_registry_fi test_registry_fi.log; exit 1; fi; \
+	  echo "  ok: $$d FAILS test_registry in a '$$c:' check"; \
+	done; rm -f test_registry_fi test_registry_fi.log
 test_timesync: $(CORE) control.c test_timesync.c
 	$(CC) $(CFLAGS) $(CORE) control.c test_timesync.c -o $@
 
@@ -336,8 +397,18 @@ test_timesync_faultinject: $(CORE) control.c control.h test_timesync.c
 	  if ! grep -F "FAIL" test_timesync_fi.log | grep -qF "$$c"; then echo "  FAULT-INJECT FAILED: $$d failed, but not in '$$c':"; grep FAIL test_timesync_fi.log; rm -f test_timesync_fi test_timesync_fi.log; exit 1; fi; \
 	  echo "  ok: $$d FAILS test_timesync in '$$c'"; \
 	done; rm -f test_timesync_fi test_timesync_fi.log
-test_ping: $(CORE) control.c test_ping.c
+test_ping: $(CORE) control.c control.h test_ping.c
 	$(CC) $(CFLAGS) $(CORE) control.c test_ping.c -o $@
+# R-C3: the sender's pseudonym is checked for its header's index, not searched for over the index space. The search
+# (-DAESFH_PS_FAULT_SCAN) must fail test_ping on the binding and on the cost. Phony, so it runs every time it is asked
+# for (the firmware's cryptofwtests asks for it), not only when test_ping is rebuilt.
+.PHONY: test_ping_faultinject
+test_ping_faultinject: $(CORE) control.c control.h test_ping.c
+	@$(CC) $(CFLAGS) -DAESFH_PS_FAULT_SCAN $(CORE) control.c test_ping.c -o test_ping_fi || { echo "  FAULT-INJECT BROKEN: AESFH_PS_FAULT_SCAN does not compile"; exit 1; }; \
+	  ./test_ping_fi > test_ping_fi.log 2>&1; \
+	  if ! grep -q "FAIL  ★ a pseudonym that is not the header index's" test_ping_fi.log || ! grep -q "FAIL  ★ resolving a sender costs" test_ping_fi.log; then \
+	    echo "  FAULT-INJECT FAILED: the pseudonym search passed test_ping's binding or cost check"; rm -f test_ping_fi test_ping_fi.log; exit 1; fi; \
+	  rm -f test_ping_fi test_ping_fi.log; echo "  ok: AESFH_PS_FAULT_SCAN (the index space searched) FAILS test_ping on the binding and the cost"
 test_echo: $(CORE) control.c control.h test_echo.c
 	$(CC) $(CFLAGS) $(CORE) control.c test_echo.c -o $@
 # NOTE the header prerequisites: acquisition tuning lives in voice_session.h/mi.h, so
@@ -360,6 +431,21 @@ test_voice_slot_faultinject: $(CORE) $(VOICE) voice_session.h mi.h test_voice_sl
 	else \
 		echo "  ok: without slot adoption a skewed receiver decrypts garbage (adoption is load-bearing)"; rm -f test_voice_slot_noadopt test_voice_slot_noadopt.log; \
 	fi
+# The voice session keyed for its sender (voice_session.c, the talker): pinned keystream, two senders on one IV, an
+# unknown talker releases nothing, a late talker releases what waited, a talker change mid-arm. R-C3: each fault below
+# must FAIL it, in the check that guards it (R-C5): fault:check-prefix.
+TALKER_FAULTS = KDF2_FAULT_NO_SENDER:sender AESFH_V3_FAULT_TALKER_GUESSED:unknown AESFH_V3_FAULT_TALKER_LATE_MUTED:late \
+                AESFH_V3_FAULT_TALKER_KEPT:change AESFH_V3_FAULT_TALKER_KEEPS_KEY:change AESFH_V3_FAULT_TALKER_NO_VOID:change
+test_voice_talker: $(CORE) $(VOICE) voice_session.h mi.h derive.h test_voice_talker.c
+	$(CC) $(CFLAGS) $(CORE) $(VOICE) test_voice_talker.c -o $@
+.PHONY: test_voice_talker_faultinject
+test_voice_talker_faultinject: $(CORE) $(VOICE) voice_session.h mi.h derive.h test_voice_talker.c
+	@for f in $(TALKER_FAULTS); do d=$${f%%:*}; want=$${f#*:}; \
+	  $(CC) $(CFLAGS) -D$$d $(CORE) $(VOICE) test_voice_talker.c -o test_voice_talker_fi || { echo "  FAULT-INJECT BROKEN: $$d does not compile"; exit 1; }; \
+	  if ./test_voice_talker_fi > test_voice_talker_fi.log 2>&1; then echo "  FAULT-INJECT FAILED: -D$$d passed test_voice_talker"; rm -f test_voice_talker_fi test_voice_talker_fi.log; exit 1; fi; \
+	  if ! grep -q "FAIL  $$want:" test_voice_talker_fi.log; then echo "  FAULT-INJECT FAILED: -D$$d failed, but not in a '$$want:' check:"; grep FAIL test_voice_talker_fi.log; rm -f test_voice_talker_fi test_voice_talker_fi.log; exit 1; fi; \
+	  echo "  ok: -D$$d FAILS test_voice_talker in a '$$want:' check"; \
+	done; rm -f test_voice_talker_fi test_voice_talker_fi.log
 test_voice_v3_e2e: $(CORE) $(VOICE) voice_session.h mi.h test_voice_v3_e2e.c
 	$(CC) $(CFLAGS) $(CORE) $(VOICE) test_voice_v3_e2e.c -o $@
 .PHONY: test_voice_v3_e2e_faultinject
@@ -475,11 +561,11 @@ test_voice_v3_pianchor_faultinject: $(CORE) $(VOICE) voice_session.h mi.h test_v
 	else \
 		echo "  ok: without the v3 PI anchor the head returns to the blind acquire (the anchor is load-bearing)"; rm -f test_voice_v3_e2e_nopi test_voice_v3_e2e_nopi.log; \
 	fi
-golden_vectors: $(CORE) control.c golden_vectors.c
-	$(CC) $(CFLAGS) $(CORE) control.c golden_vectors.c -o $@
+golden_vectors: $(CORE) $(VOICE) control.c golden_vectors.c
+	$(CC) $(CFLAGS) $(CORE) $(VOICE) control.c golden_vectors.c -o $@
 
 clean:
-	rm -f tools/gen_v3_fixtures test_wipe test_ping test_echo test_echo_fi test_timesync test_timesync_fi test_timesync_fi.log test_voice_slot test_iv_lease test_rx_resync test_replay test_sfc_wrap test_hop_skew test_prims test_kdf test_curve test_ed25519 demo demo_kex demo_spake2 demo_voice test_ambe49 test_identity test_interop test_control test_ctrl_bounds test_mi test_voice_v3_e2e golden_vectors golden_vectors.txt
+	rm -f tools/gen_v3_fixtures test_siv test_replay_window test_registry test_kdf_v2 test_voice_talker test_wipe test_ping test_echo test_echo_fi test_timesync test_timesync_fi test_timesync_fi.log test_voice_slot test_iv_lease test_rx_resync test_replay test_sfc_wrap test_hop_skew test_prims test_kdf test_curve test_ed25519 demo demo_kex demo_spake2 demo_voice test_ambe49 test_identity test_interop test_control test_ctrl_bounds test_mi test_voice_v3_e2e golden_vectors golden_vectors.txt
 
 .PHONY: all test clean
 

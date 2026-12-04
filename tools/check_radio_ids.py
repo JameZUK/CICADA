@@ -28,7 +28,8 @@ WHAT IT CHECKS (three INDEPENDENT rules, so no one of them has to be complete)
 
   RULE 3 — NOTHING PUBLIC NAMES THE SITE.  No value from a real site file — a radio serial, a radio name, the root seed
       in ANY written form (a hex string of either case or alignment, grouped hex, a C or Python byte list, backslash-x
-      escapes, separated pairs, decimal bytes, or raw bytes in a binary), or the bench host — may appear ANYWHERE in the
+      escapes, separated pairs, decimal bytes, or raw bytes in a binary), the bench host, or the other host a member radio
+      is plugged into (its "remote") — may appear ANYWHERE in the
       public tree: code, comment, docstring, data or file name. The public tree is what the release exports: firmware/,
       crypto-core/, tools/, bench/, docs/, assets/, .github/ and the root pages, without _archive/ trees and
       git-ignored files (a bench's own bench/site.json is ignored, and is a site file). The values are GATHERED AT RUN
@@ -86,6 +87,7 @@ def gather(paths=None):
         if seed not in out["seeds"] and seed != bytes(32):
             out["seeds"].append(seed)
         out["hosts"].add(s["lab_host"].lower())
+        out["hosts"] |= {r["host"].lower() for r in s["remote"].values()}
     return out
 
 
@@ -385,6 +387,7 @@ def selftest():
         real = json.loads(json.dumps(ex))
         real.update(seed=seed.hex(), lab={"host": "testbench-7", "dir": "~/tb7"},
                     radios={"R-2C3D": "0a1b2c3d", "R-6A7B": "4e5f6a7b"}, roles={"tx": "0a1b2c3d", "rx": "4e5f6a7b"},
+                    members=[{"radio": "R-2C3D"}, {"radio": "R-6A7B", "remote": {"host": "testpi-9"}}],
                     gain={"0a1b2c3d": ["16", "20"]},
                     link_apc={"khz": 440000, "tol_khz": 1000, "levels": {"4e5f6a7b": "0x30"}, "spans": {}})
         sp = os.path.join(d, "site.json")
@@ -392,7 +395,7 @@ def selftest():
         site = gather([sp])
         check("gather() reads every kind from the site file",
               site["serials"] == {"0a1b2c3d", "4e5f6a7b"} and site["names"] == {"R-2C3D", "R-6A7B"}
-              and site["seeds"] == [seed] and site["hosts"] == {"testbench-7"})
+              and site["seeds"] == [seed] and site["hosts"] == {"testbench-7", "testpi-9"})
         check("gather() never takes the example's placeholder seed", gather([benchlib.SITE_EXAMPLE])["seeds"] == [])
         check("known_serials() = serials + names", known_serials(site) == {"0a1b2c3d", "4e5f6a7b", "R-2C3D", "R-6A7B"})
         pub = os.path.join(d, "repo")
@@ -412,6 +415,7 @@ def selftest():
             "the seed as decimal bytes": "k = bytes([%s])\n" % ", ".join(str(b) for b in seed),
             "the bench host": "ssh testbench-7 'ls'\n",
             "the bench host in a path": "scp x TESTBENCH-7:~/tb7/\n",
+            "a member's remote host": "ssh testpi-9 'ls'\n",
         }
         misses = {
             "31 bytes of the seed": "k = [%s]\n" % ", ".join("0x%02x" % b for b in seed[:31]),

@@ -13,11 +13,11 @@ observer manufactures false failures (R-B7).
 
 Escalates only if something answers: it will not blind-fire recovery commands at a silent radio.
 
-Args: who=tx|rx  [secs=<read window, default 45>]  [cmd=<what to send, default a bare newline>]
+Args: who=tx|rx|m<i>  [secs=<read window, default 45>]  [cmd=<what to send, default a bare newline>]
 Non-keying: sends a newline or a read-only command.
 """
-import time
-
+import os, sys, time
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # _common, beside this recipe
 
 import benchctl as B
 
@@ -37,8 +37,12 @@ def _probe(ctx, sid, what, secs):
 
 
 def run(ctx, args):
+    import _common as C
     who = args.get("who", "rx")
-    sid = B.TX_ID if who == "tx" else B.RX_ID
+    sid = C.by_tag(who)
+    if sid is None:
+        ctx.log("rescue: who=%r is not a bench radio — one of %s" % (who, " ".join(t for t, _ in B.bench_ids())))
+        return 1
     secs = float(args.get("secs", "45"))
     # Wait for a window: a wedging radio cycles (measured ~46 s up, ~14 s down), so a single resolve() can land in a
     # gap and bail on the very radio this exists to rescue.

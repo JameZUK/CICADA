@@ -21,7 +21,7 @@ int main(void)
 {
     printf("=== v3 multi-candidate cold-acquire on a capture-damaged clobbered over (#133) ===\n");
     aesfh_voice_rx rx;
-    aesfh_voice_rx_start(&rx, V3_FIXTURE_SEED, 0ull);
+    aesfh_voice_rx_start(&rx, V3_FIXTURE_SEED, 0ull); aesfh_voice_rx_set_sender(&rx, V3_FIXTURE_SENDER);
     for (int k = 0; k < V3MC_OVER_N; k++) {
         uint8_t buf[9]; memcpy(buf, V3MC_OVER[k], 9);
         aesfh_voice_rx_frame(&rx, buf, 9);

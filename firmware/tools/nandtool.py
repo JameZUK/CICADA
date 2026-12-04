@@ -25,7 +25,9 @@ twice stops the backup, which is then NOT complete and is never used to arm. An 
 
 WHAT IT WRITES TO THE RADIO: nothing, unless asked — `backup` and `status` only read. `--arm` / `arm` write the radio's
 arm record (one page of its internal flash, via `nv arm`), and only after the radio has REFUSED a deliberately wrong
-fingerprint with its state unchanged (the control: a radio that would arm on anything is never trusted). `fonts` /
+fingerprint with its state unchanged (the control: a radio that would arm on anything is never trusted). If the radio
+had already tried to save something and been refused (its first boot's channel list, say: `nv` counts them), the arm
+then restarts it once so that is saved now, and checks no write is refused after the restart. `fonts` /
 `--fonts` write the font window (`font erase`, `font w`, `font commit`) and then reset the radio once to prove the tables
 survive. Nothing writes the NAND itself: the store's own writes come later, from the radio, once it is armed.
 Needs Python 3 and pyserial (`pip install pyserial`); talks through mon_client.py beside this file. Every step is printed.
@@ -45,7 +47,7 @@ _UPTIME = re.compile(r"uptime (\d+) s")
 # the command lines each action may send, WHOLE (fullmatch: `nv` must not admit `nv arm`) — `status` and `backup` read
 # only; the selftest holds every run to this
 READS = (r"ping", r"id", r"flash id", r"flash (?:backup|bkhash) 0x[0-9a-f]+ 0x[0-9a-f]+", r"nv", r"font", r"uptime")
-ALLOWED = {"status": READS, "backup": READS, "arm": READS + (r"nv arm 0x[0-9a-f]{8}",),
+ALLOWED = {"status": READS, "backup": READS, "arm": READS + (r"nv arm 0x[0-9a-f]{8}", r"reset"),
            "fonts": READS + (r"font erase", r"font w 0x[0-9a-f]+ [0-9a-f]+", r"font commit", r"reset")}
 
 
@@ -128,6 +130,8 @@ def do_backup(port, out, arm, fonts, font_path):
     if fonts and not _font_blob(font_path):
         return 1                                           # refuse up front, before a 10-minute read
     os.makedirs(out, exist_ok=True)
+    port = stable_port(port)                               # the arm may reboot the radio (_finish_setup)
+    rec = None
     m = open_radio(port)
     try:
         info = _identify(m)
@@ -155,17 +159,20 @@ def do_backup(port, out, arm, fonts, font_path):
             say("nothing was written to the radio%s." % (" by the backup; now the font tables" if fonts else ""))
         else:
             say("arming the radio from this backup (it writes the radio's arm record only)")
-            rc, _rec = L.arm(m, img, say, tag, name="nandtool")
+            rc, rec = L.arm(m, img, say, tag, name="nandtool")
             if rc:
                 say("NOT armed: the radio still refuses every settings write.%s" % (" Fonts NOT loaded." if fonts else ""))
                 return 1
             say("ARMED: the radio now saves its settings to the NAND.")
     finally:
-        m.close()                                          # before the font load opens the port again
+        m.close()                                          # before the reboot / the font load opens the port again
+    if rec is not None and _finish_setup(port, rec, tag):
+        return 1
     return do_fonts(port, font_path) if fonts else 0
 
 
 def do_arm(port, image):
+    port = stable_port(port)                               # the arm may reboot the radio (_finish_setup)
     m = open_radio(port)
     try:
         info = _identify(m)
@@ -179,11 +186,23 @@ def do_arm(port, image):
         say("image %s verified against its manifest (sha256 %s, taken on build %s at %s)"
             % (image, man["sha256_image"][:16], man.get("build"), man.get("utc_end")))
         say("arming the radio from this image (it writes the radio's arm record only)")
-        rc, _rec = L.arm(m, img, say, info["tag"], name="nandtool")
+        rc, rec = L.arm(m, img, say, info["tag"], name="nandtool")
     finally:
         m.close()
     say("ARMED: the radio now saves its settings to the NAND." if rc == 0 else
         "NOT armed: the radio still refuses every settings write.")
+    return rc or _finish_setup(port, rec, info["tag"])
+
+
+def _finish_setup(port, rec, tag):
+    """#113: what the radio could not save before the arm (its first boot's channel list, its config) is saved by a reboot
+    — nandlib.finish_setup decides whether one is needed and checks the store after it. 0 = nothing left unsaved."""
+    rc, m = L.finish_setup(None, lambda: reboot(port), say, tag, rec.get("unarmed"), name="nandtool")
+    if m is not None:
+        m.close()
+    if rc:
+        say("the radio is ARMED, but what it tried to save before the arm is NOT known to be saved: restart it and run "
+            "`status`")
     return rc
 
 
@@ -404,6 +423,15 @@ def _selftest():
         rc, out = run(["arm", "SIM", "--image", img], s)
         ck(rc == 0 and s.armed and "ARMED" in out, "arm --image", out)
         ck(not outside("arm", s.sent), "arm sent %s" % outside("arm", s.sent))
+        ck(s.epoch == 0 and "nothing to finish, no reboot" in out, "arm with no refused write rebooted the radio (#113)", out)
+        s = L.SimRadio(faults={"pre_arm_writes": 12})                   # #113: the store refused its first boot's writes
+        rc, out = run(["arm", "SIM", "--image", img], s)
+        ck(rc == 0 and s.armed and s.epoch == 1 and "setup saved" in out and s.unarmed == 0,
+           "arm after refused writes: no reboot, or the setup not checked (#113, epoch=%d)" % s.epoch, out)
+        ck(not outside("arm", s.sent), "arm (+ reboot) sent %s" % outside("arm", s.sent))
+        s = L.SimRadio(faults={"pre_arm_writes": 12})
+        rc, out = run(["backup", "--arm", "SIM", "--out", os.path.join(td, "b4")], s)
+        ck(rc == 0 and s.armed and s.epoch == 1 and "setup saved" in out, "backup --arm after refused writes (#113)", out)
         s = L.SimRadio()
         rc, out = run(["fonts", "--font", font, "SIM"], s)
         ck(rc == 0 and bytes(s.font[:len(blob)]) == blob and "fonts LOADED" in out, "fonts", out)
@@ -455,6 +483,11 @@ def _selftest():
             s = L.SimRadio(faults=flt)
             rc, out = run(["fonts", "SIM", "--font", font], s)
             fault(rc, s, what, out, must_not=stop)
+        for flt, what in (({"pre_arm_writes": 12, "store_refuses": 3}, "a store still refusing writes after the reboot (#113)"),
+                          ({"pre_arm_writes": 12, "reset_ignored": 1}, "a reset that did not reboot, after the arm (#113)")):
+            s = L.SimRadio(faults=flt)
+            rc, out = run(["arm", "SIM", "--image", img], s)
+            fault(rc, s, what, out)
         ck(not overlaps, "a connection was opened while another was still open (after: %s)" % overlaps[:3])
     finally:
         open_radio, REBOOT_WAIT_S, REBOOT_POLL_S = keep

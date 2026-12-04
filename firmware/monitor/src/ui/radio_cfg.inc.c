@@ -88,12 +88,16 @@ static int rc_cfg_write(const rc_cfg_t *c){
  * a wrong seed (the decrypt control arm) restores the real key this way; a seed hard-coded in the bench tools would
  * be the wrong key once OTA pairing has replaced it. Returns 1 when a stored seed was loaded, 0 when none is stored
  * (RAM left unchanged). */
+static void v3lease_idx_sync(void);              /* v3lease_store.inc.c (later): g_my_idx for the key in use */
 static int radio_cfg_seed_stored(void){
     rc_cfg_t f;
     if(!rc_cfg_stored(&f)) return 0;
     const int have = f.have_seed != 0u;
     if(have){ for(int i=0;i<32;i++) g_hseed[i] = f.seed[i]; ctl_seq_key_replaced(); }   /* so is its counter */
     aesfh_wipe(&f, sizeof f);
+    /* ...and the net index: a granted one is this radio's only under the key it was granted under (net_ident.inc.c
+     * nid_my_idx), and this is that key back in use */
+    if(have) v3lease_idx_sync();
     return have;
 }
 /* The seed's check value is one-way. CRC-32 is affine over GF(2), so a printed crc32(seed) would be 32 linear
@@ -110,6 +114,9 @@ static uint32_t seed_kcv(const uint8_t seed[32]){
     aesfh_wipe(&c, sizeof c); aesfh_wipe(h, sizeof h);
     return v;
 }
+/* The check value of the key IN USE (g_hseed): which key that is, not the key — the net identity (net_ident.inc.c
+ * nid_my_idx) holds a granted index only under the key it was granted for. Here, with the key's own unit. */
+static uint32_t seed_kcv_live(void){ return seed_kcv(g_hseed); }
 /* `hop seed stored`'s reply — here, beside the loader. benchctl's teardown checks for "seed restored from flash". */
 static void radio_cfg_seed_stored_cmd(void){
     if(radio_cfg_seed_stored()){ puts_("seed restored from flash  seedkcv="); puthex32(seed_kcv(g_hseed)); puts_("\n"); }
@@ -144,6 +151,9 @@ static void radio_cfg_load(void){
 }
 
 static uint8_t v3lease_role_raw(void);          /* v3lease_store.inc.c (later) */
+static void    nid_key_stored(void);            /* net_ident.inc.c (later): the net identity follows the stored key */
+static int     nid_wipe(void);
+static void    nid_show(void);
 static int     chan_flash_show(void);           /* channels.inc.c (later): `cfg show` FLASH channel fields */
 static int     v3lease_put_role(uint8_t raw);
 /* The live record, built once: with the key (a save) or without it (an fh-only change on a radio that has no stored
@@ -176,6 +186,7 @@ static int radio_cfg_save(void){   /* returns the write's readback verdict */
     /* the key in use is now stored (not the previous one a pending pairing persists): its floor may land */
     if(ok){ uint8_t d = 0; for(int i=0;i<32;i++) d |= (uint8_t)(c.seed[i] ^ g_hseed[i]); if(!d) ctl_seq_key_saved(); }
     aesfh_wipe(&c, sizeof c);
+    if(ok) nid_key_stored();   /* the key and its role were (re)written: the net identity follows them */
     return ok;
 }
 
@@ -223,6 +234,7 @@ static int radio_cfg_store_fields(int fh_dis, const uint8_t *seed, uint8_t raw_r
         c.crc = rc_cfg_crc(&c);
         int ok = rc_cfg_write(&c);
         aesfh_wipe(&c, sizeof c);
+        if(ok && (seed || raw_role != 0xFFu)) nid_key_stored();   /* a key or its role: the net identity follows */
         return ok;
     }
     rc_cfg_t c = *f;
@@ -233,6 +245,7 @@ static int radio_cfg_store_fields(int fh_dis, const uint8_t *seed, uint8_t raw_r
     c.crc = rc_cfg_crc(&c);
     int ok = rc_cfg_write(&c);
     aesfh_wipe(&c, sizeof c);
+    if(ok && (seed || raw_role != 0xFFu)) nid_key_stored();       /* a key or its role: the net identity follows */
     return ok;
 }
 static int radio_cfg_store_key(const uint8_t *seed, uint8_t raw_role){ return radio_cfg_store_fields(-1, seed, raw_role); }
@@ -283,6 +296,8 @@ static int radio_cfg_wipe(void){
     /* ...and the hop plans: the radio's plan record (mastership + base) and every channel's own plan, or the fresh
      * channels above inherit the old owner's plans. */
     ok &= bpc_store_wipe();
+    /* ...and the net identity: no key, no frozen DMR ID */
+    ok &= nid_wipe();
     return ok;
 }
 
@@ -328,6 +343,7 @@ static void radio_cfg_show(int argc, char *argv[]){
         puts_("\n");
     }
     aesfh_wipe(&fr, sizeof fr);
+    nid_show();
     prefs_show_line();
     puts_("  `cfg save` = remember the CURRENT settings   `cfg wipe` = erase (forgets the seal key)\n");
 }

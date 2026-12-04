@@ -350,6 +350,11 @@ static void call_rx_lc(const uint8_t *b, int n)
     call_lc l;
     call_verdict v;
     int r;
+    /* The talker first, before the call machine's own readiness: the voice key is derived for it, whatever the accept
+     * decision below says (it does not gate audio), and a call machine re-initialising must not leave the receiver
+     * without its key. */
+    { const uint32_t t = call_lc_talker(b, n);
+      if (t) { tal_src(b[1], call_now()); dmr_rx_talker(t); } }   /* talker-at-lock, and the receive key's sender */
     if (!g_call_ready) return;
     r = call_lc_from_burst(b, n, &l);
     if (r == 0) return;                          /* PI / data / short: not an LC burst, not a bad one */
@@ -386,31 +391,29 @@ static void cmd_call(int argc, char *argv[])
 {
     const char *s = argc > 1 ? argv[1] : "";
     call_wire_init();
-    /* `call me role` gives the index back to the role (the boot value): a bench override (`call me 0x11`) otherwise
-     * outlives the run. */
+    /* `call me role` gives the index back to this radio's own (the boot value: the net index it holds — granted, or in
+     * a net of two its v3 role): a bench override (`call me 0x11`) otherwise outlives the run. */
     if (streq(s, "me") && argc > 2 && streq(argv[2], "role")) {
         v3lease_idx_sync(); call_wire_init();
-        puts_("my idx="); putdec(g_my_idx); puts_(" (the v3 role)\n");
+        puts_("my idx="); putdec(g_my_idx); puts_(" (the net index)\n");
     }
     else if (streq(s, "me") && argc > 2) {                  /* kept from the old `call` command */
         int o = 1; uint32_t v = parse_num(argv[2], &o);     /* HEX by default (parse_num) */
-        /* Refuse an index nobody can resolve. Every receiver identifies a sender by scanning
-         * pseudonyms over [0, AESFH_PB_MAX) (aesfh_pseudonym_resolve — ping, pong, time, name advert), so a
-         * radio given idx >= AESFH_PB_MAX authenticates on the transport and is then refused as "unknown
-         * sender" at every layer above it, with nothing saying why. Measured: a radio set to idx 0x22 (34) read
-         * NO REPLY on every Radio Check at every power (`ping show` bad=19), which looked exactly like a dead
-         * transmitter on a radio that was fine. */
-        if (o && v >= AESFH_PB_MAX) {
-            puts_("REFUSED: idx "); putdec(v); puts_(" is outside the roster (0.."); putdec(AESFH_PB_MAX - 1u);
-            puts_(") — peers resolve senders only within it, so this radio would be unreachable\n");
+        /* Refuse an index no receiver accepts. A receiver takes a sender's index from the authenticated header and
+         * checks its pseudonym for that index (aesfh_pseudonym_of), over the net's index space 0..AESFH_REG_IDX_END-1;
+         * 0xFFFE and 0xFFFF are sentinels (0xFFFF = any radio). An index outside it authenticates on the transport and
+         * is refused as "unknown sender" at every layer above, with nothing saying why. */
+        if (o && v >= AESFH_REG_IDX_END) {
+            puts_("REFUSED: idx "); putdec(v); puts_(" is outside the net's index space (0.."); putdec(AESFH_REG_IDX_END - 1u);
+            puts_(") — no receiver accepts it, so this radio would be unreachable\n");
         } else if (o) { k_mutex_lock(&g_call_mx);
                  /* the same index is not an identity change (as in v3lease_idx_sync): it would hang up a live call */
                  if ((uint16_t)v != g_my_idx) { g_my_idx = (uint16_t)v; g_call_ready = 0; }
                  k_mutex_unlock(&g_call_mx); call_wire_init();
                  puts_("my idx="); putdec(v); putc_('\n');
-                 /* say what it costs: encrypted control (CALL, NAME, CFG) is refused off the role */
-                 if (!v3lease_assigned() || v != v3lease_role())
-                     puts_("  Warning: not this radio's v3 role: encrypted control (calls, names, plan) is REFUSED until `call me role`\n"); }
+                 /* say what it costs: encrypted control (CALL, NAME, CFG) is refused off this radio's own index */
+                 if (!v3lease_assigned() || v != nid_my_idx(v3lease_role()))
+                     puts_("  Warning: not this radio's net index: encrypted control (calls, names, plan) is REFUSED until `call me role`\n"); }
         else puts_("usage: call me <idx hex>\n");
     }
     else if (streq(s, "answer")) { CALL_STEP(call_answer_local(&g_call, call_now(), 1)); }
@@ -418,10 +421,9 @@ static void cmd_call(int argc, char *argv[])
     else if (streq(s, "end"))    { CALL_STEP(call_hangup(&g_call, call_now())); }
     else if (streq(s, "to") && argc > 2) {
         int o = 1; uint32_t idx = parse_num(argv[2], &o);      /* HEX by default (parse_num) */
-        /* a roster index (as `call me`), and not this radio's own: `call to 20` would key the PA for index 0x20 that
-         * no peer resolves */
-        if (!o || idx >= AESFH_PB_MAX || idx == g_my_idx) { puts_("call to: REFUSED — a peer's roster index (hex, < "); puthex(AESFH_PB_MAX, 2);
-                                                            puts_(", not our own) — NOT keyed\n"); return; }
+        /* a net index (as `call me`), and not this radio's own */
+        if (!o || idx >= AESFH_REG_IDX_END || idx == g_my_idx) { puts_("call to: REFUSED — a peer's net index (hex, < "); puthex(AESFH_REG_IDX_END, 4);
+                                                                 puts_(", not our own) — NOT keyed\n"); return; }
         if (!ctlm_seed_present()) { puts_("no seed — `pair` first\n"); return; }
         puts_("call: placing — KEYS THE PA\n");
         /* nonces from the hop counter + uptime: distinct per call, which is all the FSM needs

@@ -12,8 +12,13 @@ Warning: read-only by convention, not by enforcement. It sends whatever is passe
 PA; `recipecmdcheck` verifies the command EXISTS, not that it is safe. A keying command (keys_pa) gets the FH clear on
 both radios first (or fh=keep's check), but it is better passed through a recipe that declares it.
 
-Args: who=tx|rx  cmd="<console command>[ ; <next> ...]"  secs=60 (read window)  gap=8 (idle gap that ends the read)
+Args: who=tx|rx|m<i>  cmd="<console command>[ ; <next> ...]"  secs=60 (read window)  gap=8 (idle gap that ends the read)
+      who= names a bench radio as the run log tags it: tx, rx, or m<i> for the site's member i; any other name is refused.
       Several commands separated by " ; " run back to back in ONE session (a firmware time window, e.g. the menu).
+      `@wait N` in the sequence waits N s ON THE HOST (at most WAIT_MAX_S) and sends nothing: a check that runs on the
+      radio for minutes (a Radio Check ramping through five steps) is read back in the same run, before the teardown
+      retunes the bench and reloads the plans under it (`ctl ping ; @wait 150 ; ctl ping show`). Any other `@` step is
+      refused before anything is sent.
       reboot=1  soft-reset the radio FIRST, through the ONE reboot (_common.reboot: waits for it back on USB, restores the
                 bench channel), then run cmd: a FRESH-BOOT reference reading (the FM-excursion state survives every
                 re-entry and rail cycle and clears only on a reboot, so it needs a before/after read of the same radio).
@@ -24,14 +29,14 @@ Args: who=tx|rx  cmd="<console command>[ ; <next> ...]"  secs=60 (read window)  
                 refused, so one hopping and one not, or two plans, cannot pass it. Nothing is changed, so there is
                 nothing to restore.
 """
-import os, sys
+import os, re, sys, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 RX_REQUIRED = False
 NO_PREFLIGHT = True          # reading a counter is not a measurement that needs the RF env qualified
 
-# A KEYING command through `con` gets the preflight's own guard (benchctl.fh_clear_home) on BOTH radios first, or is
+# A KEYING command through `con` gets the preflight's own guard (benchctl.fh_clear_home) on EVERY member first, or is
 # refused: after a flash the saved hop plan re-arms, so the TX hops (441275, 438700 kHz) against a receiver fixed on
 # 440000 and a "control" decodes 0.
 KEYING = ("dmr2 tx", "ptt", "rf keydown", "ctl send", "ctl ping", "pb advert", "aestx",
@@ -58,11 +63,21 @@ KEYING = ("dmr2 tx", "ptt", "rf keydown", "ctl send", "ctl ping", "pb advert", "
 READ_ONLY = ("ctl ping show",)   # a keying prefix whose subcommand only READS
 
 
+WAIT_RE = re.compile(r"^@wait\s+(\d+)$")
+WAIT_MAX_S = 600          # one host wait: a run is bounded (R-B4), whatever is asked
+
+
 def keys_pa(cmd):
     """True when a console command keys the PA (prefix match on whole words, so `ptt pwr` counts and `pttx` does not)."""
     c = " ".join(cmd.lower().split())
     if any(c == r or c.startswith(r + " ") for r in READ_ONLY): return False
     return any(c == k or c.startswith(k + " ") for k in KEYING)
+
+
+def keying_set(sid, members):
+    """Pure (--selftest): the radios a keying console command must find on one channel — the radio it runs on and EVERY
+    bench member, in order, each once (not only the tx/rx pair: a third member left hopping cannot hear the keyer)."""
+    return list(dict.fromkeys([sid] + list(members)))
 
 
 def fh_keep_ok(reads):
@@ -90,7 +105,14 @@ def run(ctx, args):
     if not cmd:
         ctx.log("con: nothing to send — pass cmd=\"<console command>\"")
         return 1
-    sid = BL.tx_id() if who == "tx" else BL.rx_id()
+    import _common as C
+    sid = C.by_tag(who)
+    if sid is None:
+        ctx.log("con: who=%r is not a bench radio — one of %s" % (who, " ".join(t for t, _ in B.bench_ids())))
+        return 1
+    # the radio, and every member a keying command meets: a member left hopping while the keyer sits on the bench channel
+    # hears nothing of it (2026-12-02 17:42Z: the third member, hopping its plan through the master's Radio Check: pings_rx=0)
+    near = keying_set(sid, C.members())
 
     # Several commands, one session: cmd="a ; b ; c" runs them in order back to back. A sequence that must happen
     # inside a firmware window cannot be split across runs: the menu closes after MENU_EXIT_MS (15 s) without a key,
@@ -99,6 +121,10 @@ def run(ctx, args):
     # command. Warning: `keys press GREEN` on a confirm-gated item ARMS it and a second GREEN RUNS it; some of those
     # transmit, so navigate on purpose.
     cmds = [c.strip() for c in cmd.split(" ; ") if c.strip()]
+    badat = [c for c in cmds if c.startswith("@") and not WAIT_RE.match(c)]
+    if badat:
+        ctx.log("  ⛔ con: %s — the only host step is `@wait N`; nothing was sent" % ", ".join("`%s`" % c for c in badat))
+        return 1
     if args.get("reboot", "0") == "1":
         import _common as C
         ctx.log("con: rebooting %s first (reboot=1)" % sid)
@@ -106,7 +132,7 @@ def run(ctx, args):
     ctx.log("con: %s <- %s  (read %ds, idle gap %ds)" % (sid, " ; ".join("`%s`" % c for c in cmds), secs, gap))
     if any(keys_pa(c) for c in cmds) and args.get("fh", "") == "keep":
         reads = {s_: (B.mon(s_, "hop", read_secs=10) or "", B.mon(s_, "plan", read_secs=10) or "")
-                 for s_ in (BL.tx_id(), BL.rx_id())}
+                 for s_ in near}
         ok, st = fh_keep_ok(reads)
         ctx.log("  con fh=keep: %s" % "  ".join("%s hop N=%s plan %s" % (k, v[0], v[1]) for k, v in sorted(st.items())))
         if not ok:
@@ -115,8 +141,9 @@ def run(ctx, args):
         ctx.log("  con fh=keep: both armed on one plan — keying on the stored hopping channel, nothing cleared")
     elif any(keys_pa(c) for c in cmds):
         from mon_client import Mon
-        for who_, s_ in (("tx", BL.tx_id()), ("rx", BL.rx_id())):
-            if not B.fh_clear_home(Mon(B.resolve(s_)), ctx.log, "con-key " + who_, s_):
+        tags = {s_: t_ for t_, s_ in B.bench_ids()}
+        for s_ in near:
+            if not B.fh_clear_home(Mon(B.port_wait(s_)), ctx.log, "con-key " + tags.get(s_, s_), s_):
                 ctx.log("  ⛔ con: refusing a KEYING command — FH would not clear on %s" % s_)
                 return 1
     path, out = capture(ctx, sid, cmds, secs, gap, "con_%s.txt" % who)
@@ -128,15 +155,23 @@ def run(ctx, args):
     return 0
 
 
-def capture(ctx, sid, cmds, secs, gap, name, _mon=None):
+def capture(ctx, sid, cmds, secs, gap, name, _mon=None, _sleep=None):
     """THE ONE long-reply capture: each command's WHOLE reply, headed `=== <cmd>` when there are several, written to
-    <run>/<name>. Returns (path, text). Used by `con` and by flash's boot-event check (one implementation, R-S5)."""
+    <run>/<name>. Returns (path, text). Used by `con` and by flash's boot-event check (one implementation, R-S5).
+    `@wait N` is a host wait (capped at WAIT_MAX_S): nothing reaches the radio."""
     if _mon is None:
         import benchctl as B
         _mon = B.mon
+    _sleep = _sleep or time.sleep
     out = ""
     for c in cmds:
-        r = _mon(sid, c, read_secs=secs, idle_gap=float(gap)) or ""
+        w = WAIT_RE.match(c)
+        if w:
+            n = min(int(w.group(1)), WAIT_MAX_S)
+            _sleep(n)
+            r = "(host wait %d s: nothing sent to the radio)\n" % n
+        else:
+            r = _mon(sid, c, read_secs=secs, idle_gap=float(gap)) or ""
         out += (("=== %s\n" % c) + r + ("" if r.endswith("\n") else "\n")) if len(cmds) > 1 else r
     path = ctx.artifact(name)
     with open(path, "w") as f:
@@ -157,6 +192,35 @@ def _selftest():
           "hw mode analog", "rf txs", "rf tape on", "hw apply rx", "hw applyx",   # the read-only neighbours
           "ctl echo", "ctl echo replies off", "ctl echo golf"]
     bad = [c for c in yes if not keys_pa(c)] + [c for c in no if keys_pa(c)]
+    # `@wait N`: a host wait inside one session — never sent to the radio, capped, not a keying command
+    sent, slept = [], []
+    class _Ctx:
+        def artifact(self, name):
+            import tempfile
+            return os.path.join(tempfile.gettempdir(), "con_selftest_%d_%s" % (os.getpid(), name))
+    _p, txt = capture(_Ctx(), "s1", ["ctl ping", "@wait 150", "ctl ping show", "@wait 9999"], 5, 2, "w.txt",
+                      _mon=lambda sid, c, **k: sent.append(c) or "ok\n", _sleep=slept.append)
+    try:
+        os.remove(_p)
+    except OSError:
+        pass
+    if sent != ["ctl ping", "ctl ping show"]:
+        bad.append("@wait reached the radio, or a command was lost (sent %s)" % sent)
+    if slept != [150, WAIT_MAX_S]:
+        bad.append("@wait did not wait as asked, capped at %d (slept %s)" % (WAIT_MAX_S, slept))
+    if "host wait 150 s" not in txt:
+        bad.append("the artifact does not record the host wait")
+    if keys_pa("@wait 150") or not WAIT_RE.match("@wait 150") or WAIT_RE.match("@wait") or WAIT_RE.match("@sleep 5"):
+        bad.append("@wait parsing: a wait is not a keying command; `@wait` alone and other @ steps do not match")
+    # the keying set is every member: a keying command on tx must clear the third member's hopping too (2026-12-02)
+    ks = keying_set("tx1", ["tx1", "rx2", "m3"])
+    if ks != ["tx1", "rx2", "m3"]:
+        bad.append("keying_set(tx) = %s: the third member is not cleared" % ks)
+    if keying_set("m3", ["tx1", "rx2", "m3"]) != ["m3", "tx1", "rx2"]:
+        bad.append("keying_set(m3) does not start with the radio and keep each member once")
+    pair_only = lambda sid, m: list(dict.fromkeys([sid] + list(m)[:2]))      # the old rule (R-C3): must differ
+    if pair_only("tx1", ["tx1", "rx2", "m3"]) == ks:
+        bad.append("the selftest cannot tell the pair-only rule from every member")
     # fh=keep: armed on one plan passes; one radio not hopping, two plans, an unread reply, a lone radio all refuse
     H = "hop RANGE N=3520 burst=on\n"; P = "plan: stored  digest=9f31c2aa77\n"
     for name, reads, want in (
@@ -171,6 +235,18 @@ def _selftest():
             ("one radio only",            {"a": (H, P)}, False)):
         if fh_keep_ok(reads)[0] is not want:
             bad.append("fh_keep_ok(%s) should be %s" % (name, want))
+    # who=: every bench radio by its tag; anything else refused (the rule it replaced read every other name as the rx radio)
+    ids = [("tx", "T"), ("rx", "R"), ("m2", "M")]
+    def who_ok(fn):
+        return fn("tx", ids) == "T" and fn("rx", ids) == "R" and fn("m2", ids) == "M" and fn("m3", ids) is None \
+            and fn("both", ids) is None and fn("", ids) is None
+    _here = os.path.dirname(os.path.abspath(__file__))       # the repository layout: bench/ and tools/ beside recipes/
+    sys.path[1:1] = [os.path.dirname(_here), os.path.join(os.path.dirname(os.path.dirname(_here)), "tools")]
+    import _common as C
+    if not who_ok(C.by_tag):
+        bad.append("_common.by_tag: tx/rx/m2 must name their radios and m3/both/'' be refused")
+    if who_ok(lambda w, i: "T" if w == "tx" else "R"):
+        bad.append("the who= check passes the old tx-else-rx rule — it proves nothing")
     print("con selftest:", "PASSED" if not bad else "FAILED %s" % bad)
     return 1 if bad else 0
 

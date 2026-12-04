@@ -44,6 +44,7 @@ static uint32_t xr(void){ uint32_t x=rng; x^=x<<13; x^=x>>17; x^=x<<5; return rn
 static const uint8_t SEED[32] = {
     0x11,0x22,0x33,0x44,0x55,0x66,0x77,0x88,0x99,0xaa,0xbb,0xcc,0xdd,0xee,0xff,0x01,
     0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f,0x10,0x20 };
+#define TALKER 0x2345ABu   /* the transmitter's DMR ID: the voice key's sender (synthetic) */
 #define SLOT  0x1234ull
 #define SFN   24
 #define SUBN  (SFN * AESFH_SUBFRAMES)
@@ -59,7 +60,7 @@ static uint32_t tx_burst[SUBN];
 static void build_over(void)
 {
     aesfh_voice_tx tx;
-    aesfh_voice_tx_start_v3(&tx, SEED, SLOT, IV0);
+    aesfh_voice_tx_start_v3(&tx, SEED, SLOT, IV0, TALKER);
     for (int i = 0; i < SUBN; i++) {
         tx_burst[i] = aesfh_bfh_burst(tx.v3_iv, tx.sub);   /* the TX's clock for THIS sub-frame */
         for (int j = 0; j < 9; j++) ct[i][j] = (uint8_t)xr();
@@ -72,7 +73,7 @@ static int t_clock(void)
 {
     int fail = 0;
     for (int off = 0; off < 3 * AESFH_SUBFRAMES; off += 7) {           /* cold (0) and mid-call joins */
-        aesfh_voice_rx rx; aesfh_voice_rx_start(&rx, SEED, SLOT);
+        aesfh_voice_rx rx; aesfh_voice_rx_start(&rx, SEED, SLOT); aesfh_voice_rx_set_sender(&rx, TALKER);
         int checked = 0, wrong = 0, chwrong = 0;
         for (int i = off; i < SUBN; i++) {
             uint32_t b;
@@ -151,7 +152,7 @@ static int t_schedule(void)
 static int run_conceal(int conceal_on, int arm_at, uint32_t arm_burst, int damage, int watch,
                        uint32_t *checked, uint32_t *hits)
 {
-    aesfh_voice_rx rx; aesfh_voice_rx_start(&rx, SEED, SLOT); rx.conceal_on = (uint8_t)conceal_on;
+    aesfh_voice_rx rx; aesfh_voice_rx_start(&rx, SEED, SLOT); aesfh_voice_rx_set_sender(&rx, TALKER); rx.conceal_on = (uint8_t)conceal_on;
     int st_watch = -9;
     for (int i = 0; i < SUBN; i++) {
         if (i == arm_at) aesfh_voice_rx_atrisk(&rx, arm_burst);
@@ -205,7 +206,7 @@ static int t_conceal(void)
 static int t_conceal_every1(void)
 {
     int fail = 0;
-    aesfh_voice_rx rx; aesfh_voice_rx_start(&rx, SEED, SLOT); rx.conceal_on = 1;
+    aesfh_voice_rx rx; aesfh_voice_rx_start(&rx, SEED, SLOT); aesfh_voice_rx_set_sender(&rx, TALKER); rx.conceal_on = 1;
     uint32_t damaged = 0, conceals = 0, first = 0xFFFFFFFFu, misaligned = 0;
     for (int i = 0; i + 2 < SUBN; i += 3) {
         if (i && tx_burst[i] == tx_burst[i - 1]) misaligned++;
@@ -243,7 +244,7 @@ static int t_conceal_every1(void)
 static uint8_t ng_a[NG_SUBN][9], ng_b[NG_BSUBN][9];
 static void ng_build(uint8_t (*out)[9], int n, uint32_t iv0)
 {
-    aesfh_voice_tx tx; aesfh_voice_tx_start_v3(&tx, SEED, SLOT, iv0);
+    aesfh_voice_tx tx; aesfh_voice_tx_start_v3(&tx, SEED, SLOT, iv0, TALKER);
     for (int i = 0; i < n; i++) { for (int j = 0; j < 9; j++) out[i][j] = (uint8_t)xr(); aesfh_voice_tx_subframe(&tx, out[i]); }
 }
 /* per 1000: a hopped burst's slot 0 / 1 / 2 nibble wrong, and a whole burst lost (all three) */
@@ -256,7 +257,7 @@ static void ng_damage(uint8_t f[9], unsigned slot, int whole, const ng_model *m)
 static ng_res ng_run(const ng_model *m, uint32_t seed)
 {
     ng_res r = {0, 0, 0, -1};
-    aesfh_voice_rx rx; aesfh_voice_rx_start(&rx, SEED, SLOT); rx.nib_guard_on = 1;
+    aesfh_voice_rx rx; aesfh_voice_rx_start(&rx, SEED, SLOT); aesfh_voice_rx_set_sender(&rx, TALKER); rx.nib_guard_on = 1;
     int whole = 0; uint8_t o[9]; rng = seed;
     for (int i = 0; i < NG_SUBN + NG_BSUBN; i++) {
         const int inb = i >= NG_SUBN; const unsigned slot = (unsigned)(i % 3);
@@ -313,7 +314,7 @@ static int t_skip(void)
     for (int g = 0; g < 3; g++) {
         int at = 6 * AESFH_SUBFRAMES + 9;                       /* burst-aligned, well after the lock */
         int lost = gaps[g] * (int)AESFH_BFH_SUBS_PER_BURST;
-        aesfh_voice_rx rx; aesfh_voice_rx_start(&rx, SEED, SLOT);
+        aesfh_voice_rx rx; aesfh_voice_rx_start(&rx, SEED, SLOT); aesfh_voice_rx_set_sender(&rx, TALKER);
         int wrong = 0, checked = 0;
         for (int i = 0; i < SUBN; i++) {
             if (i >= at && i < at + lost) continue;             /* these bursts never arrived */
@@ -326,7 +327,7 @@ static int t_skip(void)
         if (!checked || wrong) { printf("  FAIL skip gap=%d bursts: checked=%d wrong=%d\n", gaps[g], checked, wrong); fail = 1; }
     }
     /* unlocked: a no-op */
-    { aesfh_voice_rx rx; aesfh_voice_rx_start(&rx, SEED, SLOT);
+    { aesfh_voice_rx rx; aesfh_voice_rx_start(&rx, SEED, SLOT); aesfh_voice_rx_set_sender(&rx, TALKER);
       if (aesfh_voice_rx_skip(&rx, 9)) { printf("  FAIL skip on an unlocked receiver advanced it\n"); fail = 1; } }
     if (!fail) printf("  ok skip: gaps of 1/3/7 bursts skipped by the caller keep the RX burst clock on the TX's; unlocked = no-op\n");
     return fail;
@@ -343,13 +344,13 @@ static int t_rejoin(void)
     static const int LMS[3] = {0, 443, 700};          /* ms from the window opening to the first delivery */
     for (int t = 0; t < 6; t++) {
         rng = 0x51ED2700u + (uint32_t)t * 7919u;
-        aesfh_voice_tx tx; aesfh_voice_tx_start_v3(&tx, SEED, SLOT, IV0 + ((uint32_t)t << 12));   /* a new over each trial */
+        aesfh_voice_tx tx; aesfh_voice_tx_start_v3(&tx, SEED, SLOT, IV0 + ((uint32_t)t << 12), TALKER);   /* a new over each trial */
         for (int i = 0; i < RJ_SUBN; i++) {
             uint8_t f[9]; for (int j = 0; j < 9; j++) f[j] = (uint8_t)xr();
             memcpy(rj_plain[i], f, 9); aesfh_voice_tx_subframe(&tx, f); memcpy(rj_ct[i], f, 9);
         }
         for (int l = 0; l < 3; l++) {
-            aesfh_voice_rx rx; aesfh_voice_rx_start(&rx, SEED, SLOT);   /* lost the call after the head: unlocked, parked */
+            aesfh_voice_rx rx; aesfh_voice_rx_start(&rx, SEED, SLOT); aesfh_voice_rx_set_sender(&rx, TALKER);   /* lost the call after the head: unlocked, parked */
             int s0 = 1 * (int)AESFH_BFH_RV_EVERY * AESFH_SUBFRAMES;    /* the next rendezvous */
             int a = s0 + LMS[l] / 20, b = s0 + (int)AESFH_BFH_RV_LEN * AESFH_SUBFRAMES, ok = 0, wrong = 0;
             for (int i = a; i < b; i++) {

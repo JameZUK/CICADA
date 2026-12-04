@@ -12,12 +12,20 @@
 #define RADIOCHECK_H
 #include <stdint.h>
 #include "txpower.h"   /* the level count + order */
+/* One row per radio that answered — as many as the roster can name (AESFH_PB_MAX, control.h: a RAM limit, 8 B a row): the
+ * ramp stops when every present radio has answered, and Auto Power's weakest-peer rule reads every row. The name is the
+ * roster's, looked up when shown (png_name). */
+#ifndef PNG_FAULT_FOUR_ROWS            /* fault injection (R-C3): the rows of a net of two to four -> pingtshost FAILS */
+#define PNG_MAX_REPLY 32u
+#else
 #define PNG_MAX_REPLY 4u
+#endif
 #define PNG_NAME      10u
-typedef struct { uint16_t idx; uint16_t rtt_ms; int8_t we, they; uint8_t level; char name[PNG_NAME + 1u]; } png_reply_t;
+#define ECHO_MAX_ROW  4u               /* range-test rows (reports): RAM, 24 B each; a turn is ~11 s of airtime per radio */
+typedef struct { uint16_t idx; uint16_t rtt_ms; int8_t we, they; uint8_t level; } png_reply_t;
 enum { PNG_ST_NEVER = 0, PNG_ST_WAITING, PNG_ST_DONE, PNG_ST_FAILED };
 static png_reply_t g_png_rep[PNG_MAX_REPLY];
-static uint8_t     g_png_nrep;
+static uint8_t     g_png_nrep;       /* rows filled = the radios heard this check (each once, at its lowest level) */
 static uint8_t     g_png_state;
 static uint8_t     g_png_step;       /* the ramp step being tried: 0..4 (= the level under AUTO) */
 static uint8_t     g_png_lvl;        /* the level actually sent for that step (the data-burst power policy) */
@@ -37,7 +45,7 @@ static inline const char *png_lvl_ui(uint8_t lvl) { return PNG_LVL_UI[lvl < PWR_
 typedef struct { uint16_t idx; uint8_t status, frames, back, echoed; int8_t we, they; uint32_t rpt_tk;
                  char name[PNG_NAME + 1u]; } echo_row_t;
 enum { ECHO_ST_NEVER = 0, ECHO_ST_WAITING, ECHO_ST_DONE, ECHO_ST_FAILED };
-__attribute__((unused)) static echo_row_t g_echo_row[PNG_MAX_REPLY];
+__attribute__((unused)) static echo_row_t g_echo_row[ECHO_MAX_ROW];
 __attribute__((unused)) static uint8_t    g_echo_nrow, g_echo_state;
 __attribute__((unused)) static uint8_t    g_echo_flags, g_echo_expect;   /* what was asked (AESFH_ECHO_F_*), of how many radios */
 __attribute__((unused)) static uint16_t   g_echo_sent_sf;                /* voice sub-frames of the over the request followed */

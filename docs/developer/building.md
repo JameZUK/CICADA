@@ -14,9 +14,10 @@ change leaves the image byte-identical.
 |---|---|---|
 | `make`, `git` | every build | the build stamp is read from git |
 | host `gcc` 12 or newer (C11), with AddressSanitizer / UBSan and the C library headers | crypto-core and the host tests | GCC 12+ for `__FILE_NAME__`, which some host tests compile |
-| **`arm-none-eabi-gcc` 16 or newer**, with newlib's headers | the firmware | **required, not a preference:** the image fills 99.6 % of the 476 KB app region, and GCC 14 code is about 2.2 KB larger — built with Ubuntu 26.04's GCC 14.2 it overflows flash by 212 bytes and does not link. The release was built and bench-tested with GCC 16.2. The firmware includes `<stdint.h>`-style headers but links no C library |
+| **`arm-none-eabi-gcc` 16 or newer**, with newlib's headers | the firmware | **required:** the release was built and bench-tested with GCC 16.2, and the build refuses an older compiler. (Ubuntu 26.04's GCC 14.2 links the image too, with about 51 KB free, but its code is about 2.2 KB larger and has not been tested on a radio.) The firmware includes `<stdint.h>`-style headers but links no C library |
 | `python3` with `numpy` and `Pillow` | the gates and host tools | numpy for one signal-level test, Pillow for the font renderer; a few optional checks also need `scipy`, say so and are skipped when it is absent |
 | `zstd` | one host test reads a compressed test corpus | |
+| `cmp` and `diff` (`diffutils`) | the gates | not in a bare Arch Linux image; the build refuses to start without them (`hostcmdcheck`) |
 | `openocd` + an ST-Link | only for SWD flashing | optional — the USB bootloader needs nothing but a cable |
 
 Nothing else is required. crypto-core has no dependencies at all. On Arch Linux the whole list is one command — the
@@ -24,7 +25,7 @@ same one CI runs (`.github/workflows/build.yml`):
 
 ```sh
 sudo pacman -S --needed make gcc git arm-none-eabi-gcc arm-none-eabi-binutils arm-none-eabi-newlib \
-    python python-numpy python-pillow zstd
+    python python-numpy python-pillow zstd diffutils
 ```
 
 Where the distribution's `arm-none-eabi-gcc` is older than 16 (Debian and Ubuntu ship 14), build in a container
@@ -33,7 +34,7 @@ instead; from the top of the checkout:
 ```sh
 docker run --rm -v "$PWD":/src -w /src archlinux:latest sh -c \
   'pacman -Syu --noconfirm --needed make gcc git arm-none-eabi-gcc arm-none-eabi-binutils arm-none-eabi-newlib \
-     python python-numpy python-pillow zstd && git config --global --add safe.directory /src && \
+     python python-numpy python-pillow zstd diffutils && git config --global --add safe.directory /src && \
    make -C crypto-core && make -C firmware/monitor'
 ```
 
@@ -57,9 +58,9 @@ One build produces one image, `monitor.bin`, linked at the app base `0x08004000`
 AT-D878UVII Plus; the image tells them apart at run time (see [hardware.md](hardware.md)).
 
 Before the linker runs, `make` builds every order-only prerequisite of `monitor.elf`: static gates, host test
-programs and self-checks — roughly 160 of them. After the link, four more check the finished image (no
+programs and self-checks — roughly 160 of them. After the link, five more check the finished image (no
 floating-point instructions where none are allowed, the declared TX/RX path census, RAM-resident functions, the
-real-time code placement). If any of them fails, there is no image. What the gates are and how each is proven is in
+real-time code placement, the compressed console text). If any of them fails, there is no image. What the gates are and how each is proven is in
 [testing-and-gates.md](testing-and-gates.md).
 
 A few stock-conformance gates compare the firmware's tables with a stock D878 firmware image, which is not part of
@@ -71,8 +72,29 @@ The last lines of a successful build print the image size and the flash headroom
 flash: <size> / 487424 B = <n>%   free <bytes> B
 ```
 
-The app region is 476 KB (`0x08004000`–`0x0807B000`). The image is close to that limit; watch the headroom line after
-any change that adds code or strings.
+The app region is 476 KB (`0x08004000`–`0x0807B000`). Watch the headroom line after any change that adds code or
+strings.
+
+### The console text is stored compressed
+
+About 112 KB of the source's string literals are console text printed through `puts_()`. The image does not hold them
+as written: `main.c` is first preprocessed (`gcc -E -DMON_ZTEXT`, into `firmware/monitor/.ztext/main.i`), then
+`tools/ztext.py` rewrites every `puts_("...")` whose argument is a string literal, or a `?:` choosing between
+literals, into `puts_z(<offset>)`, and prepends a dictionary-coded copy of the text (about 58 KB) and its symbol table
+(10 KB); the image is compiled from that file, `.ztext/main.z.i`. `src/platform/ztext.h` is the decoder: it prints
+the same bytes, one character at a time, as the literal it replaced. The source keeps plain literals, so grepping for
+a message finds it, and every gate that reads literals from the source is unaffected. In all the image is about 49 KB
+smaller.
+
+`ztextcheck` runs after every link and proves the output is unchanged: every rewritten call is decoded on the host
+by the firmware's own decoder and compared with its literal as the host compiler reads it, every string is decoded
+out of the image's tables by a second, independent decoder, and `main.c` compiled through its unmodified preprocessed
+text must give the same image, byte for byte, as `main.c` compiled directly. Its self-test plants a decoder fault, a
+wrong code, a wrong expected literal and a changed image byte, and each must fail. Tools that look for a message in
+the binary use `python3 tools/ztext.py has <elf> <bin> '<text>'` (or `dump <elf>` to list every string), because
+the message is no longer there as plain bytes. Building the table takes about 12 seconds; a rebuild whose strings did
+not change reuses it from `.ztext/main.zt.json` (the build stamp prints through a pointer, so it is not part of the
+table and a new commit does not invalidate it).
 
 ### Seeing every failure at once
 

@@ -24,15 +24,17 @@ There are two kinds, chosen per channel with **Channel > Hopping**:
 
 Hopping is DMR only; on an FM channel the row is hidden and the channel does not hop.
 
-For two radios to hop together, all of these must match:
+For radios to hop together, all of these must match on every radio of the net:
 
-- they are **paired** with each other ([pairing](pairing.md));
+- they are in the **same net**: paired, or joined by the master's invitation ([pairing](pairing.md));
 - they are on the **same channel**: the same frequency **and** the same colour code, because both feed the hop sequence;
-- that channel has the **same hop plan** on both, which you check with its **Plan ID**;
-- the channel's **Hopping** setting is the same on both;
+- that channel has the **same hop plan** on all of them, which you check with its **Plan ID**;
+- the channel's **Hopping** setting is the same on all of them (a radio hopping slowly cannot follow one that hops on
+  every burst);
 - their **clocks agree**, which **Time Sync** keeps true ([time sync](time-sync.md)).
 
-Get any of them wrong and the two radios simply never meet. That looks exactly like two radios out of range.
+Get any of them wrong and the radios simply never meet, or lose the call at its first hop. That looks exactly like
+radios out of range.
 
 ## Hop plans
 
@@ -86,7 +88,8 @@ differ, the radios hop different channels and will not hear each other. This che
 
 **Hopping > Plan Master** shows this radio's role (`MASTER` or `SLAVE`) and the mastership **term**, a number that rises
 at every handover; a higher term always wins. If the master is lost or broken, **Take Master** on another radio seizes the
-role with a higher term, and a returning old master steps down. Take Master is refused while a pairing is in progress.
+role with a higher term, and a returning old master steps down. A radio steps down as soon as it hears a master with a
+higher term, and stays down after a reboot. Take Master is refused while a pairing is in progress.
 
 ## Two-band plans
 

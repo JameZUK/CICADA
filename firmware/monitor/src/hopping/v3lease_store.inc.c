@@ -56,7 +56,9 @@ static uint32_t g_v3l_fail = 0;              /* takes/role writes whose lease di
 
 /* Boot: resume above every over a previous boot may have used, and restore the role. Flash READ only —
  * no device, no wait (R-B8). */
-/* This radio's control-plane index = its v3 role. With one fixed index every radio would send as the same sender: one
+/* This radio's control-plane index = its net identity's member index (net_ident.inc.c nid_my_idx), which in a net of
+ * two is its v3 role; while the live role is not the identity's (a test key, an unconfirmed pairing), the role. With one
+ * fixed index every radio would send as the same sender: one
  * shared replay slot per type, identical pseudonyms, the same CTR block for the same type in the same half-second
  * (keystream reuse in the encrypted control types), and a selective call from the peer refused as its own loopback
  * (call_fsm). The role is already unique per pair (initiator 0 / joiner 1), assigned by pairing and stored with the key,
@@ -65,7 +67,8 @@ static uint32_t g_v3l_fail = 0;              /* takes/role writes whose lease di
  * (`hop seed`, `dmr2 role <same>`) must not end a call with a false "identity changed".
  * Under the call FSM's lock: a role write on the console between a t_service re-init's call_fsm_init (old idx) and its
  * g_call_ready = 1 would have its clear overwritten, and the FSM would keep the stale index. */
-static void v3lease_idx_sync(void){ k_mutex_lock(&g_call_mx); uint16_t n = (uint16_t)(g_v3ctr.role & 1u); if(n != g_my_idx){ g_my_idx = n; g_call_ready = 0; } k_mutex_unlock(&g_call_mx); }
+static uint16_t nid_my_idx(uint16_t role);   /* net_ident.inc.c (later): the net identity's index, while it is the role */
+static void v3lease_idx_sync(void){ k_mutex_lock(&g_call_mx); uint16_t n = nid_my_idx((uint16_t)(g_v3ctr.role & 1u)); if(n != g_my_idx){ g_my_idx = n; g_call_ready = 0; } k_mutex_unlock(&g_call_mx); }
 static void v3lease_load(void){
     aesfh_overctr_boot(&g_v3ctr, &g_v3l_io);
     v3lease_idx_sync();
@@ -104,7 +107,7 @@ static int v3lease_ready(void){
     return 0;
 }
 /* A failed role write un-assigns the role in RAM — at the primitive, so every caller is covered (boot reconcile,
- * pairing assign + undo, `pair fin`/`pair x`, `dmr2 role`, `hop seed`). aesfh_overctr_put_role changes c->role only on
+ * pairing assign + undo, `pair fin`, `dmr2 role`, `hop seed`). aesfh_overctr_put_role changes c->role only on
  * success, so a failed write would leave the previous role "assigned" beside a key it was never assigned with — possibly
  * the peer's own role: both radios would then draw the same IV_0 half and send as the same idx, a two-time pad that the
  * pre-key check passes. Un-assigned, encrypted TX and encrypted control are refused until a role is set again. */

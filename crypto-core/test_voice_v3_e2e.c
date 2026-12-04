@@ -33,6 +33,7 @@ static void seed_rng(uint32_t s){ rng = s ? s : 1u; }
 static const uint8_t SEED[32] = {
     0x11,0x22,0x33,0x44,0x55,0x66,0x77,0x88,0x99,0xaa,0xbb,0xcc,0xdd,0xee,0xff,0x01,
     0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f,0x10,0x20 };
+#define TALKER 0x2345ABu   /* the transmitter's DMR ID: the voice key's sender (synthetic) */
 static const uint8_t WRONG_SEED[32] = {
     0xde,0xad,0xbe,0xef,0x55,0x66,0x77,0x88,0x99,0xaa,0xbb,0xcc,0xdd,0xee,0xff,0x01,
     0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f,0x10,0x20 };
@@ -52,7 +53,7 @@ static int info49_eq(const uint8_t *a, const uint8_t *b)
 static void build_over(uint32_t iv0, uint8_t plain[][9], uint8_t ct[][9])
 {
     aesfh_voice_tx tx;
-    aesfh_voice_tx_start_v3(&tx, SEED, SLOT, iv0);
+    aesfh_voice_tx_start_v3(&tx, SEED, SLOT, iv0, TALKER);
     for (int i=0;i<SUBN;i++){
         uint8_t f[9];
         for (int j=0;j<9;j++) f[j]=(uint8_t)xr();
@@ -101,7 +102,7 @@ static int t_clean(void)
 
     /* cold from sub 0 */
     {
-        aesfh_voice_rx rx; aesfh_voice_rx_start(&rx, SEED, SLOT);
+        aesfh_voice_rx rx; aesfh_voice_rx_start(&rx, SEED, SLOT); aesfh_voice_rx_set_sender(&rx, TALKER);
         int wrong=0, ok=0;
         for (int i=0;i<SUBN;i++){ uint8_t f[9]; memcpy(f,ct[i],9);
             if (aesfh_voice_rx_subframe(&rx,f)==AESFH_RX_OK){ ok++; if(!info49_eq(f,plain[i])) wrong++; } }
@@ -113,7 +114,7 @@ static int t_clean(void)
     {
         int joins=0, acq=0, wrongtot=0;
         for (int off=7; off<SUBN-6*AESFH_SUBFRAMES; off += 37){
-            aesfh_voice_rx rx; aesfh_voice_rx_start(&rx, SEED, SLOT);
+            aesfh_voice_rx rx; aesfh_voice_rx_start(&rx, SEED, SLOT); aesfh_voice_rx_set_sender(&rx, TALKER);
             int ok=0, wrong=0;
             for (int i=off;i<SUBN;i++){ uint8_t f[9]; memcpy(f,ct[i],9);
                 if (aesfh_voice_rx_subframe(&rx,f)==AESFH_RX_OK){ ok++; if(!info49_eq(f,plain[i])) wrong++; } }
@@ -134,7 +135,7 @@ static int t_freewheel(void)
     /* leave superframes 0..2 clean so it locks, then wreck every 3rd window (a periodic burst). */
     for (int s=4;s<SFN;s+=3) wreck_window(ct, s);
 
-    aesfh_voice_rx rx; aesfh_voice_rx_start(&rx, SEED, SLOT);
+    aesfh_voice_rx rx; aesfh_voice_rx_start(&rx, SEED, SLOT); aesfh_voice_rx_set_sender(&rx, TALKER);
     int ok=0, wrong=0;
     for (int i=0;i<SUBN;i++){ uint8_t f[9]; memcpy(f,ct[i],9);
         if (aesfh_voice_rx_subframe(&rx,f)==AESFH_RX_OK){ ok++; if(!info49_eq(f,plain[i])) wrong++; } }
@@ -151,7 +152,7 @@ static int t_freewheel(void)
  * (relative to join) of the first correct decrypt, or -1 if none within `cap` superframes. */
 static int time_to_decrypt(const uint8_t plain[][9], const uint8_t ct[][9], int off, int cap)
 {
-    aesfh_voice_rx rx; aesfh_voice_rx_start(&rx, SEED, SLOT);
+    aesfh_voice_rx rx; aesfh_voice_rx_start(&rx, SEED, SLOT); aesfh_voice_rx_set_sender(&rx, TALKER);
     int last = off + cap*AESFH_SUBFRAMES; if (last>SUBN) last=SUBN;
     for (int i=off;i<last;i++){ uint8_t f[9]; memcpy(f,ct[i],9);
         if (aesfh_voice_rx_subframe(&rx,f)==AESFH_RX_OK && info49_eq(f,plain[i]))
@@ -202,7 +203,7 @@ static int t_wrongseed(void)
     uint8_t plain[SUBN][9], ct[SUBN][9];
     seed_rng(0xC0FFEE04u);
     build_over(0x0BADF00Du, plain, ct);
-    aesfh_voice_rx rx; aesfh_voice_rx_start(&rx, WRONG_SEED, SLOT);
+    aesfh_voice_rx rx; aesfh_voice_rx_start(&rx, WRONG_SEED, SLOT); aesfh_voice_rx_set_sender(&rx, TALKER);
     int ok=0, correct=0;
     for (int i=0;i<SUBN;i++){ uint8_t f[9]; memcpy(f,ct[i],9);
         if (aesfh_voice_rx_subframe(&rx,f)==AESFH_RX_OK){ ok++; if(info49_eq(f,plain[i])) correct++; } }
@@ -216,7 +217,7 @@ static int t_wrongseed(void)
 /* ---- test 5: pure noise never locks (the 2-of-2 rejects Golay false positives) -------------------- */
 static int t_noise(void)
 {
-    aesfh_voice_rx rx; aesfh_voice_rx_start(&rx, SEED, SLOT);
+    aesfh_voice_rx rx; aesfh_voice_rx_start(&rx, SEED, SLOT); aesfh_voice_rx_set_sender(&rx, TALKER);
     seed_rng(0xC0FFEE05u);
     const int N = 20000;
     for (int i=0;i<N;i++){ uint8_t f[9]; for(int j=0;j<9;j++) f[j]=(uint8_t)xr(); aesfh_voice_rx_subframe(&rx,f); }
@@ -237,7 +238,7 @@ static int t_noise(void)
 static void run_anchor(int skip, int anchor_at, uint32_t anchor_iv, const uint8_t plain[][9], const uint8_t ct[][9],
                        int *ok, int *wrong, aesfh_voice_rx *out)
 {
-    aesfh_voice_rx rx; aesfh_voice_rx_start(&rx, SEED, SLOT);
+    aesfh_voice_rx rx; aesfh_voice_rx_start(&rx, SEED, SLOT); aesfh_voice_rx_set_sender(&rx, TALKER);
     *ok=*wrong=0;
     for (int i=skip;i<SUBN;i++){
         if (i-skip==anchor_at) aesfh_voice_rx_pi_anchor(&rx, anchor_iv);

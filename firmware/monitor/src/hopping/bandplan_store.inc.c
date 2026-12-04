@@ -24,9 +24,12 @@
 /* fwd: bandplan_wire.inc.c, same TU, included later — the `plan advert|push` commands below drive
  * it, and it drives bp_serialise()/bp_version() from here. Functions only, per the amalgamation. */
 static int  bpw_advert(void);
-static int  bpw_push(void);
+static int  bpw_net_request(void);           /* `plan push` = the Hop Plan page's Send to Net: one request, one sender */
 static void bpw_report(void);
 static void bpw_grant_arm(uint16_t to_id);   /* arm a CFG_GRANT; bpw_service sends it */
+static void nreg_force_skip(void);           /* net_reg.inc.c (later): a takeover skips what the old master may have granted */
+static void nreg_show(void);                 /* net_reg.inc.c: `plan net` */
+static void nreg_bcast_soon(uint32_t delay_ms, uint8_t tries);
 
 static ms_state g_ms;
 static uint32_t bp_version(void){ return ms_version(g_bp_term, g_bp_seq); }   /* the selected channel's plan */
@@ -113,6 +116,14 @@ static int bandplan_save(void)
 static int      bp_is_master(void)  { return g_ms.is_master ? 1 : 0; }
 static uint16_t bp_master_idx(void) { return g_ms.master_id; }          /* 0xFFFF = no master known */
 
+/* The plan a join hands over (pair_wire.inc.c): 0 = no plan (nothing to hand over), 1 = a plan with a version, -1 = a plan
+ * whose version is 0.0 — never issued, so the joiner, which adopts only a plan newer than none, would refuse it. */
+static int bp_plan_ready(void)
+{
+    if (!bp_total()) return 0;
+    return bp_version() ? 1 : -1;
+}
+
 static int bp_force_master(void)
 {
     if (ms_force(&g_ms) != MS_BECAME_MASTER) return 0;
@@ -123,6 +134,10 @@ static int bp_force_master(void)
      * refuse it — the anti-rollback inverted by the very act that was supposed to hand over
      * authority. Resetting here keeps "any newer term beats any older one" true unconditionally. */
     g_bp_seq = 0u;
+    /* The member registry travels with mastership, but a seizure cannot ask the old master what it granted since this
+     * radio last heard its registry: the indices it may have handed out are skipped, stored before this radio can grant
+     * any (net_reg.inc.c). Also on a pairing's own seizure (bpw_pair_master_push), where it skips in the net being left. */
+    nreg_force_skip();
     return 1;
 }
 
@@ -232,7 +247,7 @@ static void plan_show(void)
     puts_(" rejected="); putdec(g_bps_rejected);
     puts_(" savefail="); putdec(g_bps_savefail);      /* a save whose read-back did not match */
     puts_("  store=nand\n");
-    puts_("  plan show|load|add <base_kHz> <step_Hz> <count>|on <i>|off <i>|del <i>|clear|save\n");
+    puts_("  plan show|load|add <base_kHz> <step_Hz> <count>|on <i>|off <i>|del <i>|clear|save|net [send]\n");
 }
 
 #include "plan_edit.inc.c"   /* plan_edit() + plan_save_bumped(): the console's and the Hop Plan page's one edit and save */
@@ -288,6 +303,12 @@ static void cmd_plan(int argc, char *argv[])
     }
     /* ---- mastership: the console surface (the menu's Take Master is bp_force_master; the over-the-air grant is
      * bandplan_wire's). It also lets the bench exercise the FSM directly. */
+    /* `plan net` — the net's member registry (net_reg.inc.c): who holds which index, the next one, whether this radio may
+     * invite; `plan net send` sends it to the net now (KEYS THE PA, from bpw_service) */
+    if(streq(s, "net")){
+        if(argc > 2 && streq(argv[2], "send")){ nreg_bcast_soon(0u, 1u); puts_("net: the registry goes to the net on the next quiet pass (KEYS THE PA)\n"); }
+        nreg_show(); return;
+    }
     if(streq(s, "master")){
         puts_("id="); putdec(g_ms.self_id);
         puts_("  term="); putdec(g_ms.term);
@@ -346,9 +367,13 @@ static void cmd_plan(int argc, char *argv[])
         return;
     }
     if(streq(s, "push")){
-        if(!bpw_push()){ puts_("push FAILED (no seed, or the burst path refused)\n"); return; }
-        puts_("plan pushed as chunks. The peer applies it only if the version is NEWER than its own\n"
-              "  and the digest verifies — a stale or tampered plan is refused, not merged.\n");
+        /* The Hop Plan page's Send to Net, not a second sender (R-U1). A peer takes chunks only for the version an advert
+         * announced, so chunks sent alone were authenticated and dropped by every peer (bench, 2026-12-03: 5 whole chunks
+         * heard by two members, none applied). bpw_service sends the advert, then the chunks, inside the keying bracket. */
+        if(!bpw_net_request()){ puts_("push REFUSED: no seed (pair first)\n"); return; }
+        puts_("plan send requested: the advert, then the chunks, to the net (as Send to Net). The screen says PLAN SENT\n"
+              "  or PLAN: SEND FAILED; `plan` counts adv tx and chunk tx. A peer applies it only if the version is NEWER\n"
+              "  than its own and the digest verifies — a stale or tampered plan is refused, not merged.\n");
         return;
     }
     if(streq(s, "save")){

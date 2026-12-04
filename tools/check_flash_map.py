@@ -347,6 +347,48 @@ def main():
         if fc.get("FONT_SECT") != SECT:
             errs.append("font.inc.c FONT_SECT must be the bank-1 sector (0x1000): a 2 KB step erases each sector twice")
 
+    # ---- 12: THE V3 IV LEASE SURVIVES `cfg wipe`. The lease (v3lease_store.inc.c, internal flash) is one monotonic over
+    # counter for the life of the flash, across keys and roles. A wiped member joins its net again under a NEW DMR ID (the
+    # registry never admits a known one, net_reg.inc.c), and the lease is the second, independent guarantee that no
+    # radio ever draws the same IV twice: the wipe must not reach it. So radio_cfg_wipe, and every function it calls, may
+    # not name the lease (its pages, its state, its writers).
+    LEASE = re.compile(r"\b(?:v3l_\w+|V3L_\w+|g_v3ctr|aesfh_overctr_\w+|v3lease_\w+)\b")
+    def fn_body(src, name):
+        m = re.search(r"static\s+[\w\s\*]*?\b" + name + r"\s*\([^;{]*\)\s*\{", src)
+        if not m:
+            return None
+        i = m.end() - 1; depth = 0
+        for j in range(i, len(src)):
+            if src[j] == "{": depth += 1
+            elif src[j] == "}":
+                depth -= 1
+                if depth == 0: return src[i:j + 1]
+        return None
+    allsrc = ""
+    for fn in ("radio_cfg.inc.c", "net_ident.inc.c", "bandplan_chan.inc.c", "settings_store.inc.c", "channels.inc.c",
+               "flash.inc.c", "v3lease_store.inc.c"):
+        if os.path.exists(fwsrc.path(fn)):
+            allsrc += re.sub(r"/\*.*?\*/", " ", open(fwsrc.path(fn), errors="ignore").read(), flags=re.S) + "\n"
+    wipe = fn_body(allsrc, "radio_cfg_wipe")
+    if wipe is None:
+        errs.append("could not find radio_cfg_wipe() to prove `cfg wipe` leaves the v3 IV lease alone")
+    else:
+        bodies = [("radio_cfg_wipe", wipe)]
+        for callee in sorted(set(re.findall(r"\b(\w+)\s*\(", wipe)) - {"radio_cfg_wipe"}):
+            b = fn_body(allsrc, callee)
+            if b is None:   # fail closed: a callee this check cannot read is one it cannot clear
+                errs.append("`cfg wipe` calls %s(), which the lease check cannot find — add its file to rule 12" % callee)
+            else:
+                bodies.append((callee, b))
+        if len(bodies) < 5:
+            errs.append("radio_cfg_wipe reaches only %d function(s) the lease check could read — the parse is broken, not the wipe"
+                        % len(bodies))
+        for name, b in bodies:
+            hit = LEASE.search(b)
+            if hit:
+                errs.append("`cfg wipe` reaches the v3 IV lease (%s names %s): a wiped radio could draw an IV it drew before "
+                            "under the same key — the lease must survive the wipe" % (name, hit.group(0)))
+
     if errs:
         print("check_flash_map FAILED:")
         for e in errs:
@@ -365,6 +407,13 @@ def selftest():
     """Fault injection via the shared gateproof harness — the three ways a page kills live code."""
     import gateproof
     return gateproof.prove(__file__, [
+        # the v3 IV lease survives `cfg wipe` (rule 12): the wipe, or a function it calls, touching the lease must fail
+        ("`cfg wipe` resets the v3 IV lease's role", "radio_cfg.inc.c",
+         "    ok &= nid_wipe();\n", "    ok &= nid_wipe();\n    ok &= v3lease_put_role(0u);\n"),
+        ("the identity's wipe re-boots the lease log", "net_ident.inc.c",
+         "static int nid_wipe(void){ g_nid.valid = 0; g_nid_join.set = 0u; return nvs_del(NID_OBJ); }",
+         "static int nid_wipe(void){ g_nid.valid = 0; g_nid_join.set = 0u; aesfh_overctr_boot(&g_v3ctr, &g_v3l_io); "
+         "return nvs_del(NID_OBJ); }"),
         ("`flwr` (a console write of any internal page) comes back", "mcuflash.inc.c",
          "/* Program n words with NO erase", "static void cmd_flwr(char *argv[]){ (void)argv; }\n/* Program n words with NO erase"),
         # the v3 lease is the live page these anchors move

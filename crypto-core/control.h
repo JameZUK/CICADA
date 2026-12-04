@@ -40,6 +40,7 @@ enum {
     AESFH_CT_CFG_ADVERT   = 0x10,   /* config version + digest advertisement    */
     AESFH_CT_CFG_GRANT    = 0x11,   /* mastership grant to a named successor: to_id|new_term (grant/reclaim handover) */
     AESFH_CT_CFG_CHUNK    = 0x12,   /* one config blob fragment                 */
+    AESFH_CT_CFG_REG      = 0x13,   /* a page of the net's member registry (registry.h encoding, <= 11 members) */
     AESFH_CT_PWRCTL       = 0x20,   /* rssi report + requested power delta      */
     AESFH_CT_TIMEREQ      = 0x40,   /* time request:  pseudonym | nonce         */
     AESFH_CT_TIMERESP     = 0x41    /* time reply:    pseudonym | echo | clock  */
@@ -94,9 +95,17 @@ int aesfh_ctrl_counter_fresh(uint32_t counter, uint32_t clock_s, uint32_t window
 void aesfh_pseudonym(uint8_t id[AESFH_ID_LEN], const uint8_t root[32],
                      uint16_t radio_index, uint32_t epoch);
 /* Resolve a heard pseudonym -> radio_index by scanning [0,nmax) over epoch±guard.
- * Returns the index, or -1 if unrecognized (not one of ours). */
+ * Returns the index, or -1 if unrecognized (not one of ours). Costs up to nmax x (2 guard + 1) HMACs: the message
+ * checks below do not use it (see aesfh_pseudonym_of). */
 int  aesfh_pseudonym_resolve(const uint8_t id[AESFH_ID_LEN], const uint8_t root[32],
                              uint16_t nmax, uint32_t epoch, int guard);
+/* Is `id` the pseudonym of index `idx` in an epoch within epoch±guard? Returns idx, or -1 (also when idx >= nmax).
+ * Every *_check below calls it with the index the message's authenticated header names: the sender is that index, and
+ * the pseudonym must agree with it. The cost is 2 guard + 1 HMACs per message whatever the size of the net (a scan of
+ * the index space would be nmax x (2 guard + 1): 196,602 at 65,534 indices). `nmax` is one past the highest index the
+ * caller accepts; a net's indices are 0..AESFH_REG_IDX_END-1 (registry.h). */
+int  aesfh_pseudonym_of(const uint8_t id[AESFH_ID_LEN], const uint8_t root[32], uint16_t idx,
+                        uint16_t nmax, uint32_t epoch, int guard);
 
 /* Presence beacon  : payload = pseudonym(8) | nonce(4 LE).            */
 size_t aesfh_presence_beacon(uint8_t *out, const uint8_t root[32], uint16_t radio_index,
@@ -305,10 +314,28 @@ int    aesfh_name_open(const uint8_t *msg, size_t mlen, const uint8_t root[32],
                        uint16_t *idx_out, uint32_t *dmr_id_out,
                        char *name_out, uint8_t *len_out, uint32_t *high_water);
 
-typedef struct { uint16_t idx; uint8_t present, named; int16_t rssi; uint32_t last_heard;
+/* heard_h: the UTC hour this radio last heard the peer (aesfh_pb_hour; 0 = never, or no clock). It sits in what was the
+ * padding after rssi, so the entry stays 32 B. last_heard is the elapsed measure (presence); heard_h is a wall-clock one
+ * that a reboot keeps (the firmware stores it), for "heard within the last day" (aesfh_pb_expected). */
+typedef struct { uint16_t idx; uint8_t present, named; int16_t rssi; uint16_t heard_h; uint32_t last_heard;
                  uint32_t dmr_id;            /* 0 = not learned yet */
                  char name[AESFH_PB_NAME]; } aesfh_pb_entry;
 typedef struct { aesfh_pb_entry e[AESFH_PB_MAX]; uint16_t n; } aesfh_pb_t;
+
+/* ---- who a Radio Check waits for (#116, operator 2026-12-02: "Keep ramping for unheard", "Store last-heard time") ----
+ * A check keeps stepping up power while a member it EXPECTS has not answered: one present now, or one heard within
+ * AESFH_PB_RECENT_H hours by the clock — so a member the radio has not heard since its own reboot, whose lowest-power
+ * PING arrived damaged, is tried again higher; and a member gone for more than a day (a retired index, a radio switched
+ * off) no longer drives every check to full power. The hour: UTC hours since 2026-01-01 (AESFH_PB_HOUR_EPOCH), in 16 bits,
+ * 0 = none. It wraps every 65,536 h (7.48 years): an age is the difference modulo 2^16, so a peer unheard for a whole
+ * multiple of that reads as recent — one extra ramp, nothing worse. */
+#define AESFH_PB_RECENT_H     24u
+#define AESFH_PB_HOUR_EPOCH   1767225600u   /* 2026-01-01T00:00:00Z */
+/* utc_s -> its hour (1..65535, never 0), or 0 for a time before the epoch (no clock). */
+uint16_t aesfh_pb_hour(uint32_t utc_s);
+/* 1 = a Radio Check expects this peer to answer: present, or heard_h within recent_h hours of now_h (now_h 0 = no clock:
+ * presence only). */
+int aesfh_pb_expected(const aesfh_pb_entry *e, uint16_t now_h, uint16_t recent_h);
 
 void aesfh_pb_init(aesfh_pb_t *pb);
 aesfh_pb_entry *aesfh_pb_find(aesfh_pb_t *pb, uint16_t idx);

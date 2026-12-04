@@ -112,6 +112,10 @@ tool to write it back.
 
 The arm is tied to this radio's processor and this NAND chip. It survives firmware updates.
 
+If the radio tried to save anything before it was armed (on its first start it saves its default channel list), the tool
+then restarts it once, so those settings are saved now, and checks that nothing is refused after the restart. A radio
+that was armed before anything tried to save is not restarted.
+
 ## 7. Optional: load the font tables
 
 The main screen and menus are drawn in a smooth typeface whose tables are loaded separately into the radio's flash. Without

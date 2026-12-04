@@ -177,16 +177,33 @@ static int pair_pend_answer(pair_pend *p, int confirm, int *owed)
 #define PAIR_MAGIC1   0x41u   /* 'A' */
 /* v2 = key confirmation. Every frame carries a 16-byte tag: the joiner's REPLY carries its proof that it derived the
  * key (pair_kc_tag 'B'), the CONFIRM carries the initiator's ('A'), the OFFER carries zeros (nothing is derived yet).
- * v1 radios and v2 radios do not pair — the version check refuses the other's frames, which the wizard reports as
- * "no radio answered" rather than as a wrong code. */
-#define PAIR_VER      2u
+ * v3 = joining an existing net. Two more bytes (ext, after the tag) and a flags byte that can say JOIN: an OFFER with
+ * PAIR_F_JOIN invites the joiner into the inviter's net, and the CONFIRM of a join carries the net's root and the
+ * joiner's member index wrapped under the exchange's key (aesfh_join_wrap: 34 bytes of ciphertext in elem + ext, its
+ * 16-byte SIV in tag). Both proofs bind both radios' DMR IDs (pair_wire.inc.c pair_kc_tag).
+ * Radios of different versions do not pair. A v3 radio recognises a v2 frame (pair_frame_old: magic, version 2, the v2
+ * length and checksum), refuses it and says so ("OLD VERSION"), so a mixed pairing fails with its reason instead of
+ * reading as "no radio answered". The frame stays seven confirmed data blocks (pair_wire.inc.c asserts it), so v3 costs
+ * no airtime. */
+#define PAIR_VER      3u
 #define PAIR_KIND_OFFER   0x01u
 #define PAIR_KIND_REPLY   0x02u
-#define PAIR_KIND_CONFIRM 0x03u   /* initiator -> joiner: its proof; role byte bit0 = a hop plan follows */
+#define PAIR_KIND_CONFIRM 0x03u   /* initiator -> joiner: its proof (or the join wrap); flags below */
+/* The flags byte (the frame's "role" byte). OFFER and REPLY: PAIR_F_JOIN. CONFIRM: PAIR_CF_PLAN (a hop plan follows),
+ * PAIR_CF_JOIN (elem + ext + tag are the join wrap), PAIR_CF_REFUSED (the initiator refused this joiner; ext[0] says
+ * why, the tag is the initiator's proof over it). */
+#define PAIR_F_JOIN      0x02u
+#define PAIR_CF_PLAN     0x01u
+#define PAIR_CF_JOIN     0x02u
+#define PAIR_CF_REFUSED  0x04u
 #define PAIR_ELEM_LEN 32u
 #define PAIR_TAG_LEN  16u
+#define PAIR_EXT_LEN  2u
 #define PAIR_SUM_LEN  4u
-#define PAIR_FRAME_LEN (2u + 1u + 1u + 4u + 1u + PAIR_ELEM_LEN + PAIR_TAG_LEN + PAIR_SUM_LEN)   /* = 61 */
+#define PAIR_FRAME_LEN (2u + 1u + 1u + 4u + 1u + PAIR_ELEM_LEN + PAIR_TAG_LEN + PAIR_EXT_LEN + PAIR_SUM_LEN)   /* = 63 */
+#define PAIR_V2_FRAME_LEN (PAIR_FRAME_LEN - PAIR_EXT_LEN)                                             /* = 61 */
+_Static_assert(PAIR_ELEM_LEN + PAIR_EXT_LEN == 34u && PAIR_TAG_LEN == 16u,
+               "the join wrap (34 bytes of ciphertext + a 16-byte SIV, crypto-core kex.h) fills elem + ext + tag");
 
 static void pair_sum(uint8_t out[PAIR_SUM_LEN], const uint8_t *f, uint32_t n)
 {
@@ -194,9 +211,9 @@ static void pair_sum(uint8_t out[PAIR_SUM_LEN], const uint8_t *f, uint32_t n)
     for (unsigned i = 0; i < PAIR_SUM_LEN; i++) out[i] = h[i];
 }
 
-/* Build a frame into `out` (>= PAIR_FRAME_LEN). Returns the length. */
-static uint32_t pair_frame_build(uint8_t *out, uint8_t kind, uint32_t session,
-                                 uint8_t role, const uint8_t elem[PAIR_ELEM_LEN], const uint8_t *tag)
+/* Build a frame into `out` (>= PAIR_FRAME_LEN). tag / ext 0 = zeros. Returns the length. */
+static uint32_t pair_frame_build_x(uint8_t *out, uint8_t kind, uint32_t session, uint8_t role,
+                                   const uint8_t elem[PAIR_ELEM_LEN], const uint8_t *tag, const uint8_t *ext)
 {
     uint32_t i = 0;
     out[i++] = PAIR_MAGIC0; out[i++] = PAIR_MAGIC1; out[i++] = PAIR_VER; out[i++] = kind;
@@ -205,15 +222,19 @@ static uint32_t pair_frame_build(uint8_t *out, uint8_t kind, uint32_t session,
     out[i++] = role;
     for (unsigned k = 0; k < PAIR_ELEM_LEN; k++) out[i++] = elem[k];
     for (unsigned k = 0; k < PAIR_TAG_LEN; k++)  out[i++] = tag ? tag[k] : 0u;   /* OFFER: zeros */
+    for (unsigned k = 0; k < PAIR_EXT_LEN; k++)  out[i++] = ext ? ext[k] : 0u;
     pair_sum(out + i, out, i); i += PAIR_SUM_LEN;
     return i;
 }
+static uint32_t pair_frame_build(uint8_t *out, uint8_t kind, uint32_t session,
+                                 uint8_t role, const uint8_t elem[PAIR_ELEM_LEN], const uint8_t *tag)
+{ return pair_frame_build_x(out, kind, session, role, elem, tag, 0); }
 
-/* Parse + integrity-check. Returns 1 only for a recognised frame that is intact; outputs are
+/* Parse + integrity-check. Returns 1 only for a recognised frame that is intact; outputs (each may be NULL) are
  * written only then, so a caller cannot act on half-validated fields. */
 static int pair_frame_parse(const uint8_t *in, uint32_t len, uint8_t *kind_out,
                             uint32_t *session_out, uint8_t *role_out, uint8_t elem_out[PAIR_ELEM_LEN],
-                            uint8_t *tag_out)
+                            uint8_t *tag_out, uint8_t *ext_out)
 {
     if (len != PAIR_FRAME_LEN)                      return 0;
     if (in[0] != PAIR_MAGIC0 || in[1] != PAIR_MAGIC1) return 0;
@@ -229,6 +250,20 @@ static int pair_frame_parse(const uint8_t *in, uint32_t len, uint8_t *kind_out,
     if (role_out)    *role_out = in[8];
     if (elem_out) for (unsigned k = 0; k < PAIR_ELEM_LEN; k++) elem_out[k] = in[9 + k];
     if (tag_out)  for (unsigned k = 0; k < PAIR_TAG_LEN; k++)  tag_out[k]  = in[9 + PAIR_ELEM_LEN + k];
+    if (ext_out)  for (unsigned k = 0; k < PAIR_EXT_LEN; k++)  ext_out[k]  = in[9 + PAIR_ELEM_LEN + PAIR_TAG_LEN + k];
+    return 1;
+}
+
+/* A v2 radio's frame: the magic, version 2, a known kind, and the v2 checksum over the v2 length. `len` is the delivered
+ * length (whole blocks): only its first PAIR_V2_FRAME_LEN bytes are read. 1 = it is one (refuse it, and say why). */
+static int pair_frame_old(const uint8_t *in, uint32_t len)
+{
+    uint8_t want[PAIR_SUM_LEN];
+    if (len < PAIR_V2_FRAME_LEN || in[0] != PAIR_MAGIC0 || in[1] != PAIR_MAGIC1 || in[2] != 2u) return 0;
+    if (in[3] != PAIR_KIND_OFFER && in[3] != PAIR_KIND_REPLY && in[3] != PAIR_KIND_CONFIRM) return 0;
+    pair_sum(want, in, PAIR_V2_FRAME_LEN - PAIR_SUM_LEN);
+    for (unsigned i = 0; i < PAIR_SUM_LEN; i++)
+        if (want[i] != in[PAIR_V2_FRAME_LEN - PAIR_SUM_LEN + i]) return 0;
     return 1;
 }
 

@@ -11,12 +11,17 @@
     "_comment": "friendly name -> USB serial: the ID_SERIAL_SHORT the monitor firmware enumerates with (8 lower-case hex digits; /dev/serial/by-id/..._<serial>-if00). A name is R- and four letters or digits, by convention the serial's last four. Tools resolve a radio by either.",
     "R-0001": "00000001",
     "R-0002": "00000002",
-    "R-0003": "00000003"
+    "R-0003": "00000003",
+    "R-0004": "00000004"
   },
+  "_comment_members": "members: the bench's monitor radios, in order, at least two. members[0] is the tx role and members[1] the rx role; the harness preflights every member and proves every member's PA off at every teardown, whether or not the run used it. Each entry names its radio (by serial or name) and may carry that radio's own: dmr_id (its DMR ID, 1..16776415: no two members share one or its low 16 bits, which may not be 0 or 0xFFFF, and the preflight refuses a radio that reports another), gain and link_apc / link_apc_spans (as in the tables below, given here OR there, never both), and remote ({\"host\": <ssh host>, \"dev\": <optional device>}: the radio is plugged into another host and reached over SSH). Without a members list the members are roles.tx and roles.rx.",
+  "members": [
+    {"radio": "R-0001", "dmr_id": 1000001},
+    {"radio": "R-0002", "dmr_id": 1000002},
+    {"radio": "R-0004", "dmr_id": 1000004, "gain": ["16", "16"], "link_apc": "0x28"}
+  ],
   "roles": {
-    "_comment": "the default radio for each part, by serial or name: tx keys, rx listens, ref (optional) runs the stock firmware as a reference. Overridden per run by DMR_TX_ID / DMR_RX_ID / DMR_REF_ID, and per bench host by <lab.dir>/radios.json.",
-    "tx": "00000001",
-    "rx": "00000002",
+    "_comment": "the default radio for each part, by serial or name: tx keys, rx listens, ref (optional) runs the stock firmware as a reference and is never a member. tx and rx are members[0] and members[1] (a tx or rx given here must name the same radio). Overridden per run by DMR_TX_ID / DMR_RX_ID / DMR_REF_ID, and per bench host by <lab.dir>/radios.json.",
     "ref": "00000003"
   },
   "gain": {

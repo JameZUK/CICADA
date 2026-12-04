@@ -13,35 +13,38 @@
  * 1. No seed, no open. An all-zero g_hseed means the radio is unpaired. Authenticating against a
  *    null key would "verify" anything an attacker built with the same null key, so an unpaired
  *    radio refuses every control message outright and counts it.
- * 2. No replay slot, no open. Replay protection is a per-(idx,TYPE) high-water counter, and this
- *    table is bounded. When it is full the message is refused rather than passing NULL to aesfh_ctrl_open — which
- *    the API explicitly documents as "no replay check". Accepting a message that cannot be replay-protected
- *    would turn a full table into a replay window, and a full table is exactly what an attacker can
- *    cause by sending from many indices. Refusing is the safe direction. */
+ * 2. No replay entry, no open. Replay protection is one window per sender (crypto-core replay_window.h), and the
+ *    table is bounded. When it is full the message is refused, never accepted unprotected: accepting a message that
+ *    cannot be replay-protected would turn a full table into a replay window, and a full table is exactly what an
+ *    attacker can cause by sending from many indices. Refusing is the safe direction.
+ *
+ * ── Replay: one window per sender, for any number of senders
+ * The control counter is one per radio across every type (ctl_seq.inc.c: max(prev + 1, clock x 2)), so the receiver
+ * keeps one entry per sender — its index and the key it was learned under — with the highest counter seen and a
+ * 128-counter window below it (64 s). The window is for the confirmed-data ARQ: it re-airs the SAME message (same
+ * counter) up to 5 times, 7.5 s apart, while the sender's later messages carry higher counters. The verdicts:
+ *   NEW    process it, ACK it (a late first copy of an earlier message inside the window is NEW)
+ *   DUP    a re-air of a message already processed: ACK it again (its first ACK may have been lost), never process it
+ *   STALE  below the window (or counter 0): refuse, no ACK — it may never have been processed here
+ *   FULL   AESFH_RW_SENDERS senders under the current key already: refuse, no ACK. An entry of another key is reclaimed
+ *          first; a current-key entry is never evicted (that would reopen its window). 24 senders x 28 B of RAM. */
 #define MON_UNIT_CTLMSG 1
 #include "txpower.h"   /* level names (ctl pwr) */
 #include "kdf.h"      /* hkdf_sha256 (the replay table's key fingerprint) */
+#include "replay_window.h"   /* aesfh_rw_accept: the per-sender window (crypto-core) */
 
 #ifndef MON_UNIT_CTLBURSTRX
 #error "ctl_msg.inc.c must be included AFTER ctl_burst_rx.inc.c"
 #endif
 
-/* Sized to one peer's full type set, plus headroom. With 8 slots against 14 control types, one peer that had used PING,
- * PONG, TIMEREQ/RESP, CFG_ADVERT/CHUNK, NAME and CALL filled the table, and its next CALL_ACK/CALL_END (any 9th type)
- * was refused until reboot (g_ctlm_nospace). A slot is taken only by an authentic message, so only key holders can
- * fill it; refusing beyond the size stays the safe direction (see above). */
-#define CTLM_TYPES 14u                  /* PRESENCE, PRESENCE_ACK, NAME, CFG_ADVERT/GRANT/CHUNK, PWRCTL, CALL x3, TIMEREQ/RESP, PING/PONG */
-#define CTLM_SLOTS 16                   /* (idx,type) pairs that can be replay-protected at once: >= one peer x every type */
-_Static_assert(CTLM_SLOTS >= CTLM_TYPES, "the replay table must hold one peer's every control type");
-
-static struct { uint16_t idx; uint8_t type; uint8_t used; uint32_t hw; uint32_t kfp; } g_ctlm[CTLM_SLOTS];   /* kfp: the key fingerprint (below) */
+static aesfh_rw_t g_ctlm_rw;            /* the replay table: one window per (sender index, key) */
+static uint32_t g_ctlm_dup;             /* re-airs of a message already processed: ACKed again, not processed again */
 /* Which check refused: an advert can be refused at the trust boundary while the next message (a chunk) authenticates,
  * and a bare `reject` cannot say whether that was the CMAC (wrong key / bytes) or the replay window (stale counter).
  * Split, plus the last replay refusal's (idx, type, counter, stored high-water). */
 static uint32_t g_ctlm_rej_auth, g_ctlm_rej_replay, g_ctlm_rej_ctr, g_ctlm_rej_hw;
 static uint32_t g_ctlm_rej_self;     /* this radio's own index reflected at it */
 static uint32_t g_ctlm_rej_twin;     /* of those, from a peer sharing this radio's index (counter above its own) */
-static uint32_t g_ctlm_reclaimed;   /* replay slots reclaimed from a key no longer in use */
 /* A CMAC failure classified: `air` = the SCT flagged the message's last block (bit 6 = its own whole-message CRC-32
  * verdict: 9/9 corrupt messages carried it, 0/14 clean ones did) -> the bytes were damaged on the air; `auth` = they
  * arrived as aired and still failed -> wrong key / foreign root / forgery. Counted only — the accept/refuse decision is
@@ -100,38 +103,22 @@ static uint8_t  g_ctlm_last_type;
 static uint8_t  g_ctlm_txbuf[CTLB_MAX_MSG]; static uint8_t g_ctlm_txlen;
 static uint8_t  g_ctlm_rxbuf[CTLB_MAX_MSG]; static uint8_t g_ctlm_rxlen;
 
-/* A high-water belongs to the key it was learned under. Keyed on (idx, type) alone, a new pairing root would inherit the
- * previous net's high-waters at the same index (0/1): a new initiator whose clock runs behind the old net's would have
- * its every advert / chunk refused as a replay — and, a replay being "authentic", ACKed — so it would commit a handover
- * the joiner never got (a split pair), and its TIMERESP would be refused too, so time sync could not close the gap.
- * Each slot carries a fingerprint of the root it was learned under (one-way: HKDF of the root, never the root). */
+/* A window belongs to the key it was learned under. Keyed on the index alone, a new pairing root would inherit the
+ * previous net's high-waters at the same index: a new initiator whose clock runs behind the old net's would have its
+ * every advert / chunk refused as a replay, so it would commit a handover the joiner never got (a split pair), and its
+ * TIMERESP would be refused too, so time sync could not close the gap. Each entry carries a fingerprint of the root it
+ * was learned under (one-way: HKDF of the root, never the root). An entry of a key no longer in use is reclaimed when
+ * the table is full: if that key comes back (a pairing undo, `hop seed stored`), its senders start again from the 2 h
+ * freshness window, the same exposure a reboot has. */
 static uint32_t ctlm_key_fp(void)
 {
+#ifndef CTLM_FAULT_REPLAY_KEYLESS     /* R-C3 */
     uint8_t fp[4];
     hkdf_sha256(0, 0, g_hseed, 32u, (const uint8_t *)"aesfh-replay", 12u, fp, sizeof fp);
     return (uint32_t)fp[0] | ((uint32_t)fp[1] << 8) | ((uint32_t)fp[2] << 16) | ((uint32_t)fp[3] << 24);
-}
-/* A slot for this (key, idx, type), or NULL when the table is full. Never evicts a current-key slot: that would reopen
- * the replay window it exists to close. A slot learned under another key is reclaimed when no free one is left (it
- * protects only a key not in use: if that key comes back — a pairing undo, `hop seed stored` — a type whose slot was
- * reclaimed starts again from its 2 h freshness window, the same exposure a reboot has). */
-static uint32_t *ctlm_hw_slot(uint16_t idx, uint8_t type)
-{
-    unsigned i;
-#ifndef CTLM_FAULT_REPLAY_KEYLESS     /* R-C3 */
-    const uint32_t kfp = ctlm_key_fp();
 #else
-    const uint32_t kfp = 0u;
+    return 0u;
 #endif
-    for (i = 0; i < CTLM_SLOTS; i++)
-        if (g_ctlm[i].used && g_ctlm[i].kfp == kfp && g_ctlm[i].idx == idx && g_ctlm[i].type == type) return &g_ctlm[i].hw;
-    for (i = 0; i < CTLM_SLOTS; i++)
-        if (!g_ctlm[i].used) { g_ctlm[i].used = 1; g_ctlm[i].kfp = kfp; g_ctlm[i].idx = idx; g_ctlm[i].type = type;
-                               g_ctlm[i].hw = 0; return &g_ctlm[i].hw; }
-    for (i = 0; i < CTLM_SLOTS; i++)
-        if (g_ctlm[i].kfp != kfp) { g_ctlm[i].kfp = kfp; g_ctlm[i].idx = idx; g_ctlm[i].type = type;
-                                    g_ctlm[i].hw = 0; g_ctlm_reclaimed++; return &g_ctlm[i].hw; }
-    return 0;
 }
 
 static int ctlm_seed_present(void)
@@ -147,13 +134,15 @@ static int ctlm_seed_present(void)
  * worked — and stops the reuse on the air. Ping (authenticated, not encrypted) and time sync stay allowed: they are how
  * a clock gets fixed — a time-sync ask/reply carries its sender's name encrypted only when this gate says yes
  * (timesync_wire.inc.c tsw_me), and goes out plain without it otherwise. Same predicate encrypted voice uses. */
-/* And an assigned role. The idx in that block is g_my_idx = the v3 role bit, and the counter is clock-derived — so two
- * radios that share a role (both unassigned after a manual `hop seed`, which leaves the default 0) would mint the same
- * (type, idx, counter) in the same half-second under the net-wide key: a two-time pad, and one shared replay high-water.
- * Pairing assigns the roles (initiator 0, joiner 1) before its plan push is keyed (bpw_service keys it later), and
- * encrypted voice already refuses an unassigned role (v3lease_ready). */
+/* And an assigned index. The idx in that block is g_my_idx — this radio's net member index (a granted one, or in a net of
+ * two its v3 role) — and the counter is clock-derived, so two radios on one index would mint the same (type, idx, counter)
+ * in the same half-second under the net-wide key: a two-time pad, and one shared replay window. Two radios both
+ * unassigned after a manual `hop seed` (the role defaults to 0) would; pairing assigns the roles (initiator 0, joiner 1)
+ * before its plan push is keyed (bpw_service keys it later), a join grants a unique index, and encrypted voice already
+ * refuses an unassigned role (v3lease_ready). */
 static int v3lease_assigned(void);   /* v3lease_store.inc.c — included later in the amalgamation */
 static uint8_t v3lease_role(void);   /* likewise */
+static uint16_t nid_my_idx(uint16_t role);   /* net_ident.inc.c (later): the member index this radio holds for the key in use */
 static uint32_t g_ctlm_enc_noclock, g_ctlm_enc_norole, g_ctlm_enc_exhausted, g_ctlm_enc_idx;
 /* The reason, without counting: a caller labelling its failure must not ask ctlm_enc_ready() a second time (that would
  * count the refusal twice), and the reason tells an unset clock from an unassigned role. */
@@ -166,10 +155,11 @@ static int ctlm_enc_why_idx(uint16_t idx)
     if (!ctlm_seed_present()) return CTLM_ENC_NOSEED;
     if (!rtc_plausible())     return CTLM_ENC_NOCLOCK;
     if (!v3lease_assigned())  return CTLM_ENC_NOROLE;
-    /* ...and the index sealed into the block is that role: `call me <idx>` overrides g_my_idx, and two radios on the same
-     * idx mint the same (type, idx, counter) in the same half-second — the same two-time pad, by override */
+    /* ...and the index sealed into the block is the one this radio holds (nid_my_idx: granted, or the role): `call me
+     * <idx>` overrides g_my_idx, and two radios on the same idx mint the same (type, idx, counter) in the same half-second
+     * — the same two-time pad, by override */
 #ifndef CTLM_FAULT_IDX_OFF_ROLE     /* R-C3 */
-    if (idx != (uint16_t)v3lease_role()) return CTLM_ENC_IDX;   /* its own reason: the role is assigned */
+    if (idx != nid_my_idx(v3lease_role())) return CTLM_ENC_IDX;   /* its own reason: the role is assigned */
 #endif
     if (ctl_seq_exhausted())  return CTLM_ENC_CTR_OUT;   /* the next counter would repeat (ctl_seq.inc.c) */
     return CTLM_ENC_OK;
@@ -186,16 +176,22 @@ static int ctlm_enc_ready_idx(uint16_t idx)
 }
 static int ctlm_enc_ready(void) { return ctlm_enc_ready_idx(g_my_idx); }
 
-/* Open a reassembled message. Returns 1 and fills the out params only if it is authentic and fresh.
- * Note: the two-pass shape is forced by the API: the replay slot is keyed on (idx,type), which are only
- * known after a successful open. So pass 1 opens with no replay check to learn idx/type, then pass 2
- * re-opens against the real slot and that is the only result acted on. Pass 1's output is discarded
- * — treating it as trusted would be exactly the replay hole this file exists to close. */
+/* The high-water of sender `idx` under key `kfp` — the diagnostic beside a replay refusal (`ctl`'s hw=), read from the
+ * table, 0 when it holds no entry for that sender. */
+static uint32_t ctlm_rw_hw(uint32_t kfp, uint16_t idx)
+{
+    for (unsigned i = 0; i < AESFH_RW_SENDERS; i++)
+        if (g_ctlm_rw.e[i].used && g_ctlm_rw.e[i].kfp == kfp && g_ctlm_rw.e[i].idx == idx) return g_ctlm_rw.e[i].hw;
+    return 0u;
+}
+
+/* Open a reassembled message. Returns 1 and fills the out params only if it is authentic, fresh and not yet processed.
+ * One open (the CMAC, with no replay check inside it), then the sender's window judges the authenticated counter: the
+ * window is per sender, so (idx, counter) are what it needs, and both come out of the verified header. */
 static int ctlm_open(const uint8_t *msg, unsigned mlen,
                      uint8_t *type_out, uint16_t *idx_out, uint8_t *pay, uint8_t *plen)
 {
     uint8_t t; uint16_t idx; uint32_t ctr; uint8_t p[64], pl;
-    uint32_t *hw;
     /* First, before any early return: it is the verdict on this message. Cleared after the no-seed and length checks,
      * a message refused there would keep the previous message's 1 and ctlm_deliver would ACK it. */
     g_ctlm_last_authentic = 0;
@@ -229,12 +225,11 @@ static int ctlm_open(const uint8_t *msg, unsigned mlen,
      * tell the sender "delivered" for nothing (a joiner whose clock is > 2 h off would ACK every chunk of a pairing
      * handover it refused, and the initiator would commit: a split pair). Like nospace, it owes no ACK. Time sync is
      * exempt below, and is what repairs the clock. */
-    /* This radio's own index, reflected: with roles assigned (two radios, two indices) an authentic message under
-     * g_my_idx can only be one of its own re-aired at it. It is dropped here, before it takes a replay slot (each
-     * reflected type would hold one of the 16 for good) or reaches any handler — a reflected PING would key a PONG to
-     * itself, its own PONG would echo its nonce and list it as a responding peer (feeding Auto Power's weakest-peer
-     * rule), a reflected TIMEREQ would be answered. Unassigned, both radios legitimately seal under index 0, so the
-     * drop is off. No ACK: never processed. */
+    /* This radio's own index, reflected: with indices assigned (one per member) an authentic message under g_my_idx can
+     * only be one of its own re-aired at it. It is dropped here, before it takes a replay entry (it would hold one for
+     * good) or reaches any handler — a reflected PING would key a PONG to itself, its own PONG would echo its nonce and
+     * list it as a responding peer (feeding Auto Power's weakest-peer rule), a reflected TIMEREQ would be answered.
+     * Unassigned, every radio legitimately seals under index 0, so the drop is off. No ACK: never processed. */
 #ifndef CTLM_FAULT_SELF_INDEX_ACCEPTED     /* R-C3 */
     if (v3lease_assigned() && idx == g_my_idx) {
         g_ctlm_reject++; g_ctlm_rej_self++; g_ctlm_last_authentic = 0;
@@ -258,14 +253,18 @@ static int ctlm_open(const uint8_t *msg, unsigned mlen,
         g_ctlm_rej_idx = idx; g_ctlm_rej_type = t; g_ctlm_rej_ctr = ctr; g_ctlm_rej_hw = 0;
         g_ctlm_last_authentic = 0;                             /* never processed: no ACK */
         return 0; }
-    hw = ctlm_hw_slot(idx, t);
-    /* cannot replay-protect => refuse, and owe no ACK: authentic, but it was never processed — an ACK tells the sender
-     * it was delivered (a replay is ACKed because its first copy was processed; this one never was). */
-    if (!hw) { g_ctlm_nospace++; g_ctlm_last_authentic = 0; return 0; }
-    { uint32_t hw_before = *hw;
-      if (!aesfh_ctrl_open(msg, mlen, ckey(), &t, &idx, &ctr, p, &pl, hw)) {
-          g_ctlm_reject++; g_ctlm_rej_replay++;                 /* authentic but not fresh */
-          g_ctlm_rej_idx = idx; g_ctlm_rej_type = t; g_ctlm_rej_ctr = ctr; g_ctlm_rej_hw = hw_before;
+    { const uint32_t kfp = ctlm_key_fp();
+      const int v = aesfh_rw_accept(&g_ctlm_rw, kfp, idx, ctr);
+      /* cannot replay-protect => refuse, and owe no ACK: authentic, but never processed — an ACK tells the sender it was
+       * delivered */
+      if (v == AESFH_RW_FULL) { g_ctlm_nospace++; g_ctlm_last_authentic = 0; return 0; }
+      /* a re-air of a message this radio processed (the ARQ's resend, same bytes): ACKed again — the first ACK may be
+       * what was lost — and not processed again. Not a refusal: it is the transport's own repeat. */
+      if (v == AESFH_RW_DUP) { g_ctlm_dup++; g_ctlm_rej_type = t; return 0; }
+      if (v != AESFH_RW_NEW) {                                 /* STALE: below the window — it may never have been seen */
+          g_ctlm_reject++; g_ctlm_rej_replay++;
+          g_ctlm_rej_idx = idx; g_ctlm_rej_type = t; g_ctlm_rej_ctr = ctr; g_ctlm_rej_hw = ctlm_rw_hw(kfp, idx);
+          g_ctlm_last_authentic = 0;                           /* no ACK */
           return 0; } }
     *type_out = t; *idx_out = idx; *plen = pl;
     for (unsigned i = 0; i < pl && i < 64u; i++) pay[i] = p[i];
@@ -278,6 +277,7 @@ static int ctlm_open(const uint8_t *msg, unsigned mlen,
  * pair_wire.inc.c, which the amalgamation includes after this file (the cbstash_push precedent). */
 static int pair_rx_frame(const uint8_t *buf, unsigned len, uint32_t now_ms);
 static void pair_peer_proved(uint32_t src);   /* pair_wire.inc.c: an authentic message from the peer = its proof */
+static int  pair_msg_proves(void);            /* pair_wire.inc.c: 0 while a join's joiner has not opened its CONFIRM */
 
 /* Called from the console thread (wait_key's idle loop and dmr_listen) after ctlb_service() reports a complete message.
  * Returns 1 if it was authentic, and dispatches it to the feature handlers. */
@@ -325,9 +325,10 @@ static int ctlm_deliver(void)
 
     if (!ctlm_open(g_ctlb_rx.buf, len, &type, &idx, pay, &plen)) {
         ctlb_resp_decide(g_ctlm_last_authentic);
-        /* A replay (an ARQ resend: same bytes) owes its ACK because its first copy was processed — unless that copy was a
-         * pairing handover this radio refused, whose ACK was taken back. g_ctlm_rej_type is the replayed message's type
-         * (set by ctlm_open's replay refusal). An authentic refusal is a replay: stale and nospace clear last_authentic. */
+        /* A duplicate (an ARQ resend: same bytes) owes its ACK because its first copy was processed — unless that copy was
+         * a pairing handover this radio refused, whose ACK was taken back. g_ctlm_rej_type is the duplicate's type (set by
+         * ctlm_open's DUP verdict). The only authentic refusal left here is a DUP: stale, nospace, the own index and the
+         * freshness window all clear last_authentic. */
         if (g_ctlm_last_authentic && bpw_pair_withholds(g_ctlm_rej_type)) ctlb_resp_refuse();
         return 0; }
     ctlb_resp_decide(1);                   /* ACK only what authenticated */
@@ -335,8 +336,10 @@ static int ctlm_deliver(void)
      * caught the REPLY — so further reply airings only key this radio deaf while the peer's handover (the advert, the
      * chunks) is on the air. The beacon exists because there is otherwise no way to know it was heard; now there is.
      * Only the peer can get here: with two roles an own-index message is dropped at ctlm_open's trust boundary;
-     * unassigned, both radios share index 0 and it is the peer — one rule, every consumer. */
-    if (xch_busy(XCH_PAIR_REPLY)) { xch_cancel(XCH_PAIR_REPLY); g_ctlm_beacon_quieted++; }
+     * unassigned, both radios share index 0 and it is the peer — one rule, every consumer.
+     * Not a JOIN's reply: the joiner holds the inviter's root only once its CONFIRM has opened (pair_msg_proves), and
+     * until then an authentic message is under its previous key, from another net. */
+    if (xch_busy(XCH_PAIR_REPLY) && pair_msg_proves()) { xch_cancel(XCH_PAIR_REPLY); g_ctlm_beacon_quieted++; }
     /* The same evidence finishes a pairing's key confirmation: the peer opened nothing of this radio's, but it sealed
      * this under the root just derived, so it holds that root. The joiner counts it as the initiator's proof (in
      * case the CONFIRM frame itself was lost) — only while it is waiting for one, and only from the radio it paired. */
@@ -427,19 +430,20 @@ static void cmd_ctl(int argc, char *argv[])
     puts_(" (auth=");     putdec((int)g_ctlm_rej_auth);
     puts_(" air=");       putdec((int)g_ctlm_rej_air);     /* CMAC failed and the SCT flagged the last block */
     puts_(" len=");       putdec((int)g_ctlm_rej_len);     /* shorter than its header says (blocks lost / byte 8 hit) */
-    puts_(" replay=");    putdec((int)g_ctlm_rej_replay);
+    puts_(" replay=");    putdec((int)g_ctlm_rej_replay);   /* below its sender's window (STALE): no ACK */
     puts_(" self=");      putdec((int)g_ctlm_rej_self);
     puts_(" twin=");      putdec((int)g_ctlm_rej_twin);
-    puts_(" reclaimed="); putdec((int)g_ctlm_reclaimed);   /* replay slots taken back from a key not in use */
+    puts_(" reclaimed="); putdec((int)g_ctlm_rw.reclaimed);   /* replay entries taken back from a key not in use */
     puts_(" stale=");     putdec(g_ctlm_rej_stale);   /* outside the freshness window */
     puts_(" last idx="); putdec((int)g_ctlm_rej_idx); puts_(" T="); putdec((int)g_ctlm_rej_type);
     puts_(" ctr=");       putdec((int)g_ctlm_rej_ctr); puts_(" hw="); putdec((int)g_ctlm_rej_hw); puts_(")");
     puts_(" ts-oow=");    putdec(g_ctlm_ts_oow);      /* time sync accepted outside the window (not a reject) */
+    puts_(" dup=");       putdec(g_ctlm_dup);         /* re-airs of a processed message: ACKed, not processed (not a reject) */
     puts_(" noseed=");    putdec((int)g_ctlm_noseed);
     puts_(" nospace=");   putdec((int)g_ctlm_nospace);
     puts_(" enc-noclock="); putdec((int)g_ctlm_enc_noclock);   /* encrypted sends refused: clock not set */
     puts_(" enc-norole="); putdec((int)g_ctlm_enc_norole);     /* encrypted sends refused: v3 role unassigned */
-    puts_(" enc-idx="); putdec((int)g_ctlm_enc_idx);           /* ...or sealed under an index that is not the role */
+    puts_(" enc-idx="); putdec((int)g_ctlm_enc_idx);           /* ...or sealed under an index that is not this radio's */
     puts_(" enc-ctr-out="); putdec((int)g_ctlm_enc_exhausted); /* encrypted sends refused: counter exhausted */
     puts_(" lastT=");     putdec((int)g_ctlm_last_type);
     puts_("\n  burst: parked=");  putdec((int)g_cbstash_push_n);

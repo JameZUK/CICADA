@@ -771,15 +771,21 @@ static void pairwiz_key(const char *name)
         }
         else if (red) { g_pwui.page = PWUI_CHANNEL; g_pwui.n = 0; g_pwui.dig[0] = 0; }
         break;
-    case PWUI_CHOOSE:
-        if (streq(name, "UP") || streq(name, "DOWN")) g_pwui.sel ^= 1u;
+    case PWUI_CHOOSE: {
+        const uint8_t nsel = v.can_invite ? 3u : 2u;   /* 3 Invite to my net: the net's master only */
+        if (streq(name, "UP")) g_pwui.sel = (uint8_t)((g_pwui.sel + nsel - 1u) % nsel);
+        else if (streq(name, "DOWN")) g_pwui.sel = (uint8_t)((g_pwui.sel + 1u) % nsel);
         else if (dig == 1 || (green && g_pwui.sel == 0)) {
             g_pwui.gen_req = v.gen;
             if (menu_action(ACT_PAIR_START)) g_pwui.page = PWUI_FOLLOW;     /* a full queue: stay, the press is refused */
         }
+        else if (nsel == 3u && (dig == 3 || (green && g_pwui.sel == 2))) {   /* the same pair_cmd_invite as `pair invite` */
+            g_pwui.gen_req = v.gen;
+            if (menu_action(ACT_PAIR_INVITE)) g_pwui.page = PWUI_FOLLOW;
+        }
         else if (dig == 2 || (green && g_pwui.sel == 1)) { g_pwui.page = PWUI_ENTER; g_pwui.n = 0; g_pwui.dig[0] = 0; }
         else if (red) { pairwiz_close(); return; }
-        break;
+        break; }
     case PWUI_ENTER:
         if (dig >= 0) { if (g_pwui.n < 6u) { g_pwui.dig[g_pwui.n++] = name[0]; g_pwui.dig[g_pwui.n] = 0; } }
         else if (name[0] == '*' && name[1] == 0) { if (g_pwui.n) g_pwui.dig[--g_pwui.n] = 0; }

@@ -52,6 +52,7 @@ static uint32_t bpw_le32(const uint8_t *p){ return (uint32_t)p[0] | ((uint32_t)p
 static uint8_t  g_bpw_grant_due  = 0;   /* `plan grant`: send CFG_GRANT this many more times */
 static uint16_t g_bpw_grant_to   = 0;   /* the successor id being granted */
 static uint32_t g_bpw_grant_refused;      /* grants to this radio refused as stale */
+static uint32_t g_bpw_grant_noplan;       /* grants to this radio refused: no plan on its channel to assert with (#118) */
 static uint16_t g_bpw_grant_term = 0;   /* the term the successor should adopt (g_ms.term+1 at grant time) */
 static uint8_t  g_bpw_adv_due    = 0;   /* this radio became master (grant received, or reclaim): assert via advert */
 static uint32_t g_bpw_grant_tx = 0, g_bpw_grant_rx = 0, g_bpw_reclaim = 0;
@@ -93,6 +94,36 @@ static uint8_t  g_bpw_pair_adopt;
 static uint8_t  g_bpw_pair_refused;
 static uint16_t g_bpw_adopt_master;
 static uint16_t g_bpw_adopt_term;   /* the advertiser's mastership term, adopted with its plan (the plan's term is the channel's) */
+static uint32_t g_bpw_adopt_net;    /* the advertiser's channel net (its advert's pay[15..18]): where a pairing files the plan */
+static uint32_t g_bpw_filed_other;  /* pairing plans filed on another channel than the one in use (#114; `plan sync` prints it) */
+static int chan_slot_for_net(uint32_t net, int prefer);   /* channels.inc.c (later) */
+/* #114: a pairing's plan for another channel than the one in use, held until the pairing is decided — committed with the
+ * key (pair_decide -> bpw_filed_commit), dropped by an undo (bpw_pair_restore); filed at once when nothing is pending */
+static struct { bandplan_t bp; uint16_t term, seq; int16_t slot; uint8_t held; } g_bpw_filed;
+static int bpw_filed_commit(void)
+{
+    if (!g_bpw_filed.held) return 1;
+    g_bpw_filed.held = 0u;
+    if (!bpc_put(g_bpw_filed.slot, &g_bpw_filed.bp, g_bpw_filed.term, g_bpw_filed.seq) || !bps_write_ms(g_ms.term, g_ms.is_master)) {
+        g_bps_savefail++; return 0; }
+    g_bps_saves++;
+    return 1;
+}
+/* The pairing's deferred plan save, at its confirm (pair_decide): the plan held for another channel when there is one —
+ * the channel in use then hops what it did, and a bandplan_save() of it would only turn its base copy into an own record
+ * — else the channel in use's, as before. 1 = saved. */
+static int bpw_pair_plan_commit(void) { return g_bpw_filed.held ? bpw_filed_commit() : bandplan_save(); }
+/* The channel net a plan is FOR: hop_net() with the channel's own colour code. Outside a pairing the two are one; while a
+ * pairing has taken the radio its Cc is the exchange's (pair_take_apply, PAIR_TAKE_CC), so the advert names the user's
+ * channel by this and a joiner files the plan on its channel of that frequency and colour code (#114). */
+static uint32_t bpw_chan_net(void)
+{
+#ifndef BPW_FAULT_NET_TAKE_CC       /* R-C3: bpwrxhost t_join_files_by_net FAILS (the advert names the pairing's Cc) */
+    return (g_chan_khz << 4) | (uint32_t)pair_keep_cc();
+#else
+    return hop_net();
+#endif
+}
 static int  bpw_send_to(uint8_t *msg, size_t mlen, uint32_t to)
 {
     if (!mlen) return 0;
@@ -100,6 +131,27 @@ static int  bpw_send_to(uint8_t *msg, size_t mlen, uint32_t to)
     return ctlb_tx_message(msg, (unsigned)mlen, g_dmr_tg, g_dmr_id, 1) ? 1 : 0;
 }
 static int  bpw_send(uint8_t *msg, size_t mlen) { return bpw_send_to(msg, mlen, 0u); }
+
+/* ---- the net's member registry, in pages (net_reg.inc.c) ----------------------------------------------------------
+ * The registry travels with mastership: the master sends it to the group after a join and in front of every grant, and
+ * every member merges what it hears (nreg_rx_page). A page is a registry of up to NREG_PAGE_N members with the whole
+ * registry's next: self-contained, merged as it comes, in any order, so a lost page costs only its members until the
+ * next send. Group sends: unacknowledged, like the plan's (stock gives a group send no retry). */
+_Static_assert(AESFH_REG_SER_LEN(NREG_PAGE_N) + AESFH_CTRL_HDR + AESFH_CTRL_TAG <= CTLB_MAX_MSG,
+               "a registry page must fit one control message on the transport");
+static uint32_t g_bpw_reg_tx_fail;
+static int bpw_reg_send(void)
+{
+    uint8_t pay[AESFH_REG_SER_LEN(NREG_PAGE_N)], msg[AESFH_CTRL_MAX];
+    unsigned pg, n, sent = 0u;
+    for (pg = 0u; (n = nreg_page(pay, sizeof pay, pg)) != 0u; pg++) {
+        if (!ctlm_enc_ready()) { g_bpw_reg_tx_fail++; return 0; }   /* encrypted, like every CFG_*: a set clock */
+        size_t mlen = aesfh_ctrl_build(msg, ckey(), AESFH_CT_CFG_REG, g_my_idx, ctl_next_seq(), pay, (uint8_t)n, 1);
+        if (!bpw_send(msg, mlen)) { g_bpw_reg_tx_fail++; return 0; }
+        g_nreg_pg_tx++; sent++;
+    }
+    return sent != 0u;
+}
 
 /* ---- deserialise: the exact inverse of bp_serialise() -----------------------------------------
  * Note: validated, not trusted. These bytes came off the air. Even authenticated, they were produced by
@@ -161,7 +213,7 @@ static int bpw_advert_to(uint32_t to)
     pay[13] = (uint8_t)g_ms.master_id; pay[14] = (uint8_t)(g_ms.master_id >> 8);
     /* The channel net the plan is for, and mastership's term. The version above is the selected channel's plan's
      * (per channel), so mastership's term travels separately for ms_on_advert. */
-    { const uint32_t net = hop_net(); pay[15] = (uint8_t)net; pay[16] = (uint8_t)(net >> 8); pay[17] = (uint8_t)(net >> 16); pay[18] = (uint8_t)(net >> 24); }
+    { const uint32_t net = bpw_chan_net(); pay[15] = (uint8_t)net; pay[16] = (uint8_t)(net >> 8); pay[17] = (uint8_t)(net >> 16); pay[18] = (uint8_t)(net >> 24); }
     pay[19] = (uint8_t)g_ms.term; pay[20] = (uint8_t)(g_ms.term >> 8);
     size_t mlen = aesfh_ctrl_build(msg, ckey(), AESFH_CT_CFG_ADVERT, g_my_idx, ctl_next_seq(),
                                    pay, sizeof pay, 1);
@@ -225,7 +277,7 @@ static int bpw_push_to(uint32_t to)
     }
     return 1;
 }
-static int bpw_push(void) { return bpw_push_to(0u); }       /* the group push (`plan push`) */
+static int bpw_push(void) { return bpw_push_to(0u); }       /* the group push: after its advert, in bpw_service only */
 
 /* A pairing handover this radio refused — its ACK is taken back. The initiator commits the pairing on the handover's
  * ACKs (bpw_pair_handover_state), so an ACK means "adopted", not only "authentic": a plan this build will not take
@@ -256,6 +308,18 @@ static void bpw_pair_refuse(void)
     pair_plan_refused();
 }
 
+/* #119: a step-down is saved when it happens, not when the new master's plan lands. Until 2026-12-03 only the plan's
+ * adoption saved it, so a demoted master whose plan transfer was still open — a reboot, the bench teardown's `plan load
+ * stored` — came back master at its old term (bench, 2026-12-03) and could invite beside the real master. The term is saved
+ * as held: the advert's raise is undone (the term arrives with its plan), and a slave at its old term follows the next
+ * advert it hears. A pairing awaiting its answer persists nothing (bandplan_save's rule; pair_decide saves the outcome). */
+static void bpw_ms_persist(void)
+{
+    if (g_pend.pending) return;
+    if (bps_write_ms(g_ms.term, g_ms.is_master)) g_bps_saves++;
+    else { g_bps_savefail++; ui_notify(UI_WARN, "FH STEP-DOWN NOT SAVED"); }
+}
+
 /* ---- dispatched from ctlm_deliver() once authenticated. Returns 1 if the type was ours. ------- */
 static int bpw_rx_ctl(uint8_t type, uint16_t from_idx, const uint8_t *msg, unsigned mlen)
 {
@@ -264,8 +328,12 @@ static int bpw_rx_ctl(uint8_t type, uint16_t from_idx, const uint8_t *msg, unsig
      * is authentic and not a replay. Re-opening here with high_water = 0 is the established
      * convention (the dispatcher hands on the raw buffer, not its payload), not a missing check. */
     uint8_t t, pay[64], plen; uint16_t idx; uint32_t ctr;
-    if (type != AESFH_CT_CFG_ADVERT && type != AESFH_CT_CFG_CHUNK && type != AESFH_CT_CFG_GRANT) return 0;
+    if (type != AESFH_CT_CFG_ADVERT && type != AESFH_CT_CFG_CHUNK && type != AESFH_CT_CFG_GRANT && type != AESFH_CT_CFG_REG)
+        return 0;
     if (!aesfh_ctrl_open(msg, mlen, ckey(), &t, &idx, &ctr, pay, &plen, 0)) { g_bpw_rejected++; return 1; }
+
+    /* CFG_REG: a page of the net's member registry — merged, or a conflict reported (net_reg.inc.c) */
+    if (type == AESFH_CT_CFG_REG) { (void)nreg_rx_page(pay, plen); return 1; }
 
     /* CFG_GRANT: a mastership grant. If it names this radio, ms_on_grant adopts new_term and makes it master. */
     if (type == AESFH_CT_CFG_GRANT) {
@@ -273,6 +341,13 @@ static int bpw_rx_ctl(uint8_t type, uint16_t from_idx, const uint8_t *msg, unsig
         uint16_t to_id    = (uint16_t)pay[0] | ((uint16_t)pay[1] << 8);
         uint16_t new_term = (uint16_t)pay[2] | ((uint16_t)pay[3] << 8);
         g_bpw_grant_rx++;
+        /* #118: a radio with no plan on its channel cannot take mastership. It could never assert — bpw_service advertises
+         * only with a plan (bp_total), and an empty plan must never be advertised: the net would adopt it at the new term —
+         * so the granter would reclaim at term+2 while this radio sat saved as master (bench, 2026-12-03). Refused,
+         * and said here; the granter's reclaim says the grant was not taken. */
+#ifndef BPW_FAULT_GRANT_WITHOUT_PLAN     /* R-C3: bpwrxhost t_grant_needs_plan FAILS */
+        if (to_id == g_ms.self_id && !bp_total()) { g_bpw_grant_noplan++; ui_notify(UI_WARN, "FH GRANT REFUSED (no plan)"); return 1; }
+#endif
         const int gr = ms_on_grant(&g_ms, to_id, new_term, k_ticks);
         /* a grant to this radio refused as stale (its heard term is above the granter's) is said, not swallowed: the
          * granter reclaims and retries forever and nothing on either radio would say why */
@@ -299,7 +374,7 @@ static int bpw_rx_ctl(uint8_t type, uint16_t from_idx, const uint8_t *msg, unsig
          * hopping nets): no mismatch, no push, no mastership from it. A per-channel key would not even open it. */
         const uint8_t joining = pair_joining_from(g_ctlb_rx.src) ? 1u : 0u;   /* (below): the pairing peer's net is ours */
 #ifndef BPW_FAULT_NET_UNCHECKED
-        if (!joining && bpw_le32(pay + 15) != hop_net()) { g_bpw_othernet++; return 1; }
+        if (!joining && bpw_le32(pay + 15) != bpw_chan_net()) { g_bpw_othernet++; return 1; }
 #endif
         const uint16_t their_ms = (uint16_t)((uint16_t)pay[19] | ((uint16_t)pay[20] << 8));
         /* Mastership first, and through the FSM. ms_on_advert() owns "higher term wins", the
@@ -307,8 +382,8 @@ static int bpw_rx_ctl(uint8_t type, uint16_t from_idx, const uint8_t *msg, unsig
          * Note: this can change this radio's term, which changes bp_version(), so `ours` was read before it. The
          * comparison below must use the version this radio advertised, not one this call just moved. */
         const uint16_t term0 = g_ms.term;
-        (void)ms_on_advert(&g_ms, their_ms,
-                           (uint16_t)((uint16_t)pay[13] | ((uint16_t)pay[14] << 8)), 0);
+        const int msr = ms_on_advert(&g_ms, their_ms,
+                                     (uint16_t)((uint16_t)pay[13] | ((uint16_t)pay[14] << 8)), 0);
         /* ...but the term is adopted with its plan (chunk completion, below), never ahead of it. The FSM's demotion and
          * master id stand; its term raise is undone here. Raised on the advert alone, this radio's old plan would carry
          * (T, oldseq) — and with oldseq above the master's seq it would out-rank the master's real (T, newseq) plan: the
@@ -318,6 +393,12 @@ static int bpw_rx_ctl(uint8_t type, uint16_t from_idx, const uint8_t *msg, unsig
          * plan it was issued with. */
 #ifndef BPW_FAULT_ADVERT_RAISES_TERM     /* R-C3 */
         if (g_ms.term > term0) g_ms.term = term0;
+#endif
+        /* #119: the step-down itself is saved now (bpw_ms_persist: is_master 0 at the term held), after the raise is undone */
+#ifndef BPW_FAULT_STEPDOWN_UNSAVED       /* R-C3: bpwrxhost t_stepdown_saved FAILS */
+        if (msr == MS_STEPPED_DOWN) bpw_ms_persist();
+#else
+        (void)msr;
 #endif
         /* A pairing joiner takes its pairing peer's plan whatever its own version (pair_joining_from): it is being
          * enrolled into the peer's net. Its old version says nothing about the new net, and comparing against it would
@@ -340,6 +421,7 @@ static int bpw_rx_ctl(uint8_t type, uint16_t from_idx, const uint8_t *msg, unsig
             g_bpw_ver = theirs; g_bpw_total = pay[12]; g_bpw_have = 0; g_bpw_pair_refused = 0;   /* a new blob */
             g_bpw_adopt_master = (uint16_t)((uint16_t)pay[13] | ((uint16_t)pay[14] << 8));
             g_bpw_adopt_term = their_ms;
+            g_bpw_adopt_net = bpw_le32(pay + 15);
             /* Snapshot the version compared against: `ours` is the pre-advert version — the same number this branch
              * tested — so it is what the rollback check at completion must use, and it is snapshotted with
              * ver/total/digest because it is part of the same decision. (Were the advert's term raise kept, a joiner at
@@ -396,6 +478,7 @@ static int bpw_rx_ctl(uint8_t type, uint16_t from_idx, const uint8_t *msg, unsig
         g_bpw_rejected++; g_bpw_have = 0; bpw_pair_refuse(); return 1;
     }
     bandplan_t save = g_bp;
+    const uint16_t save_term = g_bp_term, save_seq = g_bp_seq;
     if (!bpw_deserialise(g_bpw_blob, g_bpw_total)) {
         g_bp = save; g_bpw_rejected++; g_bpw_have = 0; bpw_pair_refuse();
         ui_notify(UI_WARN, "FH PLAN REFUSED");
@@ -414,7 +497,30 @@ static int bpw_rx_ctl(uint8_t type, uint16_t from_idx, const uint8_t *msg, unsig
      * a term this radio holds from another channel's plan — except for a pairing, below, which replaces the net) */
     g_bp_term = (uint16_t)(g_bpw_ver >> 16);
     g_bp_seq  = (uint16_t)(g_bpw_ver & 0xFFFFu);
+    /* Where the plan is filed (#114; operator 2026-12-02 "Same freq + CC channel"): an ordinary adoption's advert named
+     * this radio's channel in use (checked on the advert), so it is that channel's. A pairing's plan is the net's channel's
+     * — the advertiser's net (bpw_chan_net, with its own Cc) — filed on this radio's channel of that frequency and colour
+     * code (chan_slot_for_net: the channel in use when it is one, else the lowest-numbered, else the channel in use). */
+#ifndef BPW_FAULT_FILE_IN_USE        /* R-C3: bpwrxhost t_join_files_by_net FAILS (every plan on the channel in use) */
+    const int file_slot = g_bpw_pair_adopt ? chan_slot_for_net(g_bpw_adopt_net, g_bpc_slot) : g_bpc_slot;
+#else
+    const int file_slot = g_bpc_slot;
+#endif
+    const uint16_t ms_term0 = g_ms.term;
     if (g_bpw_pair_adopt || g_bpw_adopt_term > g_ms.term) g_ms.term = g_bpw_adopt_term;
+    /* #120: a strictly higher term from another master demotes — ms_on_advert's own rule for such a term, applied where the
+     * term actually arrives. The advert that announced this plan normally demoted already; this is the case where it did
+     * not hold: an advert lost, or a step-down undone by a reload before #119 (bench, 2026-12-03: a radio took the new master's
+     * T31 plan while still master and saved itself master at T31 beside it). An advert naming no master (0xFFFF) demotes
+     * no one (MS_FAULT_NOBODY_DEMOTES' rule); a plan naming this radio is its own. */
+#ifndef BPW_FAULT_ADOPT_KEEPS_MASTER     /* R-C3: bpwrxhost t_adopt_demotes FAILS */
+    if (!g_bpw_pair_adopt && g_bpw_adopt_term > ms_term0 && g_ms.is_master &&
+        g_bpw_adopt_master != g_ms.self_id && g_bpw_adopt_master != 0xFFFFu) {
+        g_ms.is_master = 0u; g_ms.master_id = g_bpw_adopt_master; g_ms.ho_pending = 0u;
+    }
+#else
+    (void)ms_term0;
+#endif
     /* A pairing joiner follows the peer's net: it may have been a master (or ahead) in its old one, which
      * ms_on_advert refused to override (a lower/equal term). The pairing is the deliberate act that ends that. */
     if (g_bpw_pair_adopt) { g_ms.is_master = 0u; g_ms.master_id = g_bpw_adopt_master; g_ms.ho_pending = 0u;
@@ -425,15 +531,26 @@ static int bpw_rx_ctl(uint8_t type, uint16_t from_idx, const uint8_t *msg, unsig
 #endif
                             g_bpw_pair_adopt = 0u; }
     g_bpw_have = 0; g_bpw_mismatch = 0; g_bpw_applied++;
-    if (bp_total()) g_hop_mode = 1;
+    int saved;
+    if (file_slot != g_bpc_slot) {
+        /* another channel's: held (or filed, outside a pairing's decision) for that channel; the channel in use keeps the
+         * plan it hopped. Mastership is the net's either way (above), and it is saved with the filed plan. */
+        g_bpw_filed.bp = g_bp; g_bpw_filed.term = g_bp_term; g_bpw_filed.seq = g_bp_seq;
+        g_bpw_filed.slot = (int16_t)file_slot; g_bpw_filed.held = 1u; g_bpw_filed_other++;
+        g_bp = save; g_bp_term = save_term; g_bp_seq = save_seq;
+        saved = pair_pend_defer_plan(&g_pend) ? 1 : bpw_filed_commit();   /* pending: pair_decide commits or drops it */
+    } else {
+        g_bpw_filed.held = 0u;
+        if (bp_total()) g_hop_mode = 1;
+        /* survive the reboot, like any adopted config — and say when it did not: a plan that arrives after the pairing's
+         * confirm is saved here, not by pair_decide, so its failure would never reach the wizard */
+        saved = bandplan_save();
+    }
 #ifndef BPW_FAULT_ADOPT_NO_RELAND   /* R-C3: bandplanwirehost FAILS */
     g_fh_last_ctr = 0xFFFFFFFFu;    /* an adopted plan re-lands at the next service tick: the landing guard would keep
                                      * the old set's channel up to 8 s (to the next dwell edge) while the master already
                                      * hops the new one */
 #endif
-    /* survive the reboot, like any adopted config — and say when it did not: a plan that arrives after the pairing's
-     * confirm is saved here, not by pair_decide, so its failure would never reach the wizard */
-    int saved = bandplan_save();
     /* A plan that spans both bands is a warning, not an info. This is the path where nobody asked a question: the plan
      * arrived, nobody typed anything, and `plan show`'s configure-time warning is never reached. Every range is
      * individually legal so the accept above is correct, but a two-band plan is worth saying so on the screen. The
@@ -529,6 +646,7 @@ static void bpw_pair_snapshot(void)
 }
 static void bpw_pair_restore(void)
 {
+    g_bpw_filed.held = 0u;              /* #114: a pairing's plan held for another channel goes with the undo */
     if (!g_bpw_pair_snap.held) return;
 #ifndef BPW_FAULT_UNDO_NO_RESTORE        /* R-C3: the undo keeps the pairing's mastership/plan -> bpwrxhost FAILS */
     g_bp = g_bpw_pair_snap.bp; g_ms = g_bpw_pair_snap.ms; g_bp_seq = g_bpw_pair_snap.seq; g_bp_term = g_bpw_pair_snap.term;
@@ -569,6 +687,25 @@ static int bpw_pair_master_push(uint32_t peer)
     return 1;
 }
 
+/* A JOIN's plan handover (pair_wire.inc.c): the inviter's plan, to the joiner, as a pairing hands it over — individually
+ * under stock's ARQ, advert then chunks, the pairing's outcome read off it — but WITHOUT a new term. The inviter is the
+ * net's master already and changes nothing of its own: no seizure, no save. The joiner adopts it as its pairing peer's
+ * (pair_joining_from: whatever its own version), and with it the master's term and identity. 1 = started. */
+static int bpw_join_push(uint32_t peer)
+{
+    bpw_ho_set(0); g_bpw_ho_noclock = 0;
+    if (!bp_total() || !peer) return 0;
+#ifdef BPW_FAULT_JOIN_SEIZES          /* R-C3: the join's handover seizes mastership like a pairing's -> bpwrxhost FAILS */
+    (void)bp_force_master();
+#endif
+    ctlb_arq_abort();                   /* the handover starts with the ARQ empty (bpw_pair_master_push says why) */
+    g_bpw_pair_peer = peer;
+    g_bpw_pair_due  = 1u;               /* bpw_service keys it */
+    g_bpw_pair_next = 0u;
+    bpw_ho_set(1); g_bpw_ho_fail0 = g_ctlb_arq_failed;
+    return 1;
+}
+
 static void bpw_report(void)
 {
     puts_("  sync: adv tx="); putdec(g_bpw_adv_tx); puts_("/rx="); putdec(g_bpw_adv_rx);
@@ -576,8 +713,11 @@ static void bpw_report(void)
     puts_("  applied="); putdec(g_bpw_applied); puts_(" rejected="); putdec(g_bpw_rejected);
     puts_(" other-net="); putdec(g_bpw_othernet);         /* another channel's adverts / plans, left alone */
     puts_("  pair-handover="); putdec(g_bpw_pair_push);   /* plans handed over as the pairing initiator */
+    puts_(" filed-other="); putdec(g_bpw_filed_other);   /* pairing plans filed on the net's channel, not the one in use (#114) */
     puts_("\n  grant tx="); putdec(g_bpw_grant_tx); puts_("/rx="); putdec(g_bpw_grant_rx); puts_(" refused="); putdec(g_bpw_grant_refused);
+    puts_(" noplan="); putdec(g_bpw_grant_noplan);        /* grants to this radio refused: no plan to assert with (#118) */
     puts_(" reclaim="); putdec(g_bpw_reclaim);            /* grant/reclaim mastership handover */
+    puts_(" reg-tx-fail="); putdec(g_bpw_reg_tx_fail);    /* registry sends refused before the air (`plan net`) */
     if(g_bpw_mismatch)
         puts_("\n  Warning: PLAN MISMATCH — a peer advertised the SAME version with a DIFFERENT digest."
               " Neither side can tell which is right; compare and re-save.");
@@ -600,8 +740,9 @@ static int  bpw_key_begin(void) { return ctlb_key_begin(); }
 static void bpw_key_end(void)   { ctlb_key_end(); }
 
 /* The Hop Plan page's Send to Net requests the send; bpw_service keys it. The page runs from settings_drain() — no
- * bus, no bracket — so it must never key itself (check_ctl_keyers rule 7). Refused with no seed: bpw_service does
- * nothing until there is one, so a request taken now would key unannounced at the next pairing. */
+ * bus, no bracket — so it must never key itself (check_ctl_keyers rule 7). The console's `plan push` is the same
+ * request (R-U1, check_ui_console_parity rule 8). Refused with no seed: bpw_service does nothing until there is one,
+ * so a request taken now would key unannounced at the next pairing. */
 static int bpw_net_request(void)
 {
     if (!ctlm_seed_present()) return 0;
@@ -610,7 +751,7 @@ static int bpw_net_request(void)
 }
 static void bpw_service(uint32_t now_ms)
 {
-    if (!bp_total() || !ctlm_seed_present()) return;
+    if (!ctlm_seed_present()) return;
     if (g_tx_active || radio_rx_call_active()) return;   /* never over a call or a keyed PA */
     /* And never while a console command owns the radio. bpw_service keys, and keying from the service thread while the
      * console thread is already driving a keyed exchange of its own rebooted a pairing initiator mid-beacon (every TX
@@ -619,6 +760,18 @@ static void bpw_service(uint32_t now_ms)
      * respect it, not less. The advert is not urgent: it simply goes out on the next service pass after the command
      * hands the radio back. */
     if (g_radio_cmd_owns) return;
+    nreg_service();                                      /* a merged registry is stored here, never mid-call */
+    /* The registry after a join (and `plan net send`) — part of the user's invite, so above the Plan Advert gate; a group
+     * send, after the joiner's linger, when both radios are back on the net's channel. Not a plan's business: a net
+     * with no hop plan sends it too. It waits for a handover or a grant in flight (they own the keyer's turn). */
+    if (nreg_bcast_due(now_ms) && g_bpw_ho != 1 && !g_bpw_pair_due && !g_bpw_grant_due) {
+        if (!bpw_key_begin()) return;                 /* not now: still due */
+        nreg_bcast_done(now_ms);
+        if (bpw_reg_send()) ui_notify(UI_INFO, "NET LIST SENT"); else ui_notify(UI_WARN, "NET LIST NOT SENT");
+        bpw_key_end();
+        return;
+    }
+    if (!bp_total()) return;                             /* everything below is the plan's */
 
     /* The reclaim. If a grant this radio issued was never asserted by its deadline, take mastership back at term+2
      * (ms_tick). k_ticks is the same clock ms_grant stamped ho_deadline_ms with. Autonomous (above the auto-TX gate) so
@@ -626,11 +779,14 @@ static void bpw_service(uint32_t now_ms)
      * user ran `plan grant`.
      * A reclaim cancels the grant still being aired: sending CFG_GRANT on after this radio took mastership back would
      * let the successor adopt term+1 while both radios asserted master. */
+    /* The reclaim is said: a grant the successor refused (#118: no plan; or stale) or never heard would otherwise end in
+     * an unexplained "FH MASTER ASSERT" on the radio that granted it. */
     if (ms_tick(&g_ms, k_ticks) == MS_ADVERTISE) { g_bpw_reclaim++; g_bpw_adv_due = 1u;
 #ifndef BPW_FAULT_GRANT_SURVIVES_RECLAIM     /* R-C3 */
                                                    g_bpw_grant_due = 0u;
 #endif
                                                    g_bp_term = g_ms.term;   /* the selected plan, under the reclaimed term */
+                                                   ui_notify(UI_WARN, "FH GRANT NOT TAKEN");
                                                  }
 
     /* Send the grant (`plan grant`) — user-initiated, above the gate, like the pairing handover. Reuses
@@ -650,6 +806,10 @@ static void bpw_service(uint32_t now_ms)
         g_bpw_grant_due--;
         g_bpw_pair_next = now_ms + BPW_PAIR_GAP_MS; if (!g_bpw_pair_next) g_bpw_pair_next = 1u;
         if (!bpw_key_begin()) { g_bpw_grant_due++; return; }   /* not now: the try is not spent */
+        /* the registry first: mastership is granted with what the master knows of the net (net_reg.inc.c) */
+#ifndef BPW_FAULT_GRANT_WITHOUT_REG     /* R-C3: bpwrxhost t_grant_carries_registry FAILS */
+        (void)bpw_reg_send();
+#endif
         if (bpw_send_grant(g_bpw_grant_to, g_bpw_grant_term)) ui_notify(UI_INFO, "FH GRANT TX");
         bpw_key_end();
         return;
@@ -691,8 +851,8 @@ static void bpw_service(uint32_t now_ms)
     /* Send to Net (the Hop Plan page) — a user action, so above the Plan Advert gate and below the call/PA guards, and
      * keyed here, inside the bracket. Keyed from settings_drain() (no bus, no bracket) it brought the master's SCT down
      * mid-push (codec NOREPLY through the SCT relay + E-0202) and the slave got the chunks alone, which a peer drops when
-     * no advert named the blob. So: the advert first, then the chunks, to the group — what the console's `plan advert` +
-     * `plan push` send. A group send is unacknowledged (stock gives it no retry): a peer that missed it converges at the
+     * no advert named the blob. So: the advert first, then the chunks, to the group — for the page and for the console's
+     * `plan push` alike. A group send is unacknowledged (stock gives it no retry): a peer that missed it converges at the
      * next advert exchange. */
     if (g_bpw_net_due) {
         if (g_bpw_ho == 1) return;                    /* a handover owns the ARQ: still due */

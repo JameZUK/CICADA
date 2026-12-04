@@ -13,8 +13,9 @@ a dirty-tree build cannot be traced to a commit (R-D1).
 
 THREE PATHS, BECAUSE TWO KINDS OF IMAGE AND ONE BROKEN RADIO
 ------------------------------------------------------------
-  who=tx|rx|monitors   our monitor, via its own `dfu` self-flash (dfu_send.py). No buttons. The 512 KB
-                       staging area at 0x08080000 bounds this path to images that fit it.
+  who=tx|rx|m<i>|monitors   our monitor, via its own `dfu` self-flash (dfu_send.py). No buttons. The 512 KB
+                       staging area at 0x08080000 bounds this path to images that fit it. m<i> is the site's member i
+                       (as the run log tags it); monitors = EVERY member, since the radios of one net update together.
   who=oracle           a patched STOCK image (~936 KB). Too big for the staging area, so it goes over
                        the USB bootloader (flash_serial.py), which needs the radio held in update mode
                        by hand (PTT + top button at power-on) to START. Nothing is required AFTER the
@@ -45,8 +46,8 @@ THREE PATHS, BECAUSE TWO KINDS OF IMAGE AND ONE BROKEN RADIO
 
   who=new              our MONITOR onto a radio that is NOT yet ours, held in the bootloader (a unit swap). Target =
                        the ONE GD32 in update mode (read-only probe of each; refuses unless exactly one); its new monitor id is discovered and
-                       verified by `id` stamp, then logged for DMR_TX_ID/DMR_RX_ID.
-Args: who=monitors|tx|rx|oracle|recover|new   bin=<path on the bench host>   stamp=<build hash>
+                       verified by `id` stamp, then logged for the site's members (or DMR_TX_ID/DMR_RX_ID).
+Args: who=monitors|tx|rx|m<i>|oracle|recover|new   bin=<path on the bench host>   stamp=<build hash>
       [target=tx|rx  (who=recover)]   [stock=1 ack=wipes-config (who=recover)]   [magic=a11846c5]
       [both=1 (who=monitors, a build not yet verified on hardware)]
 Never keys the PA. PASS (exit 0) = the image is proven to have landed (`id` stamp, or ring magic for a stock image).
@@ -434,10 +435,19 @@ def _canary_guard(ctx, who, stamp, args):
     ctx.log("  ⛔ REFUSED: %s has never been verified on hardware, and who=monitors would flash EVERY "
             "radio at once." % stamp)
     ctx.log("     Flash ONE first:  benchctl.py run flash who=tx  bin=... stamp=%s" % stamp)
-    ctx.log("     then the other:   benchctl.py run flash who=rx  bin=... stamp=%s" % stamp)
+    ctx.log("     then the others, one at a time:  who=rx (and who=m2 ... for any further member)  stamp=%s" % stamp)
     ctx.log("     A build that has never run on hardware must not take out the bench in one command.")
     ctx.log("     Override with both=1 only for an image you KNOW is good (e.g. a recovery reflash).")
     return False
+
+
+def _targets(B, who):
+    """who= -> the monitor radios a self-flash writes, or None for a name that is not one: tx, rx or m<i> (one radio, by
+    its run-log tag), monitors (every member of the bench: the radios of one net update together)."""
+    if who == "monitors":
+        return list(B.bench_serials())
+    tags = dict(B.bench_ids())
+    return [tags[who]] if who in tags else None
 
 
 def run(ctx, args):
@@ -463,7 +473,7 @@ def run(ctx, args):
         stamp = args.get("stamp", "")
         if not stamp or "*" in stamp:
             ctx.log("who=new needs a CLEAN stamp= (commit, rebuild) — got %r" % stamp); return 1
-        known = {B.TX_ID, B.RX_ID}
+        known = set(B.bench_serials())
         # Not by port: elimination by remembered USB port (oracle_dfu_dev) can pick the STOCK ORACLE when the new radio
         # is plugged into a retired radio's old port, so elimination excludes it and leaves the oracle as the "only"
         # candidate. For a swap the identity is what the person at the bench physically controls (WHICH radio is in
@@ -502,8 +512,8 @@ def run(ctx, args):
                 return 1
         if sid is None:
             ctx.log("  new: no new monitor enumerated within 120 s after the write"); return 1
-        ctx.log("  new: the radio now runs the monitor as %s (About: R-%s) — use DMR_TX_ID/DMR_RX_ID=%s for a role"
-                % (sid, sid[-4:].lower(), sid))
+        ctx.log("  new: the radio now runs the monitor as %s (About: R-%s) — add it to the site's radios and members, or "
+                "use DMR_TX_ID/DMR_RX_ID=%s for a role" % (sid, sid[-4:].lower(), sid))
         return 0 if _verify_stamp(ctx, B, sid, stamp) else 1
     if who == "oracle":
         if args.get("step", "write") == "verify":
@@ -567,9 +577,10 @@ def run(ctx, args):
             return 0 if _oracle_verify(ctx, B, magic, find=lambda: BL.dfu_dev_for(sid)) else 1
         return 0 if _verify_stamp(ctx, B, sid, stamp) else 1
 
-    targets = {"tx": [B.TX_ID], "rx": [B.RX_ID], "monitors": [B.TX_ID, B.RX_ID]}.get(who)
+    targets = _targets(B, who)
     if targets is None:
-        ctx.log("who= must be tx, rx, monitors, oracle, recover or new (got %r)" % who)
+        ctx.log("who= must be tx, rx, m<i> (a member: %s), monitors, oracle, recover or new (got %r)"
+                % (" ".join(t for t, _ in B.bench_ids()), who))
         return 1
 
     ctx.log("flashing %s with %s, expecting build %s"
@@ -643,6 +654,17 @@ def _selftest():
     # a young boot waits the window out before reading
     slept.clear(); c = Ctx(); _boot_event_check(c, mk(7, "faults this session: 0   last=-"), "T", _sleep=slept.append, _capture=cap)
     if slept != [BOOT_WINDOW_S - 7]: bad.append("young boot: slept %r, want [%d]" % (slept, BOOT_WINDOW_S - 7))
+    # who= on a three-member bench: monitors is EVERY member (the pair-only mapping it replaced leaves the third behind)
+    fb = types.SimpleNamespace(bench_ids=lambda: [("tx", "T"), ("rx", "R"), ("m2", "M")], bench_serials=lambda: ["T", "R", "M"],
+                               TX_ID="T", RX_ID="R")
+    def targets_ok(fn):
+        return fn(fb, "monitors") == ["T", "R", "M"] and fn(fb, "m2") == ["M"] and fn(fb, "rx") == ["R"] \
+            and fn(fb, "m3") is None and fn(fb, "both") is None
+    if not targets_ok(_targets):
+        bad.append("who= targets on three members: monitors=%r m2=%r m3=%r" % (_targets(fb, "monitors"), _targets(fb, "m2"),
+                                                                                _targets(fb, "m3")))
+    if targets_ok(lambda B_, who: {"tx": [B_.TX_ID], "rx": [B_.RX_ID], "monitors": [B_.TX_ID, B_.RX_ID]}.get(who)):
+        bad.append("who= targets: the check passes the pair-only mapping — it proves nothing")
     print("flash selftest:", "PASSED" if not bad else "FAILED %s" % bad)
     return 1 if bad else 0
 

@@ -40,13 +40,20 @@ stock radio does not know where to listen.
 
 ## Can I use more than two radios?
 
-Not as one encrypted net. Pairing is between two radios, and the encryption divides its key space between exactly two
-radios on one seed. Pairing a third radio with either one gives those two a new seed and leaves the other behind.
+Yes. Pair the first two, then the net's plan master invites each further radio ([adding a radio to your
+net](pairing.md#adding-a-radio-to-your-net)): the new radio types the code as for pairing and receives the net's
+existing secret, a member number and the hop plan, while every radio already in the net keeps its key and settings.
+Every encrypted call is keyed for its sender's DMR ID, so two radios never share keys even when they start an over the
+same way. That is why each radio in a net needs a DMR ID of its own, and keeps it while it holds the key.
+
+There is no set limit on the number of radios. What a larger net does cost: one radio talks at a time (it is one
+channel); Radio Check and the range test ask each radio in turn, about 2 seconds a radio; and a radio leaves the net
+only by wiping its key, so removing a member means pairing the rest again.
 
 ## Do both radios need the same firmware?
 
-Yes. Update every radio of a pair to the same build. A change to an over-the-air format can stop radios on different
-builds from talking to each other.
+Yes. Update every radio of a net to the same build, at the same time. A change to an over-the-air format can stop radios
+on different builds from talking to each other.
 
 ## Do I have to set anything up before pairing?
 

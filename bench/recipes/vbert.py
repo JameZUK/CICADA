@@ -11,7 +11,10 @@ ARMS (default, control first AND last, R-P3): clear-fixed, enc-fixed, clear-fh, 
   clear = TX `dmr2 tx dN plain`, RX `ptt enc 0` (restored)  ·  enc = the product path (v3 AES)
   fixed = both radios on 440.000 (the preflight's hop clear)  ·  fh = both `plan load stored ; hop on` (digests must match)
 Each arm runs BOTH directions (dir=both): rx2tx then tx2rx (rx2tx = the RX-role radio sends to the TX-role radio,
-tx2rx the reverse; benchlib roles, sender/receiver named explicitly, so no role swap is needed). The SENDER is capped at its link level (benchlib.LINK_APC):
+tx2rx the reverse; benchlib roles, sender/receiver named explicitly, so no role swap is needed). dir=matrix runs every
+ORDERED pair of the bench's members instead (three radios: six directions, named tx2rx, rx2tx, tx-m2, m2-tx, rx-m2,
+m2-rx), every member prepared, on the arm's FH state and on one plan; it needs every member healthy (ALL_MEMBERS) and
+each sender's own link level. The SENDER is capped at its link level (benchlib.LINK_APC):
 at Low or above the bench overloads the receiver, and that is not what this measures.
 A LINK LEVEL IS A NUMBER FOR THE FREQUENCIES IT WAS MEASURED ON: the cap is looked up for what the arm
 transmits on (the radio's own `hop` ranges, or its tuned channel), and an arm on frequencies the level was never measured
@@ -23,7 +26,7 @@ frames, frames-ok %, first-lock ms, worst poll window, the per-bit-position erro
 the per-channel table; then a per-arm/direction summary and the enc−clear BER delta. vbert_<arm>_<dir>.csv = the
 per-poll time series (t_s, khz, sf, ok, muted, unmatched, lost, dup, biterr, rssi = the receiver's 0x1B hi byte).
 
-Args: arms=clear-fixed,enc-fixed,clear-fh,enc-fh,clear-fixed  dir=both|rx2tx|tx2rx  secs=290 (< MP_PA_INTERLOCK_S)
+Args: arms=clear-fixed,enc-fixed,clear-fh,enc-fh,clear-fixed  dir=both|rx2tx|tx2rx|matrix  secs=290 (< MP_PA_INTERLOCK_S)
       (dir=c2d / d2c, the older names, are accepted as rx2tx / tx2rx)
       overs=1 (per arm+direction)  poll=5  freq=440000  txpat=6 (0 = the NEGATIVE CONTROL: real AMBE, the receiver
       must report ~all unmatched)  txapc=link  rxcap=1 (dump the receiver's raw delivered sub-frames of each over to
@@ -228,14 +231,18 @@ if __name__ == "__main__":                       # the offline --selftest from t
 import _common as C
 
 RX_REQUIRED = True
-DIRS = ("rx2tx", "tx2rx")                     # rx2tx: the RX-role radio sends, the TX-role radio receives; tx2rx the reverse
+# rx2tx: the RX-role radio sends, the TX-role radio receives; tx2rx the reverse (C.dir_label names every direction)
 DIR_ALIASES = {"c2d": "rx2tx", "d2c": "tx2rx"}   # the names older bench scripts pass for the same two directions
 
 
-def _dirs(dmode, rxr, txr, aliases=DIR_ALIASES):
-    """dir= -> [(sender, receiver)] in run order, or None for a name that is not a direction."""
-    return {"rx2tx": [(rxr, txr)], "tx2rx": [(txr, rxr)],
-            "both": [(rxr, txr), (txr, rxr)]}.get(aliases.get(dmode, dmode))
+def _dirs(dmode, rxr, txr, aliases=DIR_ALIASES, members=None):
+    """dir= -> [(sender, receiver)] in run order, or None for a name that is not a direction. matrix = every ordered pair
+    of `members` (default the pair)."""
+    return {"rx2tx": [(rxr, txr)], "tx2rx": [(txr, rxr)], "both": [(rxr, txr), (txr, rxr)],
+            "matrix": C.pairs(members or [txr, rxr])}.get(aliases.get(dmode, dmode))
+
+
+ALL_MEMBERS = lambda args: DIR_ALIASES.get(args.get("dir", "both"), args.get("dir", "both")) == "matrix"   # matrix drives every member
 KEEP_TIMESYNC = lambda args: bool(args.get("tsync")) or args.get("bg", "0") not in ("0", "")   # tsync= arms run `rtc sync req`; bg=1 keeps background sync running
 STOCK_TARGET = True          # target=rx: the receiver is on stock; benchctl skips ITS preflight; the run is sender-only
 
@@ -2372,6 +2379,9 @@ def run(ctx, args):
     txpat = args.get("txpat", "6")
     dmode = DIR_ALIASES.get(args.get("dir", "both"), args.get("dir", "both"))
     rxr, txr = C.B.RX_ID, C.B.TX_ID                    # the RX-role and TX-role radios (benchlib roles)
+    if dmode == "matrix" and (args.get("target") or "net2" in args):
+        ctx.log("dir=matrix drives every member: target= (one radio on stock) and net2= (the RX radio on another net) are "
+                "pair modes"); return 1
     caps  = [c.strip() for c in args.get("txapc", "link").split(",") if c.strip()]
     # rxwalk=<reg>:<val>,... (HEX): mid-over AT1846S writes on the RECEIVER, one per step; see _over.
     try:
@@ -2398,13 +2408,13 @@ def run(ctx, args):
             return _stock_tx_ref(ctx, txr, rxr, freq, max(10, min(secs, 60)), overs, int(args.get("rxcap_at", "8")))
         fl = [int(x) for x in args.get("freqs", "").split(",") if x.strip()]   # DECIMAL kHz, like freq=
         return _stock_rx_steps(ctx, txr, freq, secs, caps, max(5, int(args.get("gap", "15"))), int(args.get("arm", "60")), fl or None)
-    dirs = _dirs(dmode, rxr, txr)
+    dirs = _dirs(dmode, rxr, txr, members=C.members())
     if not dirs:
-        ctx.log("dir= must be both, rx2tx or tx2rx (or the older c2d / d2c)"); return 1
+        ctx.log("dir= must be both, rx2tx, tx2rx or matrix (or the older c2d / d2c)"); return 1
     for a in arms:
         if a not in ("clear-fixed", "enc-fixed", "clear-fh", "enc-fh"):
             ctx.log("unknown arm %r" % a); return 1
-    sids = (C.B.TX_ID, C.B.RX_ID)
+    sids = tuple(C.members()) if dmode == "matrix" else (C.B.TX_ID, C.B.RX_ID)
     global PACHECK, AMPCHECK, RXFG, TXCAP, TXTAPE, TXTAIL, KEYAT, KEY, BFH, SCREEN, REKEY, REKEY_HOLD, CONCEAL, CLPARK, NET2, TAPS, TAPS_EDGE, DUEL, BUSY, NIBGUARD
     if "net2" in args:
         NET2 = net2_of(args["net2"])
@@ -2505,6 +2515,9 @@ def run(ctx, args):
         # the second one waits behind the first, so neither measures what it says. One user of a port at a time.
         ctx.log("rxfg=1 and headkey=1 both hold the receiver's console across the key — run them separately"); return 1
     ctx.log("=== vbert: arms %s · dir %s · %d × %d s per arm+direction · poll %d s · txpat %s ===" % (arms, dmode, overs, secs, poll, txpat))
+    if dmode == "matrix":
+        ctx.log("  matrix: %d members (%s), %d directions: %s" % (len(sids), ", ".join("%s=%s" % (C.member_tag(x), x) for x in sids),
+                                                                 len(dirs), " ".join(C.dir_label(a_, b_) for a_, b_ in dirs)))
     if any(a.startswith("enc") for a in arms):
         for sid in sids:
             m = re.search(r"LIVE:.*?\benc=(\w+)", C.B.mon(sid, "cfg show", read_secs=8) or "")
@@ -2585,7 +2598,7 @@ def run(ctx, args):
                                 tr = _tap_burst(ctx, snd, rcv, sched, "%s %s s%d #%d%s" % (arm, tag_dir, si + 1, k + 1,
                                                 "" if lead is None else " edge-%d" % lead), lead)
                                 if tr:
-                                    tap_results.append((arm, ("rx2tx" if snd == rxr else "tx2rx"), si, tr))
+                                    tap_results.append((arm, C.dir_label(snd, rcv), si, tr))
                 finally:
                     C.B.mon(snd, "hw txpat 0", read_secs=6)
                     if cap:
@@ -2595,16 +2608,16 @@ def run(ctx, args):
                 try:
                     for gap in REKEY:
                         for k in range(overs):
-                            rkc = ctx.artifact("rxcap_rekey_a%d_%s_%s_g%d_%d.txt" % (ai, arm, ("rx2tx" if snd == rxr else "tx2rx"),
+                            rkc = ctx.artifact("rxcap_rekey_a%d_%s_%s_g%d_%d.txt" % (ai, arm, C.dir_label(snd, rcv),
                                                                                      gap, k + 1)) \
                                 if args.get("rxcap", "0") not in ("0", "") else None
-                            rkt = ctx.artifact("rxtape_rekey_a%d_%s_%s_g%d_%d.txt" % (ai, arm, ("rx2tx" if snd == rxr else "tx2rx"),
+                            rkt = ctx.artifact("rxtape_rekey_a%d_%s_%s_g%d_%d.txt" % (ai, arm, C.dir_label(snd, rcv),
                                                                                       gap, k + 1)) \
                                 if args.get("rxtape", "0") not in ("0", "") else None
                             rr = _rekey_pair(ctx, snd, rcv, secs, gap, "%s %s pair %d" % (arm, tag_dir, k + 1),
                                              REKEY_HOLD, rkc, trace=("fh" in arm and BFH != "0"), rxtape_path=rkt)
                             if rr:
-                                rekey_results.append((arm, ("rx2tx" if snd == rxr else "tx2rx"), rr))
+                                rekey_results.append((arm, C.dir_label(snd, rcv), rr))
                 finally:
                     C.B.mon(snd, "hw txpat 0", read_secs=6)
                     if cap:
@@ -2612,10 +2625,10 @@ def run(ctx, args):
                 continue
             try:
                 for k in range(overs):
-                    csv = ctx.artifact("vbert_a%d_%s_%s_%d.csv" % (ai, arm, ("rx2tx" if snd == rxr else "tx2rx"), k + 1))
-                    rxc = ctx.artifact("rxcap_a%d_%s_%s_%d.txt" % (ai, arm, ("rx2tx" if snd == rxr else "tx2rx"), k + 1)) \
+                    csv = ctx.artifact("vbert_a%d_%s_%s_%d.csv" % (ai, arm, C.dir_label(snd, rcv), k + 1))
+                    rxc = ctx.artifact("rxcap_a%d_%s_%s_%d.txt" % (ai, arm, C.dir_label(snd, rcv), k + 1)) \
                         if args.get("rxcap", "0") not in ("0", "") or ref else None
-                    rtag = "a%d_%s_%s_%d" % (ai, arm, ("rx2tx" if snd == rxr else "tx2rx"), k + 1)
+                    rtag = "a%d_%s_%s_%d" % (ai, arm, C.dir_label(snd, rcv), k + 1)
                     hrf = {}
                     def _key(): hrf["iq"], hrf["p"] = _ref_start(ctx, snd, freq, secs + 15, rtag)
                     fin, txp, rows, relayed = _over(ctx, snd, rcv, secs, poll, plain, csv, rxc, int(args.get("rxcap_at", "0")),
@@ -2639,7 +2652,7 @@ def run(ctx, args):
                         if r is not None:
                             r["ref"] = rr
                     if r:
-                        results.append((arm, ("rx2tx" if snd == rxr else "tx2rx"), r))
+                        results.append((arm, C.dir_label(snd, rcv), r))
             finally:
                 C.B.mon(snd, "hw txpat 0", read_secs=6)
                 if cap:
@@ -2727,7 +2740,7 @@ def run(ctx, args):
                    ("%.2e" % r["ber"]) if r["ber"] is not None else "?", r["lost"], r["unmatched"], r["dup"], r["reord"],
                    r["lock"], ",".join(r["nc"]) or "-"))
     for fh in ("fixed", "fh"):
-        for d in DIRS:
+        for d in dict.fromkeys(dd for _a, dd, _r in results):     # every direction that ran, in run order
             cl = [r for a, dd, r in results if a == "clear-" + fh and dd == d and r["ber"] is not None]
             en = [r for a, dd, r in results if a == "enc-" + fh and dd == d and r["ber"] is not None]
             if cl and en:
@@ -3353,6 +3366,13 @@ def _selftest():
           and _dirs("d2c", "R", "T") == _dirs("tx2rx", "R", "T") and _dirs("x2y", "R", "T") is None,
           [("an older script's dir=c2d refused", _dirs("c2d", "R", "T", aliases={}) is not None),
            ("c2d and d2c swapped", _dirs("c2d", "R", "T", aliases={"c2d": "tx2rx"}) == [("R", "T")])])
+    _mx = [("T", "R"), ("T", "M"), ("R", "T"), ("R", "M"), ("M", "T"), ("M", "R")]
+    check("dir=matrix = every ordered pair of the members (three radios: six directions); with no members, the pair",
+          _dirs("matrix", "R", "T", members=["T", "R", "M"]) == _mx and _dirs("matrix", "R", "T") == [("T", "R"), ("R", "T")]
+          and ALL_MEMBERS({"dir": "matrix"}) and not ALL_MEMBERS({"dir": "both"}) and not ALL_MEMBERS({}),
+          [("one direction per pair (combinations, not ordered pairs)",
+            [(a, b) for i, a in enumerate("TRM") for b in "TRM"[i + 1:]] == _mx),
+           ("the pair's two directions only", _dirs("both", "R", "T") == _mx)])
     print("vbert selftest: %s" % ("PASS" if not bad else "%d FAILED" % bad))
     return 1 if bad else 0
 

@@ -1156,6 +1156,42 @@ static uint8_t g_lcseq_f[LCSEQ_N], g_lcseq_l[LCSEQ_N], g_lcseq_n = 0;
 /* call_wire.inc.c is included much later (it needs ui/tones/ctl_burst_tx); a forward-declared
  * function is the only way to reach it from this driver-layer file. */
 static void call_rx_lc(const uint8_t *b, int n);
+
+/* Whether a receiver knows the talker when it locks: the evidence a voice key bound to the talker's DMR ID depends on,
+ * since such a key can only be derived once the talker is known. Per crypto arm (each call onset, and each re-arm):
+ * which LC burst first named the talker (the voice LC header, the embedded LC mid-call, or the terminator), whether
+ * that came before the v3 session's first lock, and how long after it when it did not. `never` counts arms that
+ * locked and ended without ever naming the talker. Printed by `dmr2 stat` as "talker-at-lock:"; the counters are
+ * since boot, so a measurement is the difference of two readings. */
+static struct {
+    uint32_t arms, locks, known, unknown, late, late_sum_ms, late_max_ms, never, hdr, emb, term, lock_ms;
+    uint8_t  have, locked;
+} g_tal;
+static inline void tal_arm(void)
+{
+    if (g_tal.locked && !g_tal.have) g_tal.never++;
+    g_tal.arms++; g_tal.have = 0; g_tal.locked = 0;
+}
+/* An LC naming a talker was parsed (call_rx_lc). dtype is the burst's data type: low nibble 2 = terminator with LC,
+ * bit 4 set = the embedded LC of a voice superframe (0x11), otherwise the voice LC header (0x01). now = the caller's
+ * millisecond clock (the helpers stay inline and clock-free, so the host tests that include this file need neither). */
+static inline void tal_src(uint8_t dtype, uint32_t now)
+{
+    if (g_tal.have) return;
+    g_tal.have = 1;
+    if ((dtype & 0x0Fu) == 0x02u) g_tal.term++; else if (dtype & 0x10u) g_tal.emb++; else g_tal.hdr++;
+    if (g_tal.locked) {
+        uint32_t d = now - g_tal.lock_ms;
+        g_tal.late++; g_tal.late_sum_ms += d; if (d > g_tal.late_max_ms) g_tal.late_max_ms = d;
+    }
+}
+/* After every frame feed: the first lock of this arm. */
+static inline void tal_lock(int v3_locked, uint32_t now)
+{
+    if (g_tal.locked || !v3_locked) return;
+    g_tal.locked = 1; g_tal.locks++; g_tal.lock_ms = now;
+    if (g_tal.have) g_tal.known++; else g_tal.unknown++;
+}
 /* fwd: mode_dmr.inc.c, same TU, included later. The one way to say "the far end ended its over": mode_dmr owns the
  * call-active predicate and this file must not keep a second opinion. */
 static void radio_call_end_note(void);

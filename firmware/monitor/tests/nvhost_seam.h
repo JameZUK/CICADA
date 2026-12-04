@@ -26,13 +26,17 @@ static int hio_isbad(void *c, uint32_t b) { (void)c; return g_sim[b].bad; }
 static nv_io g_hnv_io = { hio_read, hio_erased, hio_program, hio_erase, hio_isbad, 4u, 0 };
 static nv_state g_hnv; static int g_hnv_scanned;
 static int g_nvs_refuse;                  /* the next put / delete is REFUSED (an un-armed radio, a refused write): nothing changes */
+static int g_nvs_cut = -1;                /* a power cut after this many more puts: every later one is lost (-1 = none) */
 static void hnv_ready(void) { if (!g_hnv_scanned) { nv_scan(&g_hnv_io, &g_hnv); g_hnv_scanned = 1; } }
 static void hnv_reboot(void) { memset(&g_hnv, 0, sizeof g_hnv); g_hnv_scanned = 0; nandsim_power_on(); }   /* RAM gone, the chip kept */
 static void hnv_blank(void) { for (uint32_t b = 0; b < SIM_BLOCKS; b++) nandsim_blank(b); hnv_reboot(); }
 static int nvs_get(uint32_t id, uint32_t ver, void *dst, uint32_t n)
 { hnv_ready(); return nv_get_exact(&g_hnv_io, &g_hnv, id, ver, (uint8_t *)dst, n); }
 static int nvs_put(uint32_t id, uint32_t ver, const void *src, uint32_t n)
-{ if (g_nvs_refuse) { g_nvs_refuse = 0; return 0; } hnv_ready(); return nv_put(&g_hnv_io, &g_hnv, id, ver, (const uint8_t *)src, n); }
+{ if (g_nvs_refuse) { g_nvs_refuse = 0; return 0; }
+  if (g_nvs_cut == 0) return 0;
+  if (g_nvs_cut > 0) g_nvs_cut--;
+  hnv_ready(); return nv_put(&g_hnv_io, &g_hnv, id, ver, (const uint8_t *)src, n); }
 /* the firmware's rule (flash.inc.c nvs_del): deleting what is not stored is no write at all */
 static int nvs_del(uint32_t id) { hnv_ready(); return (g_hnv.active >= 0 && g_hnv.pg[id]) ? nvs_put(id, 0u, 0, 0u) : 1; }
 /* a record written straight into the store, as another firmware would have written it (the fault injections), then a reboot */

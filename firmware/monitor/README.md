@@ -90,7 +90,6 @@ voice dpmr route <m>  WORK_MODE vocoder->host routing: speech(DEBUG_SPEECH_HPI)|
 voice dpmr report [m] REPORT_FIELD 0x1D (which fields the SCT reports back; default 0x7f)
 pair pw a|b <phrase>  start SPAKE2 passphrase pairing (prints our element to exchange)
 pair fin <peerHex64>  finish SPAKE2 -> shared 32B root loaded as the hop/voice seed (+SAS)
-pair pub | x <hex64>  X25519 public-key pairing (print our pubkey / finish with peer's)
 ```
 `P` = port letter `A`..`G`. Numbers are hex by default (`0x` optional); prefix `d` for decimal.
 

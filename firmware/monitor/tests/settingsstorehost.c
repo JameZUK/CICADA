@@ -67,6 +67,12 @@ static uint8_t  g_ui_fx = UI_FX_LIVE;
 static unsigned g_tg_follow_n; static uint32_t g_tg_follow_last;
 static void call_tg_follow(uint32_t tg) { g_tg_follow_n++; g_tg_follow_last = tg; }
 static unsigned g_id_follow_n; static void call_identity_follow(void) { g_id_follow_n++; }   /* stub (call_wire) */
+/* the one DMR ID setter (radio_id.inc.c rid_set_dmr_id; nidhost runs the real one with the freeze): the same contract —
+ * masked to 24 bits, the accept list follows, 1 set / 0 frozen / -1 a call is up; g_rid_refuse makes it refuse */
+static int g_rid_refuse = 1;
+static int rid_set_dmr_id(uint32_t id)
+{ id &= 0x00FFFFFFu; if (id == g_dmr_id) return 1; if (g_rid_refuse <= 0) return g_rid_refuse;
+  g_dmr_id = id; call_identity_follow(); return 1; }
 
 static unsigned g_pair_auto, g_pair_join; static uint32_t g_pair_join_code;
 static void pair_cmd_auto(void){ g_pair_auto++; }
@@ -92,6 +98,7 @@ static void pair_cmd_join(uint32_t c){ g_pair_join++; g_pair_join_code=c; }
 static unsigned g_pwiz_open, g_pair_cancel;
 static void pairwiz_open(void){ g_pwiz_open++; }
 static void pair_cmd_cancel(void){ g_pair_cancel++; }
+static unsigned g_pair_invite; static void pair_cmd_invite(void){ g_pair_invite++; }   /* the wizard's Invite to my net */
 
 #define UI_MSG_MAX 26
 enum { UI_INFO = 0, UI_WARN };
@@ -658,6 +665,24 @@ static void t_chan_migrate(void)
     rec(7, &r); r.type = 0u; (void)chan_put(7, &r);      /* the FM radio's channels migrated as FM: make 440 a DMR channel */
     CK(chan_select(7), "select the DMR 440"); settings_service(); settle_slot();
     CK(chan_state_stored() == 7, "...and the DMR 440 is the stored selection");
+}
+
+
+/* #114: the channel a net's plan is filed on — chan_slot_for_net over the REAL store: the preferred channel when it is of
+ * that net, else the lowest-numbered DMR channel of it, else the preferred one */
+static void t_chan_slot_for_net(void)
+{
+    reset_all(); chan_host_reset(); radio_as_loaded(440000u, MODE_DMR); boot_channels();   /* the defaults, slot 7 = 440.000 */
+    cs_rec r; const uint32_t n440_cc = (440000u << 4);
+    CK(rec(7, &r) && r.rx_khz == 440000u, "setup: slot 7 is 440.000");
+    const uint32_t n7 = n440_cc | cs_cc_of(&r);
+    CK(chan_slot_for_net(n7, 0) == 7, "★ #114 the lowest channel of the net, when the one in use is not (%d)", chan_slot_for_net(n7, 0));
+    rec(7, &r); (void)chan_put(12, &r);                                 /* a second 440.000 channel of the same Cc, slot 12 */
+    CK(chan_slot_for_net(n7, 12) == 12, "★ #114 the channel in use, when it is of the net (%d)", chan_slot_for_net(n7, 12));
+    CK(chan_slot_for_net(n7, 0) == 7, "#114 the LOWEST of two channels of the net (%d)", chan_slot_for_net(n7, 0));
+    CK(chan_slot_for_net(n7 ^ 0x1u, 2) == 2, "#114 another Cc is another net: the channel in use (%d)", chan_slot_for_net(n7 ^ 0x1u, 2));
+    rec(7, &r); r.type = 1u; (void)chan_put(7, &r); (void)chan_put(12, &r);   /* FM channels are not a DMR net's */
+    CK(chan_slot_for_net(n7, 0) == 0, "★ #114 an FM channel of the frequency is not filed on (%d)", chan_slot_for_net(n7, 0));
 }
 
 static void t_chan_select(void)
@@ -1561,17 +1586,23 @@ static uint32_t rid_dmr_id(void) { return 1000001u; }
 static int16_t  rssi_raw_rel(uint16_t r) { (void)r; return 0; }
 static char *ui_u32(char *p, uint32_t v){ char t[12]; int n=0; if(!v){*p++='0';return p;}
     while(v){t[n++]=(char)('0'+(v%10u));v/=10u;} while(n)*p++=t[--n]; return p; }
+/* the clock (rtc_hop.inc.c), with state: plausible, and an hour the test moves (#116's heard hours) */
+#define PBH_T(h) (AESFH_PB_HOUR_EPOCH + (uint32_t)(h) * 3600u + 60u)
+static uint32_t g_host_utc = PBH_T(8000u);
+static int      g_host_clock_ok = 1;
+static uint32_t rtc_read(void) { return g_host_utc; }
+static int      rtc_plausible(void) { return g_host_clock_ok; }
 #ifndef PB_SRC
 #define PB_SRC "phonebook.inc.c"
 #endif
 #include PB_SRC
 
-static void pb_host_reboot(void) { g_pb_ready = 0; g_pb_dirty = 0; g_pb_caller = 0; hnv_reboot(); }   /* RAM gone, the chip kept */
+static void pb_host_reboot(void) { g_pb_ready = 0; g_pb_dirty = 0; g_pbh_dirty = 0; g_pb_caller = 0; hnv_reboot(); }   /* RAM gone, the chip kept */
 static void pb_host_settle(void) { g_boot_ms += PB_SAVE_DEBOUNCE_MS + 1u; g_menu_ms += PB_SAVE_DEBOUNCE_MS + 1u; pb_service(); }
 static const char *pb_host_label(uint16_t idx) { static char b[32]; char *q = pb_label(b, aesfh_pb_find(&g_pb, idx), 0); *q = 0; return b; }
 static void t_pb_store(void)
 {
-    hnv_blank(); g_pb_ready = 0; g_pb_saves = g_pb_loaded = 0; g_tx_active = 0;
+    hnv_blank(); g_pb_ready = 0; g_pb_saves = g_pb_loaded = 0; g_tx_active = 0; g_pbh_dirty = 0; g_host_utc = PBH_T(8000u); g_host_clock_ok = 1;
     pb_note_heard(2u, 0x4000u); pb_learn(2u, 1000002u, "R-3C4D", 6);
     pb_note_heard(3u, 0x4000u); pb_learn(3u, 1000003u, "Hilltop", 7);
     pb_note_heard(4u, 0x4000u);                              /* present, nothing asserted: not stored */
@@ -1586,10 +1617,12 @@ static void t_pb_store(void)
          g_pb_saves - s0, host_progs() - p0); }
     pb_host_reboot();
     pb_init();
-    { aesfh_pb_entry *a = aesfh_pb_find(&g_pb, 2u), *b = aesfh_pb_find(&g_pb, 3u);
+    { aesfh_pb_entry *a = aesfh_pb_find(&g_pb, 2u), *b = aesfh_pb_find(&g_pb, 3u), *u = aesfh_pb_find(&g_pb, 4u);
       CK(g_pb_loaded == 2u && a && b && a->dmr_id == 1000002u && !strcmp(pb_host_label(2u), "R-3C4D") && !strcmp(pb_host_label(3u), "Hilltop")
-         && !a->present && !a->last_heard && !aesfh_pb_find(&g_pb, 4u),
-         "★ after a reboot both names are back — named, NOT present, not heard this boot; the unasserted peer is not (loaded=%u)", g_pb_loaded);
+         && !a->present && !a->last_heard,
+         "★ after a reboot both names are back — named, NOT present, not heard this boot (loaded=%u)", g_pb_loaded);
+      CK(u && !u->named && !u->dmr_id && !u->present && u->heard_h == 8000u,
+         "★ #116 the unasserted peer comes back only by its heard hour: unnamed, no ID, not present (%p)", (void *)u);
       CK(!(g_pb_air & 1u) && pb_name_for_dmrid(1000002u) && !strcmp(pb_name_for_dmrid(1000002u), "R-3C4D"),
          "a stored name labels a call from its DMR ID, marked as from the store"); }
     pb_learn(3u, 1000003u, "Ridge", 5);                      /* a rename: one save */
@@ -1603,9 +1636,48 @@ static void t_pb_store(void)
     pb_learn(9u, 0u, "", 0);
     CK(!aesfh_pb_find(&g_pb, 9u), "an empty identity (an older peer's tail-less message) learns nothing");
     for (uint16_t i = 20u; i < 20u + PB_STORE_N + 4u; i++) { g_menu_ms += 10u; pb_learn(i, 3000000u + i, "Peer", 4); }
+    g_host_utc += 26u * 3600u;                               /* a day on: the heard hours of 2..4 no longer bring them back */
     pb_host_settle(); pb_host_reboot(); pb_init();
     CK(g_pb.n == PB_STORE_N && aesfh_pb_find(&g_pb, 20u + PB_STORE_N + 3u) && !aesfh_pb_find(&g_pb, 2u),
        "★ more named peers than fit: the %u most recently heard are kept (n=%u)", PB_STORE_N, g_pb.n);
+}
+/* #116 (operator 2026-12-02 "Keep ramping for unheard", "Store last-heard time"): the UTC hour a peer was last heard is
+ * stamped on every authenticated message, stored once an hour at most (2 s settled, never mid-call), comes back after a
+ * reboot (so a Radio Check still expects a member it has not heard since), is forgotten after a day, needs a clock, and a
+ * new pairing clears it. */
+static void t_pb_heard_hours(void)
+{
+    aesfh_pb_entry *e;
+    hnv_blank(); g_pb_ready = 0; g_tx_active = 0; g_pbh_dirty = 0; g_host_clock_ok = 1; g_host_utc = PBH_T(8000u);
+    g_pbh_saves = g_pbh_loaded = 0;
+    pb_note_heard(5u, 0x4000u);                              /* heard, never named */
+    e = aesfh_pb_find(&g_pb, 5u);
+    CK(e && e->heard_h == 8000u && g_pbh_dirty && g_pbh_saves == 0u,
+       "★ #116 a heard peer is stamped with the clock's hour; the store waits for the 2 s settle (h=%u)", e ? e->heard_h : 0u);
+    g_tx_active = 1; pb_host_settle();
+    CK(g_pbh_saves == 0u && g_pbh_dirty, "★ #116 never mid-call: a keyed PA holds the save");
+    g_tx_active = 0; pb_host_settle();
+    CK(g_pbh_saves == 1u && !g_pbh_dirty && g_pbh_save_fail == 0u, "#116 the hour is saved once settled (saves=%u)", g_pbh_saves);
+    { const uint32_t p0 = host_progs(), s0 = g_pbh_saves;
+      for (unsigned i = 0; i < 50u; i++) { g_host_utc += 60u; pb_note_heard(5u, 0x4000u); pb_host_settle(); }   /* 50 min */
+      CK(g_pbh_saves == s0 && host_progs() == p0, "★ #116 heard again within the hour: NOTHING written (saves +%u, programs +%u)",
+         g_pbh_saves - s0, host_progs() - p0);
+      g_host_utc += 3600u; pb_note_heard(5u, 0x4000u); pb_host_settle();
+      CK(g_pbh_saves == s0 + 1u, "★ #116 the next hour: one save (saves +%u)", g_pbh_saves - s0); }
+    pb_host_reboot(); pb_init();
+    e = aesfh_pb_find(&g_pb, 5u);
+    CK(e && !e->present && !e->named && e->heard_h == 8001u && g_pbh_loaded == 1u && aesfh_pb_expected(e, pb_hour_now(), AESFH_PB_RECENT_H),
+       "★ #116 after a reboot the peer is back by its hour: not present, but a Radio Check expects it (h=%u)", e ? e->heard_h : 0u);
+    g_host_utc += 25u * 3600u; pb_host_reboot(); pb_init();
+    CK(!aesfh_pb_find(&g_pb, 5u), "★ #116 a peer last heard over a day ago is not loaded");
+    hnv_blank(); g_pb_ready = 0; g_pbh_dirty = 0; g_host_clock_ok = 0;
+    pb_note_heard(6u, 0x4000u);
+    e = aesfh_pb_find(&g_pb, 6u);
+    CK(e && e->heard_h == 0u && !g_pbh_dirty, "#116 no clock: no hour stamped, nothing to store");
+    g_host_clock_ok = 1;
+    pb_note_heard(7u, 0x4000u); pb_host_settle();
+    pb_clear(); pb_host_settle(); pb_host_reboot(); pb_init();
+    CK(!aesfh_pb_find(&g_pb, 7u), "★ #116 a new pairing (pb_clear) takes the heard hours out of the store too");
 }
 static void t_pb_label_and_caller(void)
 {
@@ -1716,9 +1788,9 @@ int main(void)
     t_enh_sound(); t_mic_gate();
     t_vocoder_stored();
     t_echo_replies_stored();
-    t_chan_migrate(); t_chan_select(); t_chan_edit_writeback(); t_chan_subaudio(); t_chan_txfreq(); t_chan_burstfh(); t_chan_fh(); t_plan_v1_upgrade(); t_plan_edit_left(); t_plan_base_copy(); t_plan_per_channel(); t_plan_wipe(); t_chan_getset(); t_chan_save_slot(); t_chan_debounce_ms(); t_chan_ptt_profile(); t_chan_leave_writeback(); t_chan_takeover(); t_chan_knob(); t_chan_knob_menu();
+    t_chan_migrate(); t_chan_slot_for_net(); t_chan_select(); t_chan_edit_writeback(); t_chan_subaudio(); t_chan_txfreq(); t_chan_burstfh(); t_chan_fh(); t_plan_v1_upgrade(); t_plan_edit_left(); t_plan_base_copy(); t_plan_per_channel(); t_plan_wipe(); t_chan_getset(); t_chan_save_slot(); t_chan_debounce_ms(); t_chan_ptt_profile(); t_chan_leave_writeback(); t_chan_takeover(); t_chan_knob(); t_chan_knob_menu();
     t_chan_new_del_name(); t_chan_refusals(); t_chan_wipe_and_wear(); t_chan_console(); t_chan_bench_not_written();
-    t_pb_store(); t_pb_label_and_caller(); t_pb_pair_and_advert(); t_pb_join_waits_for_initiator();
+    t_pb_store(); t_pb_heard_hours(); t_pb_label_and_caller(); t_pb_pair_and_advert(); t_pb_join_waits_for_initiator();
     if (fails) { printf("settingsstorehost: %d FAILED\n", fails); return 1; }
     printf("settingsstorehost: all checks passed\n");
     return 0;

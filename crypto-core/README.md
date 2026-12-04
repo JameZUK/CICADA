@@ -29,8 +29,11 @@ fixture differs from what its profile gives.
 | `ed25519.c` | Ed25519 signatures + edwards point ops | RFC 8032 + `cryptography` lib (`test_ed25519.c`) |
 | `spake2.c` | SPAKE2 PAKE (passphrase pairing over the air) | round-trip + negatives (`demo_spake2.c`) |
 | `identity.c` | fleet-CA mini-cert (Ed25519-signed identity) | `test_identity.c` |
-| `derive.c` | symmetric AESFH derivation API | lockstep demo (`demo.c`) |
-| `kex.c` | pairing (pairwise + group) + forward ratchet | end-to-end demo (`demo_kex.c`) |
+| `derive.c` | symmetric AESFH derivation API; voice key v2 (the sender's DMR ID in the derivation) | lockstep demo (`demo.c`); pinned vectors (`test_kdf_v2.c`) |
+| `kex.c` | pairing (pairwise + group), the SIV wrap with associated data, the join handover, forward ratchet | end-to-end demo (`demo_kex.c`); pinned vectors (`test_siv.c`) |
+| `replay_window.c` | per-sender control-plane replay window (128 counters, 24 senders) | model check + edges (`test_replay_window.c`) |
+| `registry.c` | the net's member registry: index → DMR ID, merge, plan-object encoding | `test_registry.c` |
+| `voice_session.c` | the v3 voice codec: per-superframe v2 keys named for the sender, the in-band IV, the receiver's lock, hold and talker | `test_voice_v3_e2e.c`, `test_v3_*.c` (captured damage), `test_voice_talker.c` (pinned keystream, the talker) |
 | (voice bridge) | per-PTT AES-CTR+CMAC over AMBE frames | TX/RX interop (`demo_voice.c`) |
 
 ## Asymmetric layer (`kex.c`) — no pre-shared seed
@@ -73,7 +76,9 @@ Both radios share a 256-bit `root_seed` (provisioned out-of-band) and a synchron
   key is unique per **(slot, tx_nonce)** — a fresh key every transmission (OTP/TOTP-style), never a
   static key.
 - **Key derivation:** `HKDF-SHA256(salt = slot‖tx_nonce, ikm = root_seed, info = "AESFH/keys/v1")`
-  → 64 bytes → `K_tx` (AES-256-CTR) ‖ `K_mac` (AES-256-CMAC).
+  → 64 bytes → `K_tx` (AES-256-CTR) ‖ `K_mac` (AES-256-CMAC). The voice session the firmware runs uses v2, the same
+  derivation with the sender's 24-bit DMR ID appended to the info (`"AESFH/keys/v2" ‖ sender`,
+  `aesfh_session_init_v2`), so two senders on one IV never share keystream; see `voice_session.h`.
 - **Voice encryption:** AES-256-CTR with counter block `tx_nonce(32) ‖ frame_index(32) ‖ ctr(64)`.
   Distinct frames/transmissions get disjoint counter regions → **keystream is never reused** (this
   is the concrete fix for the stock 16-bit-LFSR scrambler's per-frame reseed reuse).

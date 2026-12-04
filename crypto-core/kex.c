@@ -36,46 +36,115 @@ int aesfh_pair(uint8_t root[32], const uint8_t my_priv[32], const uint8_t peer_p
 #else
 #define KEX_WIPE(p, n) aesfh_wipe((p), (n))
 #endif
-/* group wrap KEK = HKDF(ECDH(ctrl,member)) -> enc(32) || mac(32) */
-static void group_kek(uint8_t enc[32], uint8_t mac[32],
-                      const uint8_t priv[32], const uint8_t peer_pub[32]){
-    uint8_t shared[32], okm[64];
-    x25519(shared, priv, peer_pub);
-    hkdf_sha256(NULL,0, shared,32, (const uint8_t*)"AESFH/group-wrap/v1",19, okm,64);
-    memcpy(enc,okm,32); memcpy(mac,okm+32,32);
-    aesfh_wipe(shared,sizeof shared); aesfh_wipe(okm,sizeof okm);
+/* SIV, not a fixed counter. A KEK can wrap more than one secret (the group KEK is a function of the (controller,
+ * member) key pair only), so a fixed CTR block would reuse the keystream when a second root is wrapped under it:
+ * ct1 ^ ct2 = root1 ^ root2, and one known root opens every other. The 16-byte tag is the CMAC of plaintext || AD and
+ * doubles as the CTR block (deterministic AEAD, the RFC 5297 shape): distinct inputs -> distinct counters; the receiver
+ * decrypts with the tag, recomputes it over what it got and the AD it expects, and refuses a mismatch.
+ * The MAC input is pt || ad with no length field: a protocol fixes its plaintext length (both sides pass it), so the
+ * split is unambiguous, and an empty AD gives the group wrap's original bytes exactly. Both halves go through one
+ * buffer `m` because aes256_cmac takes a single message. */
+static void siv_ctr(const uint8_t kek[AESFH_KEK_LEN], const uint8_t iv[16], const uint8_t *in, uint8_t *out, size_t n){
+    aes256_ctx ek;
+    aes256_init(&ek, kek);                                   /* bytes 0..31: the CTR key */
+    aes256_ctr(&ek, iv, in, out, n);
+    KEX_WIPE(&ek, sizeof ek);                                /* the expanded schedule IS the KEK */
 }
-/* SIV, not a fixed counter. The KEK is a function of the (controller, member) key pair only, so a fixed CTR block
- * would reuse the keystream when a second group root is wrapped to the same member: ct1 ^ ct2 = root1 ^ root2, and
- * one known root opens every other. The 16-byte tag is the CMAC of the PLAINTEXT and doubles as the CTR block
- * (deterministic AEAD, RFC 5297 shape): distinct roots -> distinct counters; the receiver decrypts with the tag,
- * recomputes it over what it got, and refuses a mismatch. */
+/* m[0..ptlen) holds the plaintext; the AD is appended and the tag computed over both. */
+static void siv_mac(uint8_t tag[16], const uint8_t kek[AESFH_KEK_LEN], uint8_t *m, size_t ptlen,
+                    const uint8_t *ad, size_t adlen){
+    aes256_ctx mk;
+#ifdef KEX_FAULT_AD_UNBOUND             /* fault injection (R-C3): the AD is not authenticated -> test_siv FAILS */
+    (void)ad; adlen = 0;
+#endif
+    if (adlen) memcpy(m + ptlen, ad, adlen);
+    aes256_init(&mk, kek + 32);                              /* bytes 32..63: the CMAC key */
+    aes256_cmac(&mk, m, ptlen + adlen, tag);
+    KEX_WIPE(&mk, sizeof mk);
+}
+int aesfh_siv_wrap(uint8_t *out, const uint8_t kek[AESFH_KEK_LEN], const uint8_t *ad, size_t adlen,
+                   const uint8_t *pt, size_t ptlen){
+    uint8_t m[AESFH_SIV_MAX];
+    if (ptlen + adlen > AESFH_SIV_MAX || ptlen + adlen < ptlen) return -1;
+    memcpy(m, pt, ptlen);                                    /* a copy, so out may alias pt */
+    siv_mac(out + ptlen, kek, m, ptlen, ad, adlen);          /* the tag = the SIV */
+    siv_ctr(kek, out + ptlen, m, out, ptlen);                /* the ciphertext under it */
+    KEX_WIPE(m, sizeof m);                                   /* the plaintext */
+    return 0;
+}
+int aesfh_siv_unwrap(uint8_t *pt, const uint8_t kek[AESFH_KEK_LEN], const uint8_t *ad, size_t adlen,
+                     const uint8_t *in, size_t ptlen){
+    uint8_t m[AESFH_SIV_MAX], tag[16], diff = 0;
+    unsigned i;
+    if (ptlen + adlen > AESFH_SIV_MAX || ptlen + adlen < ptlen) return 0;
+    siv_ctr(kek, in + ptlen, in, m, ptlen);                  /* decrypt under the SIV ... */
+    siv_mac(tag, kek, m, ptlen, ad, adlen);                  /* ... then it must re-derive the SIV */
+    for (i = 0; i < 16u; i++) diff |= tag[i] ^ in[ptlen + i];   /* constant-time */
+    if (!diff) memcpy(pt, m, ptlen);                         /* written only when authentic */
+    KEX_WIPE(m, sizeof m); aesfh_wipe(tag, sizeof tag);
+    return diff ? 0 : 1;
+}
+
+/* group wrap KEK = HKDF(ECDH(ctrl,member)) -> enc(32) || mac(32) */
+static void group_kek(uint8_t kek[AESFH_KEK_LEN], const uint8_t priv[32], const uint8_t peer_pub[32]){
+    uint8_t shared[32];
+    x25519(shared, priv, peer_pub);
+    hkdf_sha256(NULL,0, shared,32, (const uint8_t*)"AESFH/group-wrap/v1",19, kek,AESFH_KEK_LEN);
+    aesfh_wipe(shared,sizeof shared);
+}
 void aesfh_group_wrap(uint8_t wrapped[AESFH_WRAP_LEN], const uint8_t group_root[32],
                       const uint8_t ctrl_priv[32], const uint8_t member_pub[32]){
-    uint8_t enc[32], mac[32], ctr[16]; aes256_ctx ek, mk;
-    group_kek(enc, mac, ctrl_priv, member_pub);
-    aes256_init(&mk, mac);
-    aes256_cmac(&mk, group_root, 32, wrapped+32);           /* 16-byte tag = SIV over the plaintext */
-    memcpy(ctr, wrapped+32, 16);
-    aes256_init(&ek, enc);
-    aes256_ctr(&ek, ctr, group_root, wrapped, 32);          /* ciphertext under the SIV */
-    aesfh_wipe(enc,sizeof enc); aesfh_wipe(mac,sizeof mac);
-    KEX_WIPE(&ek, sizeof ek); KEX_WIPE(&mk, sizeof mk);     /* the expanded schedules ARE the KEK */
+    uint8_t kek[AESFH_KEK_LEN];
+    group_kek(kek, ctrl_priv, member_pub);
+    (void)aesfh_siv_wrap(wrapped, kek, NULL, 0, group_root, 32);   /* 32 bytes, no AD: within AESFH_SIV_MAX */
+    aesfh_wipe(kek, sizeof kek);
 }
 int aesfh_group_unwrap(uint8_t group_root[32], const uint8_t wrapped[AESFH_WRAP_LEN],
                        const uint8_t member_priv[32], const uint8_t ctrl_pub[32]){
-    uint8_t enc[32], mac[32], ctr[16], tag[16], pt[32]; aes256_ctx ek, mk;
-    group_kek(enc, mac, member_priv, ctrl_pub);
-    memcpy(ctr, wrapped+32, 16);
-    aes256_init(&ek, enc);
-    aes256_ctr(&ek, ctr, wrapped, pt, 32);                  /* decrypt under the SIV ... */
-    aes256_init(&mk, mac);
-    aes256_cmac(&mk, pt, 32, tag);                          /* ... then it must re-derive the SIV */
-    uint8_t diff=0; for(int i=0;i<16;i++) diff |= tag[i]^wrapped[32+i];   /* constant-time */
-    if (!diff) memcpy(group_root, pt, 32);
-    aesfh_wipe(pt,sizeof pt); aesfh_wipe(enc,sizeof enc); aesfh_wipe(mac,sizeof mac);
-    KEX_WIPE(&ek, sizeof ek); KEX_WIPE(&mk, sizeof mk); aesfh_wipe(tag,sizeof tag);
-    return diff ? 0 : 1;
+    uint8_t kek[AESFH_KEK_LEN]; int ok;
+    group_kek(kek, member_priv, ctrl_pub);
+    ok = aesfh_siv_unwrap(group_root, kek, NULL, 0, wrapped, 32);
+    aesfh_wipe(kek, sizeof kek);
+    return ok;
+}
+
+/* The join handover: KEK = HKDF(ikm = K_pake, info = "AESFH/join/v1" | session), and the AD names what the wrap is
+ * for — the label, the initiator's side ('A', the same side letter as its key-confirmation proof), the session, the
+ * CONFIRM's flags byte and the joiner's DMR ID. The session is little-endian, as in the pairing frame and its
+ * key-confirmation tag; the DMR ID is 24 bits big-endian, as in aesfh_ident. */
+#define JOIN_LBL "AESFH/join/v1"
+#define JOIN_LBL_LEN (sizeof(JOIN_LBL) - 1u)
+#define JOIN_AD_LEN  (JOIN_LBL_LEN + 1u + 4u + 1u + 3u)
+static void join_ctx(uint8_t kek[AESFH_KEK_LEN], uint8_t ad[JOIN_AD_LEN], const uint8_t k_pake[32],
+                     uint32_t session, uint8_t flags, uint32_t joiner_id){
+    unsigned i, k;
+    memcpy(ad, JOIN_LBL, JOIN_LBL_LEN); k = JOIN_LBL_LEN;
+    for (i = 0; i < 4u; i++) ad[k + i] = (uint8_t)(session >> (8u * i));    /* the KEK's info = label | session */
+    hkdf_sha256(NULL, 0, k_pake, 32, ad, JOIN_LBL_LEN + 4u, kek, AESFH_KEK_LEN);
+    ad[k++] = 'A';
+    for (i = 0; i < 4u; i++) ad[k++] = (uint8_t)(session >> (8u * i));
+    ad[k++] = flags;
+    ad[k++] = (uint8_t)(joiner_id >> 16); ad[k++] = (uint8_t)(joiner_id >> 8); ad[k] = (uint8_t)joiner_id;
+}
+int aesfh_join_wrap(uint8_t out[AESFH_JOIN_LEN], const uint8_t k_pake[32], uint32_t session, uint8_t flags,
+                    uint32_t joiner_id, const uint8_t root[32], uint16_t idx){
+    uint8_t kek[AESFH_KEK_LEN], ad[JOIN_AD_LEN], pt[AESFH_JOIN_PT];
+    if (joiner_id == 0u || joiner_id > 0xFFFFFFu) return -1;
+    join_ctx(kek, ad, k_pake, session, flags, joiner_id);
+    memcpy(pt, root, 32); pt[32] = (uint8_t)idx; pt[33] = (uint8_t)(idx >> 8);
+    (void)aesfh_siv_wrap(out, kek, ad, sizeof ad, pt, sizeof pt);   /* 34 + 22 bytes: within AESFH_SIV_MAX */
+    aesfh_wipe(kek, sizeof kek); aesfh_wipe(pt, sizeof pt);
+    return 0;
+}
+int aesfh_join_unwrap(uint8_t root[32], uint16_t *idx, const uint8_t in[AESFH_JOIN_LEN], const uint8_t k_pake[32],
+                      uint32_t session, uint8_t flags, uint32_t joiner_id){
+    uint8_t kek[AESFH_KEK_LEN], ad[JOIN_AD_LEN], pt[AESFH_JOIN_PT]; int ok;
+    if (joiner_id == 0u || joiner_id > 0xFFFFFFu) return 0;
+    join_ctx(kek, ad, k_pake, session, flags, joiner_id);
+    ok = aesfh_siv_unwrap(pt, kek, ad, sizeof ad, in, sizeof pt);
+    if (ok) { memcpy(root, pt, 32); *idx = (uint16_t)(pt[32] | (pt[33] << 8)); }
+    aesfh_wipe(kek, sizeof kek); KEX_WIPE(pt, sizeof pt);
+    return ok;
 }
 
 uint32_t aesfh_epoch(uint64_t unixtime){ return (uint32_t)(unixtime / AESFH_EPOCH_SECONDS); }

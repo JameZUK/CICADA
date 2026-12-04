@@ -23,9 +23,10 @@ WHAT IT CHECKS
      unassigned role (both radios at 0) or an unpersisted lease is a two-time pad; the refusal is the only thing between
      them and the air.
   6. KEY MATERIAL. dmr_over refuses an encrypted over with NO root seed (`if(c->enc && !ctlm_seed_present()) ...
-     return;` before the key — an all-zero seed is a public key); `pair x` refuses without a fresh `pair pub` key
-     (g_kex_have) and checks aesfh_pair's low-order refusal; the SAS printed by pair_loaded is a HASH of the root, never
-     its bytes.
+     return;` before the key — an all-zero seed is a public key); no monitor source derives a root from X25519 (the
+     `pair pub` / `pair x` commands are retired, and with them the fresh-key and low-order refusals they needed — a call
+     to aesfh_pair / aesfh_pubkey / x25519 coming back must bring those back, and this rule with them); the SAS printed
+     by pair_loaded is a HASH of the root, never its bytes.
   7. THE CRYPTO-INIT BLOB IS AIRED as the call's first voice burst. A clear call's blob is stock's zeros; an encrypted
      one is three zero sub-frames through dmr_ambe_crypt49 — the over's own v3 g_vtx, sub-frames 0-2, the relay then
      starting at 3. That is one keystream use only if g_vtx was started for THIS over first, so: the bracket has ONE
@@ -35,6 +36,14 @@ WHAT IT CHECKS
   8. NO v1 FRAME CIPHER IN THE FIRMWARE. The v1 session (`g_vses`, aesfh_session_init / aesfh_frame_crypt / _tag /
      _check) is retired from the voice path; no monitor source may call a v1 primitive or declare an aesfh_session again
      (crypto-core keeps them for its host KATs and offline analysis only).
+  9. THE VOICE KEY'S SENDER. Every superframe key names its sender's DMR ID (aesfh_session_init_v2), so the two ends
+     must name the same one: (a) voice_keyup keys the over for dmr_lc_src(), and (b) that reads the SRC (bytes
+     6..8) of the LC dmr_get_lc builds; (c) dmr_over refuses an encrypted over whose sender is not the frozen DMR ID
+     (nid_tx_why) before the key; (d) the receiver keys with the talker the LC names: call_rx_lc gives it to
+     dmr_rx_talker BEFORE the call machine's readiness check, and dmr_rx_talker is the only setter of g_vrx's sender;
+     (e) the DMR ID has ONE setter, rid_set_dmr_id (with the freeze, nid_id_change_ok): the menu's SET_RADIO_ID and
+     `dmrid` (rid_save_dmr) go through it, and nothing but it and the boot load (rid_load) assigns g_dmr_id; (f) the
+     voice session compiled into the image (crypto-core voice_session.c) keys with aesfh_session_init_v2 only.
 
 Prove it: `python3 check_nonce_freshness.py --selftest` reintroduces each fault and requires a failure.
 Order-only prerequisite of the build, like the other gates.
@@ -122,6 +131,15 @@ def strip_comments(text):
     return "".join(out)
 
 
+@functools.lru_cache(maxsize=None)   # pure in its text: the selftest re-checks every mutant against the same files
+def _dmr_id_writers(text):
+    """Rule 9e: every assignment to g_dmr_id in this unit, as (line index, enclosing function); file-scope definitions
+    (a `static` line) are not writes."""
+    lines = strip_comments(text).split("\n")
+    return tuple((li, enclosing(lines, li)) for li, ln in enumerate(lines)
+                 if re.search(r"\bg_dmr_id\s*=(?!=)", ln) and not re.match(r"\s*static\b", ln))
+
+
 def enclosing(lines, idx):
     """Name of the function containing line index `idx` (nearest preceding column-0 definition)."""
     for k in range(idx, -1, -1):
@@ -198,11 +216,12 @@ def check(sources):
             bad.append("dmr_over() keys an encrypted over with NO root seed — an all-zero seed is a public "
                        "key (refuse `if(c->enc && !ctlm_seed_present()) {... return;}` before DMR_DRIVER.tx_key)")
     cc = strip_comments(sources.get("crypto_cmds.inc.c", ""))
-    px = re.search(r'streq\(m,"x"\) && argc>2\).*?\}\s*else', cc, re.S)   # the branch, not the refusal line
-    if not px or not re.search(r"if\s*\(\s*!g_kex_have\s*\)", px.group(0)) \
-            or not re.search(r"if\s*\(\s*rc\s*!=\s*0\s*\)", px.group(0)):
-        bad.append("`pair x` no longer refuses without a fresh `pair pub` key (g_kex_have) or ignores "
-                   "aesfh_pair's low-order refusal — the zero scalar gives a root anyone can compute")
+    for f, t in sorted(sources.items()):
+        m = re.search(r"\b(aesfh_pair|aesfh_pubkey|x25519|x25519_base)\s*\(", strip_comments(t))
+        if m:
+            bad.append("%s calls %s — the manual X25519 pairing is retired; brought back, it needs its fresh-key refusal "
+                       "(an all-zero scalar clamps to a fixed point: a root anyone can compute) and its low-order "
+                       "refusal, and a rule here that checks both" % (f, m.group(1)))
     pl = re.search(r"static\s+void\s+pair_loaded\s*\([^)]*\)\s*\{(.*?)\n\}", cc, re.S)
     if not pl or re.search(r"puthex\s*\(\s*root\s*\[", pl.group(1)) or "sha256(" not in pl.group(1):
         bad.append("pair_loaded() prints root bytes as the SAS — the SAS must be a hash of the root")
@@ -359,20 +378,23 @@ def check(sources):
     if not re.search(r"dispatch\(argc,argv\);(?:(?!line\[n\]=0).)*?aesfh_wipe\(line, sizeof line\);", rp, re.S):
         bad.append("main.c: repl() leaves the last command line (a root seed / pairing code typed at the console) in its stack "
                    "buffer after dispatch")
-    # the manual key/role writers (pair pw/fin/pub/x, dmr2 role) refuse while a pairing is undecided
+    # the manual key/role writers (pair pw/fin, dmr2 role) refuse while a pairing is undecided
     cc = _strip_rx(sources.get("crypto_cmds.inc.c", ""))
     md9 = _strip_rx(sources.get("mode_dmr.inc.c", ""))
-    if not re.search(r'if \(\(streq\(m,"pw"\) \|\| streq\(m,"fin"\) \|\| streq\(m,"pub"\) \|\| streq\(m,"x"\)\) && \(pair_pending\(\) \|\| pwz_active\(\)\)\) \{\s*'
+    if not re.search(r'if \(\(streq\(m,"pw"\) \|\| streq\(m,"fin"\)\) && \(pair_pending\(\) \|\| pwz_active\(\)\)\) \{\s*'
                      r'(?:#ifndef PAIR_FAULT_MANUAL_MIDPAIR[^\n]*\n\s*)puts_\([^;]*;\s*return;', cc) \
             or not re.search(r"if\(argc >= 3 && \(pair_pending\(\) \|\| pwz_active\(\)\)\)\{\s*(?:#ifndef ROLE_FAULT_MIDPAIR[^\n]*\n\s*)puts_\([^;]*;\s*return;", md9):
-        bad.append("crypto_cmds/mode_dmr: `pair pw|fin|pub|x` or `dmr2 role <v>` runs while a pairing is undecided — confirm then "
+        bad.append("crypto_cmds/mode_dmr: `pair pw|fin` or `dmr2 role <v>` runs while a pairing is undecided — confirm then "
                    "stores the hand-set key/role as the pairing's (a split pair)")
     # the mirror: an over-the-air pairing (auto / join) refuses while a MANUAL one is undecided
     pwk = _strip_rx(sources.get("pair_wire.inc.c", ""))
     # IN EACH HANDLER (not two copies anywhere), and an armed manual exchange counts too
-    guard = r"if \(pwz_active\(\) \|\| pair_pending\(\) \|\| \(g_pake_role >= 0 && !g_pair_have_code\) \|\| g_kex_have\) \{[^}]*\breturn; \}"   # K16-3
-    hb = [re.search(r"static void %s\([^)]*\)\s*\{(.*?)\n\}" % fnm, pwk, re.S) for fnm in ("pair_cmd_auto", "pair_cmd_join")]
-    if not all(h and re.search(guard, h.group(1)) for h in hb):
+    guard = r"if \(pwz_active\(\) \|\| pair_pending\(\) \|\| \(g_pake_role >= 0 && !g_pair_have_code\)\) \{[^}]*\breturn; \}"   # K16-3
+    # (`pair auto` and `pair invite` are one start, pair_start_offer: both must go through it)
+    hb = [re.search(r"static void %s\([^)]*\)\s*\{(.*?)\n\}" % fnm, pwk, re.S) for fnm in ("pair_start_offer", "pair_cmd_join")]
+    if not all(h and re.search(guard, h.group(1)) for h in hb) \
+            or not re.search(r"static void pair_cmd_auto\(void\)\s*\{ pair_start_offer\(0\); \}", pwk) \
+            or not re.search(r"static void pair_cmd_invite\(void\)\s*\{ pair_start_offer\(1\); \}", pwk):
         bad.append("pair_wire.inc.c: `pair auto` / `pair join` starts while a manual pairing is undecided — a failed wizard undoes it "
                    "silently, a successful one confirms it on the operator's behalf")
     # the plan push latches its index and re-judges it per chunk
@@ -471,7 +493,7 @@ def check(sources):
             kf_ok = not re.search(r"\bg_v3_tx_iv0(?:_ok)?\s*(?:(?:[-+|^&*/]|<<|>>)?=(?!=)|\+\+|--)|(?:\+\+|--)\s*g_v3_tx_iv0|(?<![&\w)\]\s])\s*&\s*g_v3_tx_iv0|\(\s*[\w\s]*\*[\w\s]*\)\s*&\s*g_v3_tx_iv0", gap) and depth == 0 and not re.search(r"\b(?:if|else|while|for)\b", line) \
                 and not pguard and not _pp.guarded_at(_body, ku[0]) and not _dead
     if not kub or not kf_ok \
-            or not re.search(r"aesfh_voice_tx_start_v3\(&g_vtx, ckey\(\), g_voice_key_slot, g_v3_tx_iv0_ok \? g_v3_tx_iv0 : 0u\);\s*g_v3_tx_iv0_ok = 0;", kub.group(1)) \
+            or not re.search(r"aesfh_voice_tx_start_v3\(&g_vtx, ckey\(\), g_voice_key_slot, g_v3_tx_iv0_ok \? g_v3_tx_iv0 : 0u, dmr_lc_src\(\)\);\s*g_v3_tx_iv0_ok = 0;", kub.group(1)) \
             or not re.search(r"static uint8_t v3lease_role\(void\)\{ return \(uint8_t\)\(g_v3ctr\.role & 1u\); \}", vls) \
             or not tkb or not re.search(r"if\(!aesfh_overctr_take\(&g_v3ctr, &g_v3l_io, &o\)\)\{", tkb.group(1)) \
             or not re.search(r"return o;", tkb.group(1)):
@@ -479,8 +501,12 @@ def check(sources):
                    "v3lease_role() must read the stored role bit and v3lease_take() the persisted counter")
     # the v3 role is assigned right after the paired root goes in use, BEFORE the plan push's flash save (a preempting
     #   advert would be sealed under the new key with the old — possibly the peer's — index)
-    pcm = re.search(r"pair_loaded\(root\);(.*?)bpw_pair_master_push\(", pwk, re.S)
-    if not pcm or "v3lease_set_role((uint8_t)(initiator ? 0u : 1u));" not in pcm.group(1):
+    #   (in pair_complete's own body — and a join's root, put in use from its CONFIRM, takes the joiner's role at once)
+    pcb = re.search(r"static int pair_complete\([^)]*\)\s*\{(.*?)\n\}", pwk, re.S)
+    pcm = re.search(r"pair_loaded\(root\);(.*?)bpw_pair_master_push\(", pcb.group(1), re.S) if pcb else None
+    pjc = re.search(r"static int pair_confirm_check\([^)]*\)\s*\{(.*?)\n\}", pwk, re.S)
+    if not pcm or "v3lease_set_role((uint8_t)(initiator ? 0u : 1u));" not in pcm.group(1) \
+            or not pjc or not re.search(r"pair_loaded\(root\);\s*v3lease_set_role\(1u\);", pjc.group(1)):
         bad.append("pair_wire.inc.c: pair_complete() assigns the v3 role after the plan push — the new key is in use with the old "
                    "index across a flash save")
     # the refusal's way out exists: `pair cancel` disarms an armed manual exchange (wipes the scalar)
@@ -490,18 +516,18 @@ def check(sources):
                                                                                       # twice)
         bad.append("pair_wire.inc.c: `pair cancel` cannot disarm an armed manual pairing — the C11-4 refusal has no way out and Pair "
                    "Radios shows PAIRING UNDECIDED until a reboot")
-    # encrypted control refuses an index that is not the role (`call me <idx>` override)
+    # encrypted control refuses an index that is not this radio's net index (a granted one, or the role): `call me <idx>`
     cm4 = _strip_rx(sources.get("ctl_msg.inc.c", ""))
     # the gate takes the index SEALED: call messages check the FSM's index (call_build: `from`, call_emit:
     #   g_call.my_idx), the rest the live g_my_idx through ctlm_enc_why()
     ew = re.search(r"static int ctlm_enc_why_idx\(uint16_t idx\)\s*\{(.*?)\n\}", cm4, re.S)
     cwk = _strip_rx(sources.get("call_wire.inc.c", ""))
-    if not ew or not re.search(r"if \(idx != \(uint16_t\)v3lease_role\(\)\) return CTLM_ENC_IDX;", ew.group(1)) \
+    if not ew or not re.search(r"if \(idx != nid_my_idx\(v3lease_role\(\)\)\) return CTLM_ENC_IDX;", ew.group(1)) \
             or "static int ctlm_enc_why(void) { return ctlm_enc_why_idx(g_my_idx); }" not in cm4 \
             or not re.search(r"if \(!ctlm_enc_ready_idx\(from\)\) \{ g_call_tx_fail\+\+; return 0u; \}", cwk) \
             or not re.search(r"if \(!ctlm_enc_ready_idx\(g_call\.my_idx\)\) \{ g_call_tx_fail\+\+; return 0; \}", cwk):
-        bad.append("ctl_msg.inc.c: encrypted control is sealed with an index that is not the role (`call me 0` on the joiner) — "
-                   "two radios mint the same (type, idx, counter)")
+        bad.append("ctl_msg.inc.c: encrypted control is sealed with an index that is not this radio's (`call me 0` on the "
+                   "joiner) — two radios mint the same (type, idx, counter)")
     # and when that un-assign's flash write FAILS, the role is still taken out of use for the boot
     if not re.search(r"v3lease_put_role\(\(uint8_t\)\(v3lease_role_raw\(\) & 1u\)\)\)[^\n]*\n\s*else \{ v3lease_unassign_ram\(\);", hs) \
             or not re.search(r"static void v3lease_unassign_ram\(void\)\{ g_v3ctr\.role = \(uint8_t\)\(g_v3ctr\.role & ~AESFH_ROLE_SET\); \}",
@@ -599,7 +625,9 @@ def check(sources):
     if not nx or not re.search(r"if \(!g_ctl_seq_hold\) ctl_seq_floor_write\(g_ctl_seq\);", nx.group(1)):
         bad.append("ctl_next_seq lowers the BKP floor while a restart is pending — a power loss boots the OLD key on the new "
                    "low floor and re-uses its blocks")
-    if not pd or not re.search(r"int kok = radio_cfg_store_key\([^;]*\);\s*ctl_seq_key_decided\(1, kok\);", pd.group(1)) \
+    # (a joiner of a net stores through nid_join_commit, whose last step is the same radio_cfg_store_key)
+    if not pd or not re.search(r"int kok = (?:\(g_pwz\.role == 1 && g_pair_join\) \? nid_join_commit\([^;]*?\)\s*:\s*)?"
+                               r"radio_cfg_store_key\([^;]*\);\s*ctl_seq_key_decided\(1, kok\);", pd.group(1)) \
             or "ctl_seq_key_decided(0, 0);" not in pd.group(1):
         bad.append("pair_decide does not settle the counter AFTER the key save (confirm) and give it back (undo)")
     # the hold ends with the key it was for: every g_hseed writer except pairing's own (pair_loaded, pair_decide's undo)
@@ -689,16 +717,76 @@ def check(sources):
     # `aesfh_session name;`/`=`/`[`. `\b` stops at `_`, so aesfh_session_init is not matched here (the call alternation is).
     V1 = re.compile(r"\b(aesfh_session_init|aesfh_frame_crypt|aesfh_frame_tag|aesfh_frame_check)\s*\(|\baesfh_session\b")
     for f, t in sorted(allsrc.items()):
-        if "aesfh_" not in t:
+        if "aesfh_" not in t or "/" in f:
             continue
         for m in V1.finditer(t):
             bad.append("%s:%d uses the RETIRED v1 frame cipher (%s) — voice is v3 (g_vtx/g_vrx) only; v1 ciphertext is "
                        "junk to every receiver (a clear over's lead burst was once exactly this)" % (f, t.count("\n", 0, m.start()) + 1, m.group(0).strip()))
+
+    # --- 9. the voice key's sender: the TX's LC SRC, the RX's LC talker, one DMR ID setter, v2 only in the image ---
+    def body_of(fname, sig):
+        t = strip_comments(sources.get(fname, ""))
+        m9 = re.search(sig + r"\s*\{(.*?)\n\}", t, re.S)
+        return m9.group(1) if m9 else None
+    vk = body_of("voice.inc.c", r"static void voice_keyup\(uint32_t nonce\)")
+    if vk is None or not re.search(r"aesfh_voice_tx_start_v3\(&g_vtx, ckey\(\), g_voice_key_slot, [^;]*, dmr_lc_src\(\)\);", vk):
+        bad.append("voice.inc.c: voice_keyup must key the over for dmr_lc_src() (the SRC of the LC it airs) — another ID "
+                   "and every receiver derives the key for a different sender than the transmitter did")
+    ls = body_of("radio_id.inc.c", r"static uint32_t dmr_lc_src\(void\)")
+    if ls is None or "dmr_get_lc(lc);" not in ls or not re.search(
+            r"#ifndef RID_FAULT_TX_SRC_IS_DST[^\n]*\n\s*return \(\(uint32_t\)lc\[6\] << 16\) \| \(\(uint32_t\)lc\[7\] << 8\) \| \(uint32_t\)lc\[8\];", ls):
+        bad.append("radio_id.inc.c: dmr_lc_src must return the SRC (bytes 6..8) of the LC dmr_get_lc builds — the one ID "
+                   "the voice key is derived for")
+    do = body_of("mode_dmr.inc.c", r"static void dmr_over\(engine_ctx \*c, const over_policy \*p\)")
+    if do is None:
+        bad.append("mode_dmr.inc.c: dmr_over not found (rule 9c)")
+    else:
+        i_src, i_why, i_key = do.find("const uint32_t src = dmr_lc_src();"), do.find("why = nid_tx_why(src);"), do.find("DMR_DRIVER.tx_key(c);")
+        if not (0 <= i_src < i_why < i_key) or not re.search(r"why = nid_tx_why\(src\);\s*if\(why\)\{.*?return;\s*\}", do[i_why:i_key], re.S):
+            bad.append("mode_dmr.inc.c: dmr_over must refuse (and return) on nid_tx_why(dmr_lc_src()) BEFORE DMR_DRIVER.tx_key — "
+                       "an encrypted over keyed for a DMR ID that is not the frozen one goes out silently")
+    rl = body_of("call_wire.inc.c", r"static void call_rx_lc\(const uint8_t \*b, int n\)")
+    i_p, i_t, i_r = (rl.find("call_lc_talker(b, n)"), rl.find("dmr_rx_talker(t)"), rl.find("if (!g_call_ready) return;")) if rl else (-1, -1, -1)
+    if not (0 <= i_p < i_t < i_r):
+        bad.append("call_wire.inc.c: call_rx_lc must give the LC's talker (call_lc_talker) to dmr_rx_talker BEFORE the call "
+                   "machine's readiness check — a receiver that ignores it can never key, one that waits misses calls")
+    rt = body_of("mode_dmr.inc.c", r"static void dmr_rx_talker\(uint32_t src\)")
+    n_set = sum(len(re.findall(r"\baesfh_voice_rx_set_sender\s*\(", strip_comments(t))) for k, t in sources.items()
+                if "/" not in k and "aesfh_voice_rx_set_sender" in t)
+    if rt is None or "aesfh_voice_rx_set_sender(&g_vrx, src)" not in rt or n_set != 1:
+        bad.append("mode_dmr.inc.c: dmr_rx_talker must be the ONE setter of the receiver's talker (aesfh_voice_rx_set_sender(&g_vrx, "
+                   "src)), found %d call(s) — a second one can key the receiver for a talker no LC named" % n_set)
+    sd = body_of("radio_id.inc.c", r"static int rid_set_dmr_id\(uint32_t id\)")
+    if sd is None or not re.search(r"if\(!nid_id_change_ok\(id\)\) return 0;", sd) or sd.find("nid_id_change_ok") > sd.find("g_dmr_id = id;"):
+        bad.append("radio_id.inc.c: rid_set_dmr_id (the one DMR ID setter) must refuse through nid_id_change_ok BEFORE it assigns — "
+                   "the freeze is bypassed")
+    sv = body_of("radio_id.inc.c", r"static int rid_save_dmr\(uint32_t id, uint32_t tg, int grp\)")
+    sa = strip_comments(sources.get("settings_apply.inc.c", ""))
+    if sv is None or "rid_set_dmr_id(id)" not in sv or "case SET_RADIO_ID: { const int r = rid_set_dmr_id(c->val);" not in sa:
+        bad.append("the menu's Radio ID (settings_apply SET_RADIO_ID) and `dmrid` (rid_save_dmr) must both set the ID through "
+                   "rid_set_dmr_id (R-U1) — a path that writes it itself skips the freeze")
+    for k, t in sorted(sources.items()):
+        if "/" in k or not (k.endswith(".inc.c") or k == "main.c") or "g_dmr_id" not in t:
+            continue
+        for li, fn in _dmr_id_writers(t):
+            if fn not in ("rid_set_dmr_id", "rid_load"):
+                bad.append("%s:%d (%s) assigns g_dmr_id — only the one setter (rid_set_dmr_id) and the boot load "
+                           "(rid_load) may; another writer skips the freeze" % (k, li + 1, fn))
+    vs = strip_comments(sources.get(VS_KEY, ""))
+    if re.search(r"\baesfh_session_init\s*\(", vs) or len(re.findall(r"\baesfh_session_init_v2\s*\(", vs)) < 3:
+        bad.append("crypto-core/voice_session.c (in the image) must key every superframe with aesfh_session_init_v2 (TX start, TX "
+                   "re-key, RX re-key) and never the v1 aesfh_session_init — v1 keys would leave two members on one IV "
+                   "sharing keystream")
     return bad
+
+
+VS_KEY = "crypto-core/voice_session.c"   # compiled into the image; checked by rule 9 only (rules 1-8 read firmware units)
 
 
 def load():
     src = {}
+    with open(os.path.join(HERE, "..", "crypto-core", "voice_session.c"), encoding="utf-8", errors="replace") as fh:
+        src[VS_KEY] = fh.read()
     for f in fwsrc.names():
         # main.c: the console line buffer. The monitor's own HEADERS too (main.c #includes them, so they are firmware):
         # a static inline in one is code like any other.
@@ -851,8 +939,12 @@ def selftest():
         "    voice_keyup_fresh(c->enc);", "    run_table(dmr_tx_arm); voice_keyup_fresh(c->enc);")
     mut("encrypted over keys with no root seed", "mode_dmr.inc.c",
         "if(c->enc && !ctlm_seed_present()){", "if(0){")
-    mut("pair x without a fresh key", "crypto_cmds.inc.c", "if(!g_kex_have){", "if(0){")
-    mut("pair x ignores the low-order refusal", "crypto_cmds.inc.c", "if(rc != 0){", "if(0){")
+    mut("the X25519 pairing comes back", "crypto_cmds.inc.c",
+        "static void cmd_pair(int argc, char *argv[]){",
+        "static void zz_pair_x(uint8_t r[32], const uint8_t k[32], const uint8_t p[32]){ (void)aesfh_pair(r, k, p); }\n"
+        "static void cmd_pair(int argc, char *argv[]){")
+    mut("an X25519 public key is drawn again", "pair_wire.inc.c",
+        "static void pair_start_offer(int join)\n{", "static void pair_start_offer(int join)\n{ { uint8_t q[32], k[32] = {1}; x25519_base(q, k); }")
     mut("encrypted control on an exhausted counter", "ctl_msg.inc.c",
         "    if (ctl_seq_exhausted())  return CTLM_ENC_CTR_OUT;", "")
     mut("a pairing never restarts an exhausted counter", "pair_wire.inc.c",
@@ -872,9 +964,7 @@ def selftest():
     mut("pair auto over an undecided manual pairing", "pair_wire.inc.c",
         "    if (pwz_active() || pair_pending() || (g_pake_role", "    if (pwz_active() || (g_pake_role")
     mut("pair auto over an armed manual exchange", "pair_wire.inc.c",
-        " || (g_pake_role >= 0 && !g_pair_have_code) || g_kex_have) {", " || g_kex_have) {")
-    mut("pair auto over an armed `pair pub` scalar", "pair_wire.inc.c",
-        " || (g_pake_role >= 0 && !g_pair_have_code) || g_kex_have) {", " || (g_pake_role >= 0 && !g_pair_have_code)) {")
+        " || pair_pending() || (g_pake_role >= 0 && !g_pair_have_code)) {", " || pair_pending()) {")
     mut("the push stops re-judging its index", "bandplan_wire.inc.c",
         "        if (idx != g_my_idx || !ctlm_enc_ready_idx(idx)) return 0;\n", "")
     mut("the push seals the live index", "bandplan_wire.inc.c", "AESFH_CT_CFG_CHUNK, idx,", "AESFH_CT_CFG_CHUNK, g_my_idx,")
@@ -931,13 +1021,13 @@ def selftest():
     mut("the key-down never restarts the session", "voice.inc.c",
         "                   (uint8_t)(g_rct_max     > 255u ? 255u : g_rct_max), 0);\n    voice_keyup(n);\n", "                   (uint8_t)(g_rct_max     > 255u ? 255u : g_rct_max), 0);\n")
     mut("the live start keys 0u beside a correct dead copy", "voice.inc.c",
-        "    aesfh_voice_tx_start_v3(&g_vtx, ckey(), g_voice_key_slot, g_v3_tx_iv0_ok ? g_v3_tx_iv0 : 0u);\n    g_v3_tx_iv0_ok = 0;",
-        "    aesfh_voice_tx_start_v3(&g_vtx, ckey(), g_voice_key_slot, 0u);\n    g_v3_tx_iv0_ok = 0;\n#if 0\n    aesfh_voice_tx_start_v3(&g_vtx, ckey(), g_voice_key_slot, g_v3_tx_iv0_ok ? g_v3_tx_iv0 : 0u);\n    g_v3_tx_iv0_ok = 0;\n#endif")
+        "    aesfh_voice_tx_start_v3(&g_vtx, ckey(), g_voice_key_slot, g_v3_tx_iv0_ok ? g_v3_tx_iv0 : 0u, dmr_lc_src());\n    g_v3_tx_iv0_ok = 0;",
+        "    aesfh_voice_tx_start_v3(&g_vtx, ckey(), g_voice_key_slot, 0u, dmr_lc_src());\n    g_v3_tx_iv0_ok = 0;\n#if 0\n    aesfh_voice_tx_start_v3(&g_vtx, ckey(), g_voice_key_slot, g_v3_tx_iv0_ok ? g_v3_tx_iv0 : 0u, dmr_lc_src());\n    g_v3_tx_iv0_ok = 0;\n#endif")
     mut("the session start keys IV_0 = 0", "voice.inc.c",
-        "g_v3_tx_iv0_ok ? g_v3_tx_iv0 : 0u);", "0u);")
+        "g_v3_tx_iv0_ok ? g_v3_tx_iv0 : 0u, dmr_lc_src());", "0u, dmr_lc_src());")
     mut("the IV_0 latch consumed before the start", "voice.inc.c",
-        "    aesfh_voice_tx_start_v3(&g_vtx, ckey(), g_voice_key_slot, g_v3_tx_iv0_ok ? g_v3_tx_iv0 : 0u);\n    g_v3_tx_iv0_ok = 0;",
-        "    g_v3_tx_iv0_ok = 0;\n    aesfh_voice_tx_start_v3(&g_vtx, ckey(), g_voice_key_slot, g_v3_tx_iv0_ok ? g_v3_tx_iv0 : 0u);")
+        "    aesfh_voice_tx_start_v3(&g_vtx, ckey(), g_voice_key_slot, g_v3_tx_iv0_ok ? g_v3_tx_iv0 : 0u, dmr_lc_src());\n    g_v3_tx_iv0_ok = 0;",
+        "    g_v3_tx_iv0_ok = 0;\n    aesfh_voice_tx_start_v3(&g_vtx, ckey(), g_voice_key_slot, g_v3_tx_iv0_ok ? g_v3_tx_iv0 : 0u, dmr_lc_src());")
     mut("the role is a constant", "v3lease_store.inc.c",
         "return (uint8_t)(g_v3ctr.role & 1u); }", "return (uint8_t)(0u); }")
     mut("the take reads RAM, not the persisted counter", "v3lease_store.inc.c",
@@ -953,13 +1043,14 @@ def selftest():
     mut("pair cancel cannot disarm a manual exchange", "pair_wire.inc.c",
         "            g_pake_role = -1; aesfh_wipe(&g_pake, sizeof g_pake);\n            puts_(\"manual pairing disarmed", "            puts_(\"manual pairing disarmed")
     mut("an override index seals encrypted control", "ctl_msg.inc.c",
-        "    if (idx != (uint16_t)v3lease_role()) return CTLM_ENC_IDX;", "")
+        "    if (idx != nid_my_idx(v3lease_role())) return CTLM_ENC_IDX;", "")
     mut("call_build checks the live index, not the sealed one", "call_wire.inc.c",
         "    if (!ctlm_enc_ready_idx(from)) { g_call_tx_fail++; return 0u; }", "    if (!ctlm_enc_ready()) { g_call_tx_fail++; return 0u; }")
     mut("call_emit checks the live index", "call_wire.inc.c",
         "    if (!ctlm_enc_ready_idx(g_call.my_idx)) { g_call_tx_fail++; return 0; }", "    if (!ctlm_enc_ready()) { g_call_tx_fail++; return 0; }")
-    mut("pair x mid-pairing", "crypto_cmds.inc.c",
-        "|| streq(m,\"pub\") || streq(m,\"x\")) && (pair_pending() || pwz_active())) {", "|| streq(m,\"pub\")) && (pair_pending() || pwz_active())) {")
+    mut("pair fin mid-pairing", "crypto_cmds.inc.c",
+        "if ((streq(m,\"pw\") || streq(m,\"fin\")) && (pair_pending() || pwz_active())) {",
+        "if ((streq(m,\"pw\")) && (pair_pending() || pwz_active())) {")
     mut("dmr2 role mid-pairing", "mode_dmr.inc.c",
         "        if(argc >= 3 && (pair_pending() || pwz_active())){", "        if(0){")
     mut("a manual seed resets the counter", "rtc_hop.inc.c",
@@ -981,8 +1072,13 @@ def selftest():
     mut("the floor drops before the key is saved", "ctl_seq.inc.c",
         "    if (!g_ctl_seq_hold) ctl_seq_floor_write(g_ctl_seq);", "    ctl_seq_floor_write(g_ctl_seq);")
     mut("the counter settles before the key save", "pair_wire.inc.c",
-        "        int kok = radio_cfg_store_key(g_hseed, v3lease_role_raw());\n        ctl_seq_key_decided(1, kok);",
-        "        ctl_seq_key_decided(1, 1);\n        int kok = radio_cfg_store_key(g_hseed, v3lease_role_raw());")
+        "                                                   : radio_cfg_store_key(g_hseed, v3lease_role_raw());\n        ctl_seq_key_decided(1, kok);",
+        "                                                   : radio_cfg_store_key(g_hseed, v3lease_role_raw());\n        ctl_seq_key_decided(1, 1);")
+    mut("a join's root in use without the joiner's role", "pair_wire.inc.c",
+        "        pair_loaded(root);                                     /* the net's root in use; the pend keeps the previous key */\n        v3lease_set_role(1u);",
+        "        pair_loaded(root);                                     /* the net's root in use; the pend keeps the previous key */")
+    mut("`pair invite` around the one start", "pair_wire.inc.c",
+        "static void pair_cmd_invite(void) { pair_start_offer(1); }", "static void pair_cmd_invite(void) { pair_cmd_join(0u); }")
     mut("an undo keeps the restarted counter", "pair_wire.inc.c",
         "        ctl_seq_key_decided(0, 0);", "        /* (undo) */")
     mut("hop seed <hex> keeps a restarted counter", "rtc_hop.inc.c",
@@ -1022,6 +1118,29 @@ def selftest():
         "voice_keyup_fresh(c->enc);", "voice_keyup_fresh(1);")
     mut("the plain branch leaves a draw pending", "voice.inc.c",
         "    else g_v3_tx_iv0_ok = 0;\n", "\n")
+    # rule 9 — the voice key's sender
+    mut("9a the TX keys with the live ID, not its LC's SRC", "voice.inc.c",
+        "g_v3_tx_iv0_ok ? g_v3_tx_iv0 : 0u, dmr_lc_src());\n    g_v3_tx_iv0_ok = 0;", "g_v3_tx_iv0_ok ? g_v3_tx_iv0 : 0u, rid_dmr_id());\n    g_v3_tx_iv0_ok = 0;")
+    mut("9b the key's sender read from the LC's destination", "radio_id.inc.c",
+        "    return ((uint32_t)lc[6] << 16) | ((uint32_t)lc[7] << 8) | (uint32_t)lc[8];\n#else",
+        "    return ((uint32_t)lc[3] << 16) | ((uint32_t)lc[4] << 8) | (uint32_t)lc[5];\n#else")
+    mut("9c the frozen-ID pre-key check dropped", "mode_dmr.inc.c", "        why = nid_tx_why(src);", "        why = 0;")
+    mut("9c the frozen-ID refusal does not return", "mode_dmr.inc.c",
+        "putdec(nid_frozen_id()); puts_(\"`, or `cfg wipe` and pair again\\n\"); }\n            return;",
+        "putdec(nid_frozen_id()); puts_(\"`, or `cfg wipe` and pair again\\n\"); }")
+    mut("9d the receiver ignores the LC's talker", "call_wire.inc.c", "dmr_rx_talker(t); }", "(void)t; }")
+    mut("9d the talker named only once the call machine is ready", "call_wire.inc.c",
+        "    if (!g_call_ready) return;\n    r = call_lc_from_burst(b, n, &l);", "    r = call_lc_from_burst(b, n, &l);")
+    mut("9d a second setter of the receiver's talker", "mode_dmr.inc.c",
+        "    g_vrx.hold_head = 1;", "    g_vrx.hold_head = 1; (void)aesfh_voice_rx_set_sender(&g_vrx, rid_dmr_id());")
+    mut("9e the freeze bypassed in the one setter", "radio_id.inc.c", "    if(!nid_id_change_ok(id)) return 0;\n", "")
+    mut("9e the menu writes the Radio ID itself", "settings_apply.inc.c",
+        "case SET_RADIO_ID: { const int r = rid_set_dmr_id(c->val);", "case SET_RADIO_ID: { g_dmr_id = c->val; const int r = 1;")
+    mut("9e `dmrid` writes the ID itself", "radio_id.inc.c",
+        "    if(rid_set_dmr_id(id) <= 0) return -1;", "    g_dmr_id = id & 0x00FFFFFFu;")
+    mut("9f the voice session keys v1 again", VS_KEY,
+        "if (aesfh_session_init_v2(&tx->ses, tx->seed, tx->slot, tx->v3_iv, tx->sender) != 0) tx->exhausted = 1;",
+        "aesfh_session_init(&tx->ses, tx->seed, tx->slot, tx->v3_iv);")
     mut("SAS prints the root bytes", "crypto_cmds.inc.c",
         "for(int i=0;i<4;i++) puthex(h[i],2);", "for(int i=0;i<4;i++) puthex(root[i],2);")
 

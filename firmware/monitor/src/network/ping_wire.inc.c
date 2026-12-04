@@ -2,14 +2,15 @@
  *
  * A range check on the radio itself: start at a low power level and wait for a response; if nothing is received, ramp
  * the power up until there is one. The PING carries the TX power it was sent at, so the PONG goes back at the same
- * level. The ramp stops when every radio has been heard.
+ * level. The ramp stops when every radio it waits for has been heard.
  *
  * ── What it does
  * Radio Check (menu) or `ctl ping` (console) steps Very Low -> Low -> Middle -> High -> Turbo (Very Low below the
  * radio's own four stock levels, per-unit calibrated). At each step it sends one PING keyed at that level and carrying
  * it; every paired radio that hears it answers with a PONG keyed at the same level, echoing the nonce and the level.
- * The ramp stops as soon as every radio currently present in the roster has answered (at least one, if the roster
- * knows nobody), or after Turbo. Each radio is reported once, at the lowest level it answered — a link-margin
+ * The ramp stops as soon as every radio it waits for has answered — each one present in the roster now, or heard within
+ * a day by the clock (#116; at least one reply when it waits for nobody) — or after Turbo. Each radio is reported once,
+ * at the lowest level it answered — a link-margin
  * reading, not just "reachable". A fresh nonce per step means a late PONG from a lower step can never be credited to
  * a higher one.
  *
@@ -24,8 +25,10 @@
  *                  soon as every present radio has answered). It keys nothing itself.
  *   png_rx_ctl()   dispatched from ctlm_deliver() after authentication, on the console thread only; it never
  *                  transmits: a PING only requests the PONG job (at the PING's level, after the stagger).
- *   png_service()  console-thread idle tick. Keys nothing: it only closes a check — all heard, or the last step's
- *                  window over. The PA is keyed by xch_service(), inside ctlb_key_begin/end.
+ *   png_service()  console-thread idle tick. Keys nothing: it only closes a check — at the end of the step's window
+ *                  once every radio it waits for answered (no further step; a member not heard yet still answers in its
+ *                  turn, #115), or the last step's window over. The PA is keyed by xch_service(), inside
+ *                  ctlb_key_begin/end.
  *
  * ── Constraints found on the bench — keep them
  *   · Every over is inside ctlb_key_begin/end. Keying bare cost bus-unowned writes, full 2 s RX re-entries behind the
@@ -36,19 +39,50 @@
  *   · On the bench full power overloads the receiver (control messages 6/10 at full vs 10/10 at the link level) —
  *     the ramp is also what makes a check at close range honest.
  *
- * ── Timing
- * ── TIMING
- * A PONG goes out (my_idx % 4) * PNG_STAGGER_MS after its PING was delivered, so several peers do not answer on
- * top of each other (no collision avoidance; one PONG over ~1.5 s). A step's window is PNG_STEP_MS: PING+PONG
- * round trip ~2.2 s (measured) + the largest stagger + margin. The time shown is this step's PING start ->
- * PONG authenticated. Unconfirmed group sends: a lost PING or PONG is what the next level is for. */
+ * ── Timing, for any number of radios
+ * Every radio that hears a PING answers in its own TURN: its PONG goes out turn x PNG_STAGGER_MS after the PING was
+ * delivered (and after the asker's end of call), turn = its net index (mod PNG_TURNS). One PONG over is ~1.5 s, so
+ * turns never overlap; every responder computes its turn alone and identically, and two members never share an index,
+ * so no two answer at once — whatever the number of responders, while the net has handed out at most PNG_TURNS indices
+ * under its key (granted densely from 0, never reused). In a net of two: index 0 at once, index 1 after 2 s.
+ * A step's window is the round trip (~2.2 s, measured) plus the last turn any radio this one knows of can take (its
+ * roster's highest index) plus a margin — never shorter than PNG_STEP_MS, the window of a net of up to four. The time
+ * shown is this step's PING start -> PONG authenticated. Unconfirmed group sends: a lost PING or PONG is what the next
+ * level is for. */
 #define MON_UNIT_PINGWIRE 1
+#include "registry.h"   /* AESFH_REG_IDX_END: the net's index space (crypto-core) */
 
-#define PNG_STAGGER_MS 2000u    /* > one PONG over (~1.5 s: key 0.15 + 12 bursts 0.72 + unkey 0.66) */
-#define PNG_STEP_MS    9000u    /* 2.2 s round trip + 3 x PNG_STAGGER_MS + margin                     */
+#define PNG_STAGGER_MS 2000u    /* one turn: > one PONG over (~1.5 s: key 0.15 + 12 bursts 0.72 + unkey 0.66) */
+#define PNG_RTT_MS     2200u    /* PING + PONG round trip, measured */
+#define PNG_MARGIN_MS   800u
+#define PNG_STEP_MS    9000u    /* the shortest window: PNG_RTT_MS + 3 turns + PNG_MARGIN_MS (a net of up to four) */
+#define PNG_TURNS      AESFH_PB_MAX   /* turns cycle over the roster's capacity: an asker credits at most that many */
+_Static_assert(PNG_MAX_REPLY == AESFH_PB_MAX || PNG_MAX_REPLY == 4u, "a Radio Check credits as many radios as the roster names");
+
+/* This radio's answering turn, as a delay after the PING (see Timing). */
+static uint32_t png_turn_ms(void)
+{
+#ifndef PNG_FAULT_TURN_MOD4            /* fault injection (R-C3): the four turns of a net of two to four -> pingtshost FAILS */
+    return (uint32_t)(g_my_idx % PNG_TURNS) * PNG_STAGGER_MS;
+#else
+    return (uint32_t)(g_my_idx % 4u) * PNG_STAGGER_MS;
+#endif
+}
+/* A step's window: the round trip plus the last turn of any radio this one knows (see Timing). */
+static uint32_t png_step_ms(void)
+{
+    uint32_t end = pb_idx_end(), w;
+    if (end < (uint32_t)g_my_idx + 1u) end = (uint32_t)g_my_idx + 1u;
+    if (end > PNG_TURNS) end = PNG_TURNS;
+    w = PNG_RTT_MS + (end - 1u) * PNG_STAGGER_MS + PNG_MARGIN_MS;
+#ifdef PNG_FAULT_STEP_FIXED            /* fault injection (R-C3): the window of a net of up to four, always */
+    w = 0u;
+#endif
+    return w > PNG_STEP_MS ? w : PNG_STEP_MS;
+}
 
 static uint8_t  g_png_target;           /* how many radios must answer before the ramp stops    */
-static uint32_t g_png_nonce, g_png_t0, g_png_deadline;
+static uint32_t g_png_nonce, g_png_t0, g_png_deadline, g_png_step_ms = PNG_STEP_MS;   /* this step's window */
 static uint8_t  g_png_pong_level;       /* the queued PONG is keyed at this level (the PING's)   */
 static uint32_t g_png_pong_echo;
 static int8_t   g_png_pong_rssi;
@@ -75,6 +109,7 @@ static unsigned png_build_ping(uint8_t *m, uint8_t level, uint16_t try_n)
     g_png_lvl   = level;
     g_png_nonce = gen_tx_nonce();
     g_png_t0    = png_now();
+    g_png_step_ms = png_step_ms();
     n = aesfh_ping(m, ckey(), g_my_idx, ctl_next_seq(), ctrl_epoch(), g_png_nonce, level);
     return (unsigned)n;
 }
@@ -87,16 +122,48 @@ static void png_ping_sent(int ok, uint32_t air_ms, uint8_t level)
         if (!g_png_auto) ui_notify(UI_WARN, "RADIO CHECK: TX REFUSED");   /* a probe retries quietly (ap_service) */
     } else {
         g_png_pings_tx++;
-        g_png_deadline = g_png_t0 + PNG_STEP_MS;
+        g_png_deadline = g_png_t0 + g_png_step_ms;
     }
     if (g_menu_view == MV_RADIOCHECK) menu_view_repaint();   /* show the level being tried — a request: t_ui repaints */
 }
-/* "until all heard": the ramp stops as soon as every present radio answered — or the check ended. */
-static int png_ping_stop(void) { return g_png_state != PNG_ST_WAITING || g_png_nrep >= g_png_target; }
-/* The next step starts PNG_STEP_MS after this one started (its window): the engine's gap runs from the end of an
- * airing, so subtract the airing. */
+/* Who a check waits for (#116, operator 2026-12-02 "Keep ramping for unheard", "Store last-heard time"): every roster
+ * member present now, or heard within AESFH_PB_RECENT_H hours by the clock (crypto-core aesfh_pb_expected; the hour is
+ * stored, so a reboot keeps it — phonebook.inc.c). Returns how many; *missing = how many of them have not answered this
+ * check. A set, not a count: a reply from a radio nobody expected must not stand in for one that is missing. */
+static unsigned png_expected(unsigned *missing)
+{
+    unsigned want = 0u, miss = 0u;
+    const uint16_t now_h = pb_hour_now();
+    if (g_pb_ready)
+        for (uint16_t i = 0; i < g_pb.n; i++) {
+            const aesfh_pb_entry *e = &g_pb.e[i];
+            unsigned k = 0u;
+            if (e->idx == g_my_idx || !aesfh_pb_expected(e, now_h, AESFH_PB_RECENT_H)) continue;
+            want++;
+            while (k < g_png_nrep && g_png_rep[k].idx != e->idx) k++;
+            if (k == g_png_nrep) miss++;
+        }
+    if (missing) *missing = miss;
+    return want;
+}
+/* Every radio the check waits for has answered (none expected: any one reply). An Auto Power probe measures its present
+ * peers: their count. */
+static int png_all_answered(void)
+{
+    unsigned miss = 0u, want;
+    if (g_png_auto) return g_png_nrep >= g_png_target;
+#ifdef PNG_FAULT_COUNT_TARGET          /* R-C3: any replies up to the count stop the ramp -> pingtshost FAILS */
+    return g_png_nrep >= g_png_target;
+#endif
+    want = png_expected(&miss);
+    return want ? miss == 0u : g_png_nrep >= 1u;
+}
+/* "until all heard": the ramp stops as soon as every radio the check waits for answered — or the check ended. */
+static int png_ping_stop(void) { return g_png_state != PNG_ST_WAITING || png_all_answered(); }
+/* The next step starts a window after this one started (png_step_ms): the engine's gap runs from the end of an airing,
+ * so subtract the airing. */
 static uint32_t png_ping_gap(void)
-{ uint32_t spent = png_now() - g_png_t0; return spent < PNG_STEP_MS ? PNG_STEP_MS - spent : 0u; }
+{ uint32_t spent = png_now() - g_png_t0; return spent < g_png_step_ms ? g_png_step_ms - spent : 0u; }
 static void png_ping_job(void)
 {
     xch_spec s;
@@ -132,7 +199,8 @@ static int png_request(void)
     g_png_step = 0;                                   /* the first step (AUTO: Very Low) */
     g_png_lvl  = ctlb_level_for(0);                   /* shown before the first PING goes out */
     g_png_pings_at_req = g_png_pings_tx;              /* the close waits for this check's first PING */
-    { unsigned n = pb_present(); g_png_target = (uint8_t)(n ? (n < PNG_MAX_REPLY ? n : PNG_MAX_REPLY) : 1u); }
+    /* `of=`: how many it waits for (#116: present, or heard within a day) — at least one */
+    { unsigned n = png_expected(0); g_png_target = (uint8_t)(n ? (n < PNG_MAX_REPLY ? n : PNG_MAX_REPLY) : 1u); }
     g_png_state = PNG_ST_WAITING;
     png_ping_job();
     g_png_reqs++;
@@ -173,7 +241,7 @@ static int png_rx_ctl(uint8_t type, uint16_t from_idx, const uint8_t *msg, unsig
 
     if (type == AESFH_CT_PING) {
         uint32_t nonce = 0; uint8_t lvl = 0;
-        if (aesfh_ping_check(msg, mlen, ckey(), AESFH_PB_MAX, ctrl_epoch(), 1, &nonce, &lvl, 0) < 0) { g_png_bad++; return 1; }
+        if (aesfh_ping_check(msg, mlen, ckey(), AESFH_REG_IDX_END, ctrl_epoch(), 1, &nonce, &lvl, 0) < 0) { g_png_bad++; return 1; }
         g_png_pings_rx++;
         g_png_pong_echo  = nonce;                     /* from the verified payload */
         g_png_pong_level = lvl;                       /* answer at the level it was asked at */
@@ -182,7 +250,7 @@ static int png_rx_ctl(uint8_t type, uint16_t from_idx, const uint8_t *msg, unsig
           for (i = 0; i < sizeof s; i++) p[i] = 0;
           s.build = png_build_pong; s.sent = png_pong_sent;
           s.dst = g_dmr_tg; s.group = 1u; s.pwr = lvl > PWR_TURBO ? PWR_TURBO : lvl; s.tries = 1u;
-          s.delay_ms = (uint32_t)(g_my_idx % 4u) * PNG_STAGGER_MS;
+          s.delay_ms = png_turn_ms();                 /* this radio's turn (see Timing) */
           s.after_eoc = 1u;                      /* answer at the asker's end of call (as stock) */
           s.eoc_have = 1u; s.eoc_base = ctlb_msg_eoc0d();   /* the PING's own arrival baseline */
           xch_request(XCH_PONG, &s); }                /* a newer PING replaces an unsent answer */
@@ -193,7 +261,7 @@ static int png_rx_ctl(uint8_t type, uint16_t from_idx, const uint8_t *msg, unsig
     { int8_t they = 0; uint8_t lvl = 0;
       int peer;
       if (g_png_state != PNG_ST_WAITING) { g_png_late++; return 1; }      /* unsolicited, or after the ramp */
-      peer = aesfh_pong_check(msg, mlen, ckey(), AESFH_PB_MAX, ctrl_epoch(), 1, g_png_nonce, &they, &lvl, 0);
+      peer = aesfh_pong_check(msg, mlen, ckey(), AESFH_REG_IDX_END, ctrl_epoch(), 1, g_png_nonce, &they, &lvl, 0);
       if (peer < 0) { g_png_bad++; return 1; }        /* bad MAC, an earlier step's nonce, unknown sender */
       g_png_pongs_ok++;
       for (unsigned i = 0; i < g_png_nrep; i++) if (g_png_rep[i].idx == (uint16_t)peer) return 1;   /* kept at its lowest level */
@@ -204,7 +272,6 @@ static int png_rx_ctl(uint8_t type, uint16_t from_idx, const uint8_t *msg, unsig
         r->rtt_ms = (uint16_t)(rtt > 65535u ? 65535u : rtt);
         r->we = rssi; r->they = they;
         r->level = lvl;
-        png_name(r->name, (uint16_t)peer);
         g_png_nrep++; }
       return 1; }
 }
@@ -372,13 +439,24 @@ static void png_finish(void)
     if (g_menu_view == MV_RADIOCHECK) menu_view_repaint();   /* a repaint request (this is the console thread) */
 }
 
-/* Console-thread idle tick. Keys nothing: the PING and PONG are xch jobs. This only closes a check —
- * every present radio answered, or the last step's window is over. */
+/* Console-thread idle tick. Keys nothing: the PING and PONG are xch jobs. This only closes a check — at the end of
+ * the step's window once every radio it waits for answered (png_all_answered), or when the last step's window is over. */
 static void png_service(void)
 {
     ap_service();                                   /* the Auto Power probe scheduler */
     if (g_png_state != PNG_ST_WAITING) return;
-    if (g_png_nrep >= g_png_target) { xch_cancel(XCH_PING); png_finish(); return; }
+    if (png_all_answered()) {
+        /* Every radio the check waits for answered (#116: present, or heard within a day): no further step
+         * (png_ping_stop) — but the check stays open to the end of this step's window, the last turn of every member this
+         * radio knows (png_step_ms: the roster's and the registry's), so a member not heard yet (just joined, or a new DMR
+         * ID) is still credited in its own turn (#115; operator 2026-12-02: "Present count, wait to last turn"). An Auto
+         * Power probe closes at once: it only feeds the law, and its peer is the one it measures. */
+        if (xch_busy(XCH_PING)) xch_cancel(XCH_PING);
+#ifndef PNG_FAULT_CLOSE_AT_TARGET   /* R-C3: pingtshost t_ping_ramp_and_answer FAILS (the late member is not credited) */
+        if (!g_png_auto && (int32_t)(png_now() - g_png_deadline) < 0) return;
+#endif
+        png_finish(); return;
+    }
     if (!xch_busy(XCH_PING) && g_png_pings_tx != g_png_pings_at_req
         && (int32_t)(png_now() - g_png_deadline) >= 0) png_finish();
     /* The PING job is gone and never aired one (xch retired it: its build returned nothing, or a stop) — no sent()
@@ -390,6 +468,22 @@ static void png_service(void)
     }
 }
 
+/* The heard map: one character per net index 0.. up to the highest this radio knows — '1' answered, '.' did not, 'm' this
+ * radio — so who did not answer reads at a glance in a net of any size. */
+static void png_heard_map(void)
+{
+    uint32_t end = pb_idx_end();
+    if (end < (uint32_t)g_my_idx + 1u) end = (uint32_t)g_my_idx + 1u;
+    for (unsigned i = 0; i < g_png_nrep; i++) if ((uint32_t)g_png_rep[i].idx + 1u > end) end = (uint32_t)g_png_rep[i].idx + 1u;
+    puts_("  heard 0.."); putdec(end - 1u); puts_(": ");
+    for (uint32_t x = 0; x < end; x++) {
+        char c = (x == g_my_idx) ? 'm' : '.';
+        for (unsigned i = 0; i < g_png_nrep; i++) if (g_png_rep[i].idx == x) c = '1';
+        putc_(c);
+        if (x >= 255u && x + 1u < end) { puts_("..."); break; }   /* a line, not a page */
+    }
+    putc_('\n');
+}
 static void png_putsdb(int8_t v) { int t = v; putc_(t < 0 ? '-' : '+'); if (t < 0) t = -t; putdec((uint32_t)t); }
 
 /* `ctl ping` — a subcommand of `ctl` (plain `ping` is the host-link sync).
@@ -409,10 +503,13 @@ static void png_cmd(int argc, char *argv[])
         : g_png_state == PNG_ST_FAILED ? "FAILED" : "never run");
     puts_("  replies="); putdec((uint32_t)g_png_nrep);
     puts_(" of="); putdec((uint32_t)g_png_target);
-    puts_(" step="); puts_(png_lvl_ui(g_png_lvl)); puts_("\n");
+    puts_(" step="); puts_(png_lvl_ui(g_png_lvl));
+    puts_(" window_ms="); putdec(g_png_step_ms); puts_("\n");
+    png_heard_map();
     for (unsigned i = 0; i < g_png_nrep; i++) {
+        char nm[PNG_NAME + 1u]; png_name(nm, g_png_rep[i].idx);
         puts_("  idx=");  putdec(g_png_rep[i].idx);
-        puts_(" name="); puts_(g_png_rep[i].name);
+        puts_(" name="); puts_(nm);
         puts_(" rtt_ms="); putdec(g_png_rep[i].rtt_ms);
         puts_(" we_rel="); png_putsdb(g_png_rep[i].we);     /* dB above this radio's cal anchor */
         puts_(" they_rel="); png_putsdb(g_png_rep[i].they); /*   ...and above the peer's cal anchor (from the PONG) */

@@ -67,6 +67,12 @@ static uint8_t g_ui_fx = UI_FX_LIVE;
 static unsigned g_tg_follow_n; static uint32_t g_tg_follow_last;
 static void call_tg_follow(uint32_t tg) { g_tg_follow_n++; g_tg_follow_last = tg; }
 static unsigned g_id_follow_n; static void call_identity_follow(void) { g_id_follow_n++; }   /* stub (call_wire) */
+/* the one DMR ID setter (radio_id.inc.c rid_set_dmr_id; nidhost runs the real one with the freeze): the same contract —
+ * masked to 24 bits, the accept list follows, 1 set / 0 frozen / -1 a call is up; g_rid_refuse makes it refuse */
+static int g_rid_refuse = 1;
+static int rid_set_dmr_id(uint32_t id)
+{ id &= 0x00FFFFFFu; if (id == g_dmr_id) return 1; if (g_rid_refuse <= 0) return g_rid_refuse;
+  g_dmr_id = id; call_identity_follow(); return 1; }
 
 static unsigned g_saves;
 /* ACT_SAVE calls settings_save_all(), not radio_cfg_save() — radio_cfg_save writes RC_CFG only, so Radio ID / Talkgroup /
@@ -101,6 +107,7 @@ static void pair_cmd_join(uint32_t c){ g_pair_join++; g_pair_join_code=c; }
 static unsigned g_pwiz_open, g_pair_cancel;
 static void pairwiz_open(void){ g_pwiz_open++; }
 static void pair_cmd_cancel(void){ g_pair_cancel++; }
+static unsigned g_pair_invite; static void pair_cmd_invite(void){ g_pair_invite++; }   /* the wizard's Invite to my net */
 
 #define UI_MSG_MAX 26
 enum { UI_INFO = 0, UI_WARN };
@@ -247,6 +254,17 @@ static void t_dual_shadow(void)
       settings_drain();
       CK(g_id_follow_n == before + 1u, "★ #337 U4-6 SET_RADIO_ID did not re-point the accept list's own ID (%u calls)",
          g_id_follow_n - before); }
+    /* the setter refuses (frozen in a net, or a call is up): the ID in use stays, the menu shows it again, and says why */
+    for (int why = 0; why >= -1; why--) {
+        g_dmr_id = 2300001u; g_set.val[SET_RADIO_ID] = 2300001u; g_rid_refuse = why; const unsigned w0 = g_warns;
+        CK(menu_set(SET_RADIO_ID, 1234567u) == 1, "queued Radio ID (to be refused)");
+        settings_drain();
+        CK(g_dmr_id == 2300001u && g_set.val[SET_RADIO_ID] == 2300001u,
+           "★ a refused Radio ID leaves the ID in use and the menu shows it (%u / %u)", g_dmr_id, g_set.val[SET_RADIO_ID]);
+        CK(g_warns == w0 + 1u && !strcmp(g_last_warn, why == 0 ? "ID FROZEN: IN A NET" : "ID: NOT IN A CALL"),
+           "★ ...and says why (%s)", g_last_warn);
+    }
+    g_rid_refuse = 1;
 
     reset();
     CK(menu_set(SET_TX_POWER, 3u) == 1, "queued");

@@ -244,7 +244,7 @@ def run_font(ctx, sids):
     fails = []
     for sid in sids:
         ctx.log(L.font_banner(sid, blob))
-        m = Mon(B.resolve(sid))
+        m = Mon(B.port_wait(sid))
         try:
             bad = L.font_load(m, blob, ctx.log, sid)
         finally:

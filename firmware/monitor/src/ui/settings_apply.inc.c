@@ -217,6 +217,9 @@ static int settings_apply_one(const set_cmd *c)
             if (c->val >= 1000000u) return SETAP_BAD;   /* not a 6-digit code */
             pair_cmd_join(c->val); return SETAP_OK;
         case ACT_PAIR_CANCEL: pair_cmd_cancel(); return SETAP_OK;
+        /* the wizard's "Invite to my net" (offered on the net's master only) — the same pair_cmd_invite as `pair invite`
+         * (R-U1): it refuses, through the wizard, what the console refuses */
+        case ACT_PAIR_INVITE: pair_cmd_invite(); return SETAP_OK;
         /* the wizard's channel page — the same pair_chan_set as `pair chan <kHz>` (R-U1); it says on the glass why a
          * channel was refused (not this radio's band, or a pairing running) */
         case ACT_PAIR_CHAN:   return pair_chan_set(c->val) ? SETAP_OK : SETAP_BAD;
@@ -281,8 +284,13 @@ static int settings_apply_one(const set_cmd *c)
         }
     }
     switch (c->id) {
-    case SET_RADIO_ID:  g_dmr_id        = c->val & 0x00FFFFFFu;
-                        call_identity_follow();                  return SETAP_OK;   /* the accept list's own ID too */
+    /* the one DMR ID setter (radio_id.inc.c rid_set_dmr_id, as `dmrid`): it re-points the accept list's own ID too. A
+     * refusal puts the menu's value back to the ID in use and says why. */
+    case SET_RADIO_ID: { const int r = rid_set_dmr_id(c->val);
+                         if (r > 0) return SETAP_OK;
+                         g_set.val[SET_RADIO_ID] = g_dmr_id & 0x00FFFFFFu;
+                         ui_notify(UI_WARN, r == 0 ? "ID FROZEN: IN A NET" : "ID: NOT IN A CALL");
+                         return SETAP_BAD; }
     /* the level is a variable; writing 0x48/0x49 now is device work -> deferred (the live apply, as `rf sql`, R-U1) */
     case SET_SQUELCH:   g_sql_lvl       = (uint8_t)c->val; settings_defer(SET_SQUELCH, c->val); return SETAP_OK;
     case SET_BACKLIGHT: g_bl_timeout_ms = setap_bl_ms(c->val);    return SETAP_OK;

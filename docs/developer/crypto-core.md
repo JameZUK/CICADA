@@ -38,7 +38,7 @@ make -C crypto-core          # build and run every known-answer test, demo and f
 | `voice_session.c` / `.h` | the voice transmit and receive state machines: per-superframe re-keying, the lock, the hold-then-decrypt head, the nibble guard, burst-hopping concealment |
 | `iv_lease.c` / `.h` | the power-loss-safe log that makes the over counter never repeat across reboots |
 | `control.c` / `.h` | the control-message format and every message type on it: presence, names, time sync, Radio Check, the range test, plan sharing, calls |
-| `kex.c` / `.h` | X25519 pairing (the console's public-key pairing), and group-wrap and ratchet designs the firmware does not use |
+| `kex.c` / `.h` | X25519 pairing, group-wrap and ratchet designs; host-only (the firmware does not link them) |
 | `ambe_fec.c` / `.h` | AMBE+2 channel coding, for tests and analysis |
 | `identity.c` / `.h` | an Ed25519-signed fleet certificate design; host-tested, not used by the firmware |
 
@@ -54,7 +54,8 @@ SPAKE2 shared point ──HKDF("AESFH/spake2/v1", salt = both elements)──►
 root ──HKDF(salt "AESFH/chan/v1", info = net)──────────────────────────► channel key (32 B, never stored)
    │
    ├─ voice, per 360 ms superframe:
-   │     HKDF(ikm = channel key, salt = time slot (8 B) ‖ IV (4 B), info "AESFH/keys/v1") ─► K_enc ‖ K_mac
+   │     HKDF(ikm = channel key, salt = time slot (8 B) ‖ IV (4 B),
+   │          info "AESFH/keys/v2" ‖ the sender's DMR ID (3 B)) ─────────────────────► K_enc ‖ K_mac
    │     keystream = AES-256-CTR(K_enc, counter block = IV ‖ sub-frame index ‖ 0)
    │
    ├─ slow hop:   HMAC(channel key, "AESFH/hop/v1"      ‖ slot ‖ dwell counter ‖ net)            mod N
@@ -68,6 +69,10 @@ root ──HKDF(salt "AESFH/chan/v1", info = net)──────────�
 - **The IV** for an over's first superframe is `role << 31 | over << 12`, where `over` comes from the persistent
   counter and `role` (0 or 1) is assigned by pairing. It advances by one every superframe; the low 12 bits count
   superframes within the over. See [protocols/voice-encryption.md](protocols/voice-encryption.md).
+- **The sender** is the transmitting radio's 24-bit DMR ID, the SRC of the call's LC. Two members of a net may send on
+  the same IV (each radio's IVs come from its own space); the sender keeps their keystreams unrelated. A receiver
+  learns it from the LC and decrypts nothing before it does (`aesfh_voice_rx_set_sender`). The v1 label without the
+  sender stays in `derive.c` for the host tests; the firmware does not link it.
 - **`K_mac`** is derived with the voice key but not used: voice frames carry no tag.
 - **The root** is used for nothing but deriving channel keys, being stored, and fingerprinting.
 - Every derived key is wiped from the stack after use.
@@ -87,6 +92,7 @@ as a broken test and the build stops.
 | Primitives | `test_prims`, `test_kdf`, `test_curve`, `test_ed25519`, `test_golay24` |
 | Two-radio interop | `test_interop` — two radios derive the same keys and channels; a wrong seed or another channel gets nothing; SPAKE2 without its cofactor check, a hop index that ignores the channel, and a channel key that ignores the channel are each injected and must fail |
 | The IV and keystream | `test_iv_advance`, `test_iv_reuse` (no two overs share an IV, including across the two roles), `test_iv_lease` (a power cut at any write), `test_sfc_wrap` (an over that exhausts its 4096 superframes stops rather than reuse) |
+| The sender in the key | `test_kdf_v2` (pinned vectors, two senders on one IV, refusals), `test_voice_talker` (the same through the voice session, and the receiver's talker: nothing decrypted without one, a late talker, a talker change; six injected faults) |
 | Voice | `test_voice_v3_e2e`, `test_v3_pianchor` and `test_v3_multicand` (on real captured overs), `test_v3_reacq`, `test_voice_slot`, `test_rx_resync`, `test_burst_fh` |
 | Control messages | `test_control`, `test_ctrl_bounds`, `test_replay`, `test_timesync`, `test_ping`, `test_echo` |
 | Hygiene | `test_wipe` (no key material left on the stack) |

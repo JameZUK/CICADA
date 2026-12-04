@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdint.h>
+#include <time.h>
 #include "control.h"
 
 static int fails = 0;
@@ -113,6 +114,36 @@ int main(void)
          "first delivery with a high-water mark is accepted");
       ck(aesfh_pong_check(pong, ql, ROOT, NMAX, EPOCH, 1, NONCE, NULL, NULL, &hw) < 0,
          "the SAME PONG delivered twice is refused (counter replay)"); }
+
+    /* A net of more than two radios: indices up to 65,533 (registry.h). The sender is the index its authenticated header
+     * names; its pseudonym is checked for that index only, so the cost is 2 guard + 1 HMACs whatever the index space. */
+    printf("\nN-RADIO INDEX SPACE:\n");
+    { uint8_t m[AESFH_CTRL_MAX], ps[AESFH_ID_LEN + 5]; uint32_t got2 = 0;
+      const uint16_t space = 0xFFFEu, far = 0xFFF0u;
+      size_t n = aesfh_ping(m, ROOT, 40000u, 50u, EPOCH, NONCE, 0u);
+      ck(aesfh_ping_check(m, n, ROOT, space, EPOCH, 1, &got2, NULL, NULL) == 40000 && got2 == NONCE,
+         "★ a PING from index 40000 of a 65,534-index net is resolved to it");
+      /* the pseudonym of index 3 under a header naming index 5: authentic (the CMAC passes), but the two disagree */
+      aesfh_pseudonym(ps, ROOT, 3u, EPOCH);
+      ps[AESFH_ID_LEN] = (uint8_t)NONCE; ps[AESFH_ID_LEN+1] = (uint8_t)(NONCE >> 8);
+      ps[AESFH_ID_LEN+2] = (uint8_t)(NONCE >> 16); ps[AESFH_ID_LEN+3] = (uint8_t)(NONCE >> 24); ps[AESFH_ID_LEN+4] = 0u;
+      n = aesfh_ctrl_build(m, ROOT, AESFH_CT_PING, 5u, 51u, ps, sizeof ps, 0);
+      ck(aesfh_ping_check(m, n, ROOT, space, EPOCH, 1, NULL, NULL, NULL) < 0,
+         "★ a pseudonym that is not the header index's is refused (the sender is the header's index, never a search)");
+      n = aesfh_ctrl_build(m, ROOT, AESFH_CT_PING, 3u, 52u, ps, sizeof ps, 0);
+      ck(aesfh_ping_check(m, n, ROOT, space, EPOCH, 1, NULL, NULL, NULL) == 3,
+         "(control) the same payload under its own index IS accepted — the refusal above is the binding");
+      /* The cost: one check of a sender at the top of the space, an epoch off (the far side of the guard). A search of
+       * the space costs ~196,000 HMACs for it; the check costs 3. The bound is far above the check's own cost on any
+       * host and far below the search's. */
+      n = aesfh_ping(m, ROOT, far, 53u, EPOCH + 1u, NONCE, 0u);
+      { clock_t t0 = clock(); int r = aesfh_ping_check(m, n, ROOT, space, EPOCH, 1, NULL, NULL, NULL);
+        double ms = (double)(clock() - t0) * 1000.0 / CLOCKS_PER_SEC;
+        printf("        (index 0x%04x, epoch+1: %.3f ms)\n", far, ms);
+        ck(r == (int)far && ms < 20.0, "★ resolving a sender costs 2 guard + 1 HMACs, not a search of the index space"); }
+      n = aesfh_ping(m, ROOT, space, 54u, EPOCH, NONCE, 0u);
+      ck(aesfh_ping_check(m, n, ROOT, space, EPOCH, 1, NULL, NULL, NULL) < 0,
+         "an index at or above nmax is refused (0xFFFE and 0xFFFF are not member indices)"); }
 
     printf("\n%s (%d failure%s)\n", fails ? "FAILED" : "ALL PASS", fails, fails == 1 ? "" : "s");
     return fails ? 1 : 0;

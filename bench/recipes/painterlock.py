@@ -63,7 +63,7 @@ def _run_hold(ctx, args, sid):
     """case=hold: a real key held for the full MP_PA_INTERLOCK_S — the trip must classify as hold reached."""
     import _common as C
     from mon_client import Mon
-    if not B.fh_clear_home(Mon(B.resolve(sid)), ctx.log, "painterlock-hold", sid):
+    if not B.fh_clear_home(Mon(B.port_wait(sid)), ctx.log, "painterlock-hold", sid):
         ctx.log("  ⛔ REFUSED: FH would not clear — nothing keyed")
         return 1
     t0, (_n0, ms0) = _txlast(sid), _e0501(sid)

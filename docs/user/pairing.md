@@ -1,6 +1,7 @@
 # Pairing
 
-This page shows how to pair two radios, so that they share the secret every encrypted call and every hop is derived from.
+This page shows how to pair two radios, so that they share the secret every encrypted call and every hop is derived from,
+and how to bring another radio into a net that already exists.
 
 > **Before you transmit:** encryption is prohibited and frequency hopping restricted on amateur bands in most countries,
 > and every CICADA development transmission went into a dummy load, with the radios inside a shielded box. Pairing transmits. Read the
@@ -28,9 +29,10 @@ time even if you never hop.
 The code is the only secret in the exchange. Someone who records the whole pairing learns nothing they can use, and
 someone who joins in gets one guess per attempt. After five wrong codes the radio refuses to pair for five minutes.
 
-**Pairing is between two radios.** The encryption splits its per-transmission counter space between exactly two radios
-on one seed, so a net is a pair. Pairing either radio with a third gives those two a new seed and leaves the other one
-behind.
+**Pairing makes a new net of two.** To add a third radio (and more) to a net that already exists, its master
+**invites** it ([below](#adding-a-radio-to-your-net)): the new radio receives the net's existing secret, and the radios
+already in the net change nothing. Pairing a member with another radio instead gives those two a new seed and leaves
+the rest of the net behind.
 
 ## Before you start
 
@@ -86,7 +88,9 @@ Type the six digits (**\*** deletes one) and press **GREEN** (JOIN). The radio s
 ### 5. Connecting, then paired
 
 Both radios show **CONNECTING**: they find each other, check the code between themselves, and the starting radio hands
-over its hop plan. When the plan has arrived, both say **PAIRED**, and the key, role and plan are saved.
+over its hop plan. When the plan has arrived, both say **PAIRED**, and the key, role and plan are saved. The plan is
+saved on this radio's channel with the same frequency and colour code as the starting radio's channel, so select that
+channel to hop with the net. If this radio has no such channel, the plan goes on the channel it is on.
 
 <img src="../../assets/screens/pair_connecting.png" width="320" alt="Connecting: found, codes match, sharing the hop plan"> <img src="../../assets/screens/pair_done.png" width="320" alt="Paired and saved">
 
@@ -95,6 +99,30 @@ is in use now, but a restart brings back the old one. Arm the settings store ([i
 pair again.
 
 <img src="../../assets/screens/pair_done_unsaved.png" width="320" alt="Paired but not saved">
+
+## Adding a radio to your net
+
+Only the net's **plan master** invites (**Hopping > Take Master** shows MASTER on the radio that is). On the master,
+**Pair Radios** offers a third choice:
+
+- **On the master:** Menu > Security > Pair Radios, accept the pairing channel, then **3 Invite to my net**. It shows an
+  **INVITE CODE**.
+- **On the new radio:** Menu > Security > Pair Radios, the same pairing channel, **2 Yes - join it**, and type the code.
+
+The two radios finish by themselves, as a pairing does. The new radio receives the net's secret, the next **member
+number** and the master's hop plan, and its DMR ID is frozen; it says **JOINED** with its member number. The master
+says **INVITED**, keeps its own key, plan and mastership exactly as they were, and afterwards tells the rest of the net
+about its new member.
+
+Before you invite:
+
+- The new radio needs a **DMR ID no member of the net has**, whose last digits do not clash with a member's (the radio
+  checks it and says "DMR ID can't join: change it"). **A DMR ID is never used twice in a net**, not even by a radio
+  that was in the net before and was wiped: give such a radio a new DMR ID before it joins again. The encryption keys
+  each call for its sender's DMR ID, and two radios with one ID would share keys.
+- The master's clock is set and its hop plan saved (it is handed over encrypted).
+- A pair made with an earlier build learns the other radio's DMR ID when it hears its name; until then the master says
+  "This radio's net is not ready to invite yet". A Radio Check after the update fixes it.
 
 ## When it does not work
 
@@ -116,6 +144,11 @@ plan and role are still in use. **GREEN** tries again; **RED** leaves.
 | This radio refused the hop plan: update both. / The hop plan was not taken by the other radio. | The plan did not transfer. Check both radios run the same build. |
 | Could not switch to DMR for the pairing. | The radio could not change mode. Restart it and try again. |
 | Another pairing is undecided: finish it. | A pairing started from the console is still open. |
+| This radio's DMR ID can't join: change it. / That radio's DMR ID can't join: change it. | (Invite.) The new radio's DMR ID is already in the net (perhaps from before it was wiped), or clashes with a member's. Give it a new DMR ID (System > Radio ID) and invite again. |
+| The net could not take another radio. | (Invite.) The master's member list is full, or could not be saved. |
+| Only the net's master can invite a radio. | Invite from the radio that shows MASTER. |
+| This radio's net is not ready to invite yet. | No net key is stored, a member's DMR ID is not known yet, or the hop plan has not been saved. |
+| The other radio runs an older version: update. | The two radios run CICADA builds whose pairing differs. Update both. |
 
 On the bench, pairing mostly fails when the two radios are close enough to overload each other. Distance is the first
 thing to try.
@@ -125,7 +158,13 @@ thing to try.
 - **Pairing again** replaces the key, role and plan on both radios. Pair again whenever one radio has been wiped, or if
   the two radios no longer decrypt each other.
 - **Security > Wipe Keys** erases the pairing key, the menu settings, the channels and the hop plans, then restarts the
-  radio. It keeps the radio's name and DMR ID. See [Security](menus/security.md).
+  radio. It keeps the radio's name and DMR ID, and lifts the freeze on the DMR ID. See [Security](menus/security.md).
+- **The DMR ID is frozen while the radio is paired.** Each encrypted call is keyed for the sending radio's DMR ID, and
+  the other radios know it by that ID, so System > Radio ID refuses another value ("ID FROZEN: IN A NET") until Wipe
+  Keys. Set the DMR ID before pairing.
+- **Update every radio of a net together.** Firmware whose calls are keyed for the sender's DMR ID cannot open calls
+  from v1.0.0, and the other way round; and radios whose pairing versions differ refuse each other.
+- **Removing a radio from a net** is not provided: pair the remaining radios again (a new seed), and invite the others.
 
 ## Where next
 

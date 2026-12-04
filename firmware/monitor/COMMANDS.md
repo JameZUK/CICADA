@@ -81,22 +81,26 @@ comment on their declaration.
   plan show|add <base_kHz> <step_Hz> <count>|on|off|del <i>|clear|save
        the FH band plan: up to 8 ranges, persisted
   plan master|force|grant <id>  who may edit the plan (one master)
-  plan advert|push     share the plan over the paired link (TRANSMITS)
+  plan net [send]      the net's members (index, DMR ID), the next index; send = to the net (TRANSMITS)
+  plan advert          announce the plan's version to the net (TRANSMITS)
+  plan push            send the plan to the net: advert + chunks, as Send to Net (TRANSMITS)
   chan [<n>|list|new|del <n>|name <text>]  memory channels 1..64 (DECIMAL, as on screen)
   chan tone tx|rx <off|67.0|D023N|D023I> | chan sq carrier|ctc  FM sub-audio / squelch mode
   chan txf <kHz>       the channel's FM Tx Freq (repeater split)
   chan get <n> | chan set k=v ..  a channel as DECIMAL key=value (set = the channel in use; then cfg save)
   chan burst off|1|2|3|6  Burst FH: encrypted calls hop every N bursts
                        (knob steps CW/CCW; the selection persists: settled, or at `cfg save`)
-  voice keyup [nonce]|rng [n]|health [n]|enc on|off  voice session + encryption
-  pair pw a|b <phrase>|fin <hex>|pub|x <hex>  establish the shared root seed (SPAKE2)
+  voice keyup [nonce]|kcv <slot> [iv0] [sender]|rng [n]|health [n]|enc on|off  voice session + encryption (kcv: voice key check value)
+  pair pw a|b <phrase>|fin <hex>  establish the shared root seed (SPAKE2)
   pair confirm|reject   answer the SAS: confirm saves the new key + plan, reject restores the old
   pair auto|join <code>|cancel  over-the-air pairing (KEYS THE PA; takes the radio over, then gives it back)
+  pair invite          the net's master brings another radio into its net (KEYS THE PA; `plan net` = members)
   pair chan [kHz]       the pairing channel (DECIMAL, default 440000; the same on both)
   ctl [send <paylen>]  control messages over DMR data; send KEYS THE PA
   ctl ping [show]      Radio Check (paired radios answer); KEYS THE PA
   ctl echo [go|replay [idx]|replies on|off|default]  range test: paired radios play your last over back; go/replay KEY THE PA
   cfg save|wipe|show      settings on the NAND store (seed sealed)
+  cfg idx [<n>]           the net index; <n> (decimal) grants one, unique per radio
   txpwr [auto|fixed <l>|check]  Auto Power state / mode; check KEYS THE PA
   hw status|dump|mode|rx|tx|dmr|vol|mute|gain|mic|set   codec+baseband engine
   rf freq|tune|cal|pwr|sql|apccap|tx|txprobe   AT1846S RF + NAND cal

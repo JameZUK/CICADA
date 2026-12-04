@@ -15,6 +15,9 @@
 #include <stdlib.h>
 #include "sha256.h"
 #include "kdf.h"       /* the real HMAC — the key-confirmation tags are proven on the shipping primitive */
+#include "kex.h"       /* the real join wrap — a join's CONFIRM is proven on the shipping construction */
+#include "registry.h"  /* the registry's refusal codes (the registry itself is net_reg's: nreghost) */
+#include "pairwiz.h"   /* the wizard's reasons (the invite's refusal stub below names them) */
 #include "txpower.h"   /* PL1_PAIR_F / the pairing ladder (the engine stub below decodes a power code) */
 
 #define UI_MSG_MAX 26
@@ -87,7 +90,6 @@ static uint8_t g_mode = MODE_DMR;
 typedef struct { uint8_t T[32]; } spake2_ctx_stub;
 static spake2_ctx_stub g_pake;
 static int g_pake_role = -1;
-static uint8_t g_kex_priv[32]; static uint8_t g_kex_have = 0;   /* crypto_cmds.inc.c */
 static unsigned g_spake_start, g_spake_finish, g_loaded;
 static int g_spake_fail;                       /* make spake2_finish fail, to exercise the retry path */
 static int gen_scalar32(uint8_t o[32]){ for(unsigned i=0;i<32;i++) o[i]=(uint8_t)(0x11u+i); return 1; }
@@ -131,6 +133,32 @@ static void tsw_sync_soon(void){ g_ts_soon++; }
  * right one; a no-op stub would let "never assigns" or "both 0" (the two-time pad) pass. */
 static int g_v3_role_set = -1;
 static int v3lease_set_role(uint8_t role){ g_v3_role_set = role; return 1; }
+/* ---- a join (PAIR_VER 3): the surfaces it reaches, stubbed with state ---- */
+static uint32_t rid_dmr_id(void){ return g_dmr_id; }
+/* the net's root this radio holds (an inviter's g_hseed): what a join's CONFIRM must hand over, byte for byte */
+static uint8_t g_hseed[32] = { 0x3C,0x91,0x5E,0x07,0xA2,0x48,0xD6,0x1B,0x73,0xC5,0x0F,0x9A,0x26,0xE8,0x54,0xB1,
+                               0x6D,0x02,0xF7,0x39,0x8C,0x45,0xAE,0x13,0xD0,0x67,0x2B,0x9F,0x58,0xE4,0x71,0x0C };
+static int g_host_invite_why;                         /* nreg_invite_why's answer (net_reg.inc.c; nreghost proves it) */
+static int nreg_invite_why(void){ return g_host_invite_why; }
+static const char *nreg_why_text(int w){ (void)w; return "stub"; }
+static uint8_t nreg_invite_pwzf(int w){ return (uint8_t)(w == 3 ? PWZF_NOTMASTER : w == 6 ? PWZF_NETFULL : PWZF_NONET); }
+static int g_host_admit = AESFH_REG_OK; static uint16_t g_host_admit_idx = 5u;
+static unsigned g_host_admit_n; static uint32_t g_host_admit_id;
+static int nreg_admit(uint32_t id, uint16_t *idx){ g_host_admit_n++; g_host_admit_id = id; if (g_host_admit == AESFH_REG_OK) *idx = g_host_admit_idx; return g_host_admit; }
+static int g_host_paircheck = AESFH_REG_OK; static unsigned g_host_paircheck_n;
+static int nreg_pair_check(uint32_t a, uint32_t b){ (void)a; (void)b; g_host_paircheck_n++; return g_host_paircheck; }
+static unsigned g_host_bcast; static void nreg_bcast_soon(uint32_t d, uint8_t t){ (void)d; (void)t; g_host_bcast++; }
+static int g_host_member = 1, g_host_master = 1;
+static int nid_member(uint16_t *i, uint32_t *d, int *j){ (void)i; (void)d; (void)j; return g_host_member; }
+/* net_ident.inc.c: the granted index in force for a join's root in use (nreghost proves the index itself) */
+static uint16_t g_host_live_idx = 0xFFFFu; static uint8_t g_host_live_root[32];
+static void nid_join_live(uint16_t idx, const uint8_t root[32]){ g_host_live_idx = idx; memcpy(g_host_live_root, root, 32); }
+static int bp_is_master(void){ return g_host_master; }
+static int g_host_plan_ready = 1; static int bp_plan_ready(void){ return g_host_plan_ready; }
+static unsigned g_host_join_push; static uint32_t g_host_join_peer;
+static int bpw_join_push(uint32_t peer){ g_host_join_push++; g_host_join_peer = peer; return g_host_has_plan; }
+enum { CTLM_ENC_OK = 0, CTLM_ENC_NOSEED, CTLM_ENC_NOCLOCK, CTLM_ENC_NOROLE, CTLM_ENC_CTR_OUT, CTLM_ENC_IDX };   /* ctl_msg.inc.c's */
+static int g_host_enc_why = CTLM_ENC_OK; static int ctlm_enc_why(void){ return g_host_enc_why; }
 
 #include "pair_policy.inc.c"
 /* pair_wire_report() compiles against the same source the radio runs; the shims discard. */
@@ -163,9 +191,23 @@ static const char *pb_name_for_dmrid(uint32_t id) { return id == 0x105E6Fu ? "R-
 /* the root the stubbed spake2_finish derives (0xE0+i): what a correct peer's proof is computed under */
 static const uint8_t STUB_ROOT[32] = { 0xE0,0xE1,0xE2,0xE3,0xE4,0xE5,0xE6,0xE7,0xE8,0xE9,0xEA,0xEB,0xEC,0xED,0xEE,0xEF,
                                        0xF0,0xF1,0xF2,0xF3,0xF4,0xF5,0xF6,0xF7,0xF8,0xF9,0xFA,0xFB,0xFC,0xFD,0xFE,0xFF };
-/* the JOINER's correct proof for the current session (wrong=1: one bit off) */
+/* The two DMR IDs every v3 proof binds: this radio's (g_dmr_id) and the other's — the source of the frame it hears. */
+static uint32_t me24(void)  { return g_dmr_id & 0x00FFFFFFu; }
+static uint32_t src24(void) { return g_ctlb_rx.src & 0x00FFFFFFu; }
+/* the JOINER's correct proof, as this radio (the initiator) expects it from g_ctlb_rx.src (wrong=1: one bit off) */
 static const uint8_t *proof(int wrong)
-{ static uint8_t t[PAIR_TAG_LEN]; pair_kc_tag(t, STUB_ROOT, PAIR_KC_JOINER, g_pair_session, 0u); if (wrong) t[0] ^= 1u; return t; }
+{
+    static uint8_t t[PAIR_TAG_LEN];
+    pair_kc_tag(t, STUB_ROOT, PAIR_KC_JOINER, g_pair_session, pair_flag_join(), 0, me24(), src24());
+    if (wrong) t[0] ^= 1u;
+    return t;
+}
+/* this radio's own proof as a JOINER (the initiator is g_ctlb_rx.src) */
+static const uint8_t *proof_j(void)
+{ static uint8_t t[PAIR_TAG_LEN]; pair_kc_tag(t, STUB_ROOT, PAIR_KC_JOINER, g_pair_session, pair_flag_join(), 0, src24(), me24()); return t; }
+/* the INITIATOR's proof as this radio (a joiner) expects it: over the CONFIRM's flags and ext */
+static const uint8_t *kc_a(uint8_t flags, const uint8_t *ext)
+{ static uint8_t t[PAIR_TAG_LEN]; pair_kc_tag(t, STUB_ROOT, PAIR_KC_INITIATOR, g_pair_session, flags, ext, src24(), me24()); return t; }
 
 static int fails;
 #define CK(c, ...) do{ if(!(c)){ printf("  FAIL %s:%d ", __func__, __LINE__); \
@@ -186,6 +228,11 @@ static void reset(void)
   memset(&g_ptake, 0, sizeof g_ptake); pair_start_drop(); g_pair_ch_khz = PAIR_CH_DEFAULT_KHZ; g_pair_park_ch = 0u;
   g_dmr_cc = 1u; g_dmr_ts = 1u; g_host_defer_n = 0u; g_host_defer_val = 0xFFu; g_host_mode_settled = 1; g_host_band_ok = 1;
   g_host_rx_follow = 0u; g_host_rx_follow_cc = 0u;
+  g_host_invite_why = 0; g_host_admit = AESFH_REG_OK; g_host_admit_idx = 5u; g_host_admit_n = 0u; g_host_admit_id = 0u;
+  g_host_paircheck = AESFH_REG_OK; g_host_paircheck_n = 0u; g_host_bcast = 0u; g_host_member = 1; g_host_master = 1;
+  g_host_live_idx = 0xFFFFu;
+  g_host_plan_ready = 1; g_host_join_push = 0u; g_host_join_peer = 0u; g_host_enc_why = CTLM_ENC_OK; g_v3_role_set = -1;
+  g_pw_oldver = 0u; g_pair_join = 0u; g_pwz_refused = 0u; g_pair_refusing = 0u; g_pair_join_ho = 0u;
   for(unsigned i=0;i<PAIR_ELEM_LEN;i++) ELEM[i]=(uint8_t)(i*3u+1u); }
 /* run the console thread's idle tick for `ms`, in 50 ms steps (an airing advances the clock itself) */
 static void run_for(uint32_t ms)
@@ -418,8 +465,7 @@ static void t_initiator_dup_reply(void)
     uint8_t f[PAIR_FRAME_LEN + 16]; uint32_t n;
     reset();
     pair_arm(123456u, 0, k_ticks);                       /* INITIATOR */
-    { uint8_t tag[PAIR_TAG_LEN]; pair_kc_tag(tag, STUB_ROOT, PAIR_KC_JOINER, g_pair_session, 0u);   /* a proving REPLY */
-      n = pair_frame_build(f, PAIR_KIND_REPLY, g_pair_session, 1, ELEM, tag); }
+    n = pair_frame_build(f, PAIR_KIND_REPLY, g_pair_session, 1, ELEM, proof(0));   /* a proving REPLY */
     g_pair_rung_n = 9u;                                  /* nine unanswered airings: the last one was in sweep 2 */
     CK(pair_rx_frame(f, n, k_ticks) == 1 && g_pair_init_loaded == 1, "the first REPLY loads the root");
     CK(g_pair_rung_n == 8u, "★ #464 the answer HOLDS the window that was heard: count back to sweep 2's start (got %u)", g_pair_rung_n);
@@ -433,17 +479,16 @@ static void t_initiator_dup_reply(void)
 
 static void t_pair_undecided_panel(void)
 {   /* an UNDECIDED refusal reaches the panel when no wizard is live — and never clobbers a live one */
-    reset(); g_kex_have = 1;
+    reset(); g_pake_role = 0;   /* an armed manual exchange (`pair pw` sent, no `pair fin`) */
     pair_cmd_auto();
-    CK(g_pwz.step == PWZ_FAIL && g_pwz.fail == PWZF_UNDECIDED && g_kex_have, "★ C19-6 the refusal must reach the panel (step %u fail %u)",
+    CK(g_pwz.step == PWZ_FAIL && g_pwz.fail == PWZF_UNDECIDED && g_pake_role == 0, "★ C19-6 the refusal must reach the panel (step %u fail %u)",
        g_pwz.step, g_pwz.fail);
-    g_kex_have = 0; reset();
+    g_pake_role = -1; reset();
     pair_cmd_auto();
     CK(pwz_active(), "a fresh wizard runs (step %u)", g_pwz.step);
     { uint8_t st = g_pwz.step; uint32_t gen = g_pwz.gen;
       pair_cmd_join(123456u);
       CK(g_pwz.step == st && g_pwz.gen == gen && pwz_active(), "★ C19-6 a refused join clobbered the LIVE wizard (step %u)", g_pwz.step); }
-    g_kex_have = 0;
 }
 /* From FM a pairing switches to DMR first, then starts — and gives FM back: pairing configures the radio for itself. What
  * must still hold: it is never armed outside DMR (every pairing over is a DMR data burst). */
@@ -656,15 +701,11 @@ static void t_pair_park(void)
       CK(!pwz_active(), "no wizard running (the manual case)");
       pair_cmd_cancel();
       CK(g_pake_role == -1, "pair cancel disarms the manual exchange — Pair Radios is usable again"); }
-    /* ...and undoes an undecided manual pairing (`fin` / `x`: root in use, pend open) */
+    /* ...and undoes an undecided manual pairing (`fin`: root in use, pend open) */
     { unsigned n0 = g_dec_no; g_host_pend = 1; g_pake_role = 0; g_pair_have_code = 0;
       pair_cmd_cancel();
       CK(g_dec_no == n0 + 1u && !g_host_pend, "pair cancel undoes an undecided manual pairing (pair_decide(0))");
       CK(g_pake_role == -1, "...and disarms a pw armed alongside it"); }
-    { g_kex_have = 1; memset(g_kex_priv, 0x5a, sizeof g_kex_priv); g_host_pend = 0;
-      pair_cmd_cancel();
-      int z = 1; for (unsigned i = 0; i < sizeof g_kex_priv; i++) z &= (g_kex_priv[i] == 0);
-      CK(!g_kex_have && z, "★ K14-1 pair cancel leaves the `pair pub` scalar armed in RAM"); }
 }
 
 /* The pairing channel: a channel the operator sees and can change (default 440.000). (A rendezvous derived from the UTC
@@ -781,8 +822,8 @@ static void t_kc(void)
     { uint8_t k, r, e[PAIR_ELEM_LEN], t[PAIR_TAG_LEN], want[PAIR_TAG_LEN]; uint32_t ss;
       uint8_t tx[PAIR_FRAME_LEN];
       CK(pair_build_confirm(tx, 0, 0) == PAIR_FRAME_LEN, "the confirm builds while finishing");
-      CK(pair_frame_parse(tx, PAIR_FRAME_LEN, &k, &ss, &r, e, t) == 1, "and parses");
-      pair_kc_tag(want, STUB_ROOT, PAIR_KC_INITIATOR, g_pair_session, g_pair_conf_flags);
+      CK(pair_frame_parse(tx, PAIR_FRAME_LEN, &k, &ss, &r, e, t, NULL) == 1, "and parses");
+      pair_kc_tag(want, STUB_ROOT, PAIR_KC_INITIATOR, g_pair_session, g_pair_conf_flags, 0, me24(), src24());
       CK(k == PAIR_KIND_CONFIRM && memcmp(t, want, PAIR_TAG_LEN) == 0, "★ the CONFIRM carries the INITIATOR's proof");
       CK((r & 1u) == 1u, "and says a plan follows (role byte %u)", r); }
     /* 3 + 4 — the joiner */
@@ -795,21 +836,18 @@ static void t_kc(void)
     CK(g_pwz.step == PWZ_CONFIRM && !g_pwz.matched, "the joiner waits for the initiator's proof");
     { uint8_t rep[PAIR_FRAME_LEN], t[PAIR_TAG_LEN];
       CK(pair_build_reply(rep, 0, 0) == PAIR_FRAME_LEN, "the reply builds");
-      CK(pair_frame_parse(rep, PAIR_FRAME_LEN, NULL, NULL, NULL, NULL, t) == 1 && memcmp(t, proof(0), PAIR_TAG_LEN) == 0,
+      CK(pair_frame_parse(rep, PAIR_FRAME_LEN, NULL, NULL, NULL, NULL, t, NULL) == 1 && memcmp(t, proof_j(), PAIR_TAG_LEN) == 0,
          "★ the REPLY carries the joiner's proof under the root it derived"); }
-    n = pair_frame_build(f, PAIR_KIND_CONFIRM, g_pair_session, 1, ELEM, proof(0));   /* its own 'B' tag, reflected */
+    n = pair_frame_build(f, PAIR_KIND_CONFIRM, g_pair_session, 1, ELEM, proof_j());   /* its own 'B' tag, reflected */
     CK(pair_rx_frame(f, n, k_ticks) == 1 && !g_pwz.matched && g_pwz_badtag == 1u,
        "★ the joiner's own proof reflected back is NOT the initiator's (matched=%u badtag=%u)", g_pwz.matched, g_pwz_badtag);
-    { uint8_t t[PAIR_TAG_LEN]; pair_kc_tag(t, STUB_ROOT, PAIR_KC_INITIATOR, g_pair_session, 1u);
-      n = pair_frame_build(f, PAIR_KIND_CONFIRM, g_pair_session ^ 1u, 1, ELEM, t); }
+    n = pair_frame_build(f, PAIR_KIND_CONFIRM, g_pair_session ^ 1u, 1, ELEM, kc_a(1u, 0));
     CK(pair_rx_frame(f, n, k_ticks) == 1 && !g_pwz.matched, "a CONFIRM on another session is not ours");
     /* a CONFIRM whose flags were rewritten on the air (plan-follows 1 -> 0, pair_sum recomputed by the builder) still
      * carries the proof over the original flags: refused */
-    { uint8_t t[PAIR_TAG_LEN]; pair_kc_tag(t, STUB_ROOT, PAIR_KC_INITIATOR, g_pair_session, 1u);
-      n = pair_frame_build(f, PAIR_KIND_CONFIRM, g_pair_session, 0, ELEM, t); }
+    n = pair_frame_build(f, PAIR_KIND_CONFIRM, g_pair_session, 0, ELEM, kc_a(1u, 0));
     CK(pair_rx_frame(f, n, k_ticks) == 1 && !g_pwz.matched, "★ #337 C5 a CONFIRM with TAMPERED flags is accepted");
-    { uint8_t t[PAIR_TAG_LEN]; pair_kc_tag(t, STUB_ROOT, PAIR_KC_INITIATOR, g_pair_session, 1u);
-      n = pair_frame_build(f, PAIR_KIND_CONFIRM, g_pair_session, 1, ELEM, t); }
+    n = pair_frame_build(f, PAIR_KIND_CONFIRM, g_pair_session, 1, ELEM, kc_a(1u, 0));
     g_pair_rung_n = 6u;                                  /* six replies aired: the last one in sweep 1 */
     CK(pair_rx_frame(f, n, k_ticks) == 1 && g_pwz.matched && g_pwz.plan_follows, "★ the initiator's proof is accepted");
     CK(g_pair_rung_n == 4u, "★ #464 the JOINER's answer (the confirm) holds sweep 1 for its ACKs (got %u)", g_pair_rung_n);
@@ -827,10 +865,8 @@ static void t_wizard(void)
     CK(g_pwz.step == PWZ_PLAN && g_dec_yes == 0, "★ the handover is still running: NOT saved yet (step %u yes %u)", g_pwz.step, g_dec_yes);
     g_host_ho = 2; g_rx_call = 1; pair_service();
     CK(g_pwz.step == PWZ_PLAN && g_dec_yes == 0, "★ delivered, but a call is up: the save waits (no flash mid-call)");
-    g_rx_call = 0; g_kex_have = 1; memset(g_kex_priv, 0x5a, sizeof g_kex_priv); pair_service();   /* armed pub */
+    g_rx_call = 0; pair_service();
     CK(g_pwz.step == PWZ_DONE && g_dec_yes == 1 && g_pwz.plan_done, "★ delivered + quiet: SAVED (step %u yes %u)", g_pwz.step, g_dec_yes);
-    { int z = 1; for (unsigned i = 0; i < sizeof g_kex_priv; i++) z &= (g_kex_priv[i] == 0);
-      CK(!g_kex_have && z, "★ K15-3 a finished wizard leaves the `pair pub` scalar armed in RAM"); }
     CK(pair_hop_parked() == 0, "the initiator goes home at once");
     CK(g_pwz.code[0] == 0, "a finished pairing shows no code");
     /* ...the handover refused for want of a clock: undone, and the reason is the clock */
@@ -908,8 +944,7 @@ static void t_wizard(void)
     reset();
     pair_cmd_join(123456u); g_ctlb_rx.src = 0x1234567u;
     n = pair_frame_build(f, PAIR_KIND_OFFER, g_pair_session, 0, ELEM, 0); (void)pair_rx_frame(f, n, k_ticks);
-    { uint8_t t[PAIR_TAG_LEN]; pair_kc_tag(t, STUB_ROOT, PAIR_KC_INITIATOR, g_pair_session, 1u);
-      n = pair_frame_build(f, PAIR_KIND_CONFIRM, g_pair_session, 1 /* a plan follows */, ELEM, t); }
+    n = pair_frame_build(f, PAIR_KIND_CONFIRM, g_pair_session, 1 /* a plan follows */, ELEM, kc_a(1u, 0));
     (void)pair_rx_frame(f, n, k_ticks); pair_service();
     CK(g_pwz.step == PWZ_PLAN && g_pwz.plan_follows, "CONFIRM says a plan follows: waiting for it (step %u)", g_pwz.step);
     pair_plan_refused(); pair_service();
@@ -922,8 +957,7 @@ static void t_wizard(void)
     n = pair_frame_build(f, PAIR_KIND_OFFER, g_pair_session, 0, ELEM, 0); (void)pair_rx_frame(f, n, k_ticks);
     pair_peer_proved(0x1234567u); pair_service();
     CK(g_pwz.step == PWZ_CONFIRM && g_dec_yes == 0, "proven by a sealed message, CONFIRM not yet seen: waiting");
-    { uint8_t t[PAIR_TAG_LEN]; pair_kc_tag(t, STUB_ROOT, PAIR_KC_INITIATOR, g_pair_session, 0u);
-      n = pair_frame_build(f, PAIR_KIND_CONFIRM, g_pair_session, 0 /* no plan */, ELEM, t); }
+    n = pair_frame_build(f, PAIR_KIND_CONFIRM, g_pair_session, 0 /* no plan */, ELEM, kc_a(0u, 0));
     (void)pair_rx_frame(f, n, k_ticks); pair_service();
     CK(g_pwz.step == PWZ_DONE && g_dec_yes == 1 && !g_pwz.plan_follows, "★ CONFIRM says no plan: SAVED (step %u)", g_pwz.step);
     /* the joiner whose initiator vanishes: undone at the deadline, and it keeps re-replying until then */
@@ -1080,8 +1114,7 @@ static void t_leave_dmr(void)
     reset();
     pair_cmd_join(123456u); g_ctlb_rx.src = 0x1234567u;
     n = pair_frame_build(f, PAIR_KIND_OFFER, g_pair_session, 0, ELEM, 0); (void)pair_rx_frame(f, n, k_ticks);
-    { uint8_t t[PAIR_TAG_LEN]; pair_kc_tag(t, STUB_ROOT, PAIR_KC_INITIATOR, g_pair_session, 1u);
-      n = pair_frame_build(f, PAIR_KIND_CONFIRM, g_pair_session, 1, ELEM, t); }
+    n = pair_frame_build(f, PAIR_KIND_CONFIRM, g_pair_session, 1, ELEM, kc_a(1u, 0));
     (void)pair_rx_frame(f, n, k_ticks); pair_service();
     CK(g_pwz.step == PWZ_PLAN, "joiner waiting for the plan (step %u)", g_pwz.step);
     g_tx_active = 1; pair_plan_arrived(1); g_mode = MODE_ANALOG; pair_service();
@@ -1128,16 +1161,16 @@ static void t_leave_dmr(void)
     g_host_noclock = 0; g_mode = MODE_DMR;
     /* a refusal during the joiner's linger keeps the linger */
     reset();
-    g_pwz.step = PWZ_DONE; g_pwz.role = 1; g_pair_park_until = xch_now() + PAIR_LINGER_MS; g_kex_have = 1;
+    g_pwz.step = PWZ_DONE; g_pwz.role = 1; g_pair_park_until = xch_now() + PAIR_LINGER_MS; g_pake_role = 0;
     pair_cmd_auto();
     CK(g_pwz.step == PWZ_DONE && pair_low_power(), "★ C20-5 a refusal ended the joiner's linger (step %u)", g_pwz.step);
-    g_kex_have = 0; g_pwz.step = PWZ_IDLE; g_pair_park_until = 0u;
+    g_pake_role = -1; g_pwz.step = PWZ_IDLE; g_pair_park_until = 0u;
     /* the JOIN site's UNDECIDED refusal reaches the panel too */
-    reset(); g_kex_have = 1;
+    reset(); g_pake_role = 0;
     pair_cmd_join(123456u);
     CK(g_pwz.step == PWZ_FAIL && g_pwz.fail == PWZF_UNDECIDED && g_pwz.role == 1u,
        "★ C19-6 the join's UNDECIDED refusal must reach the panel (step %u fail %u)", g_pwz.step, g_pwz.fail);
-    g_kex_have = 0;
+    g_pake_role = -1;
 }
 /* An answer stops the climb. The count goes back to the start of the sweep the last airing was in, so the next job keys in
  * the window that was heard — not one window louder — and climbs again only if it goes unanswered. */
@@ -1176,11 +1209,202 @@ static void t_confirm_climbs(void)
        pl1_pair_sweep(g_tx_lv[g_tx_calls - 1u]));
 }
 
+
+/* ══ JOINING AN EXISTING NET (PAIR_VER 3) ══════════════════════════════════════════════════════════════════════════ */
+#define J_ID 0x2310AAu                              /* the joiner's DMR ID (synthetic) */
+#define M_ID 0x2310BBu                              /* the inviter's (the net's master) */
+/* the frame of a join's CONFIRM, built from a wrap as the inviter builds it: elem, then the tag field, then ext */
+static uint32_t confirm_from_wrap(uint8_t *f, uint8_t flags, const uint8_t w[AESFH_JOIN_LEN])
+{ return pair_frame_build_x(f, PAIR_KIND_CONFIRM, g_pair_session, flags, w, w + PAIR_ELEM_LEN + PAIR_EXT_LEN, w + PAIR_ELEM_LEN); }
+
+/* The invite: only a radio that can grant starts one, and what it offers says JOIN. Every refusal goes through the
+ * wizard, before anything is armed, borrowed or aired. */
+static void t_invite(void)
+{
+    static const struct { int why, plan, enc; uint8_t want; const char *what; } R[] = {
+        { 3, 1, CTLM_ENC_OK,      PWZF_NOTMASTER, "a radio that is not the net's master" },
+        { 4, 1, CTLM_ENC_OK,      PWZF_NONET,     "a registry that cannot check the joiner (a member's ID unknown)" },
+        { 6, 1, CTLM_ENC_OK,      PWZF_NETFULL,   "a full registry" },
+        { 0, -1, CTLM_ENC_OK,     PWZF_NONET,     "a plan with no version to hand over" },
+        { 0, 1, CTLM_ENC_NOCLOCK, PWZF_NOCLOCK,   "no clock for the encrypted plan handover" } };
+    for (unsigned i = 0; i < sizeof R / sizeof R[0]; i++) {
+        reset(); g_host_invite_why = R[i].why; g_host_plan_ready = R[i].plan; g_host_enc_why = R[i].enc;
+        pair_cmd_invite(); run_for(5000u);
+        CK(g_pwz.step == PWZ_FAIL && g_pwz.fail == R[i].want, "★ invite refused for %s (step %u fail %u)", R[i].what, g_pwz.step, g_pwz.fail);
+        CK(g_pake_role < 0 && !g_ptake.on && g_pair_park_until == 0u && g_tx_calls == 0u,
+           "★ ...with nothing armed, borrowed or aired (role %d take %u tx %u)", g_pake_role, g_ptake.on, g_tx_calls);
+    }
+    /* no clock is fine when there is no plan to hand over */
+    reset(); g_host_plan_ready = 0; g_host_enc_why = CTLM_ENC_NOCLOCK;
+    pair_cmd_invite();
+    CK(g_pwz.step == PWZ_OFFER && g_pwz.join, "an invite with no plan needs no clock (step %u)", g_pwz.step);
+    /* the master, ready: the offer beacons, flagged JOIN */
+    reset();
+    pair_cmd_invite();
+    CK(g_pwz.step == PWZ_OFFER && g_pwz.join && g_pake_role == 0 && g_pair_join, "★ the master's invite is armed as a JOIN offer");
+    run_for(1000u);
+    { uint8_t k = 0, r = 0; CK(g_tx_calls == 1u && g_tx_kind == PAIR_KIND_OFFER, "the offer airs (%u)", g_tx_calls);
+      uint8_t f[PAIR_FRAME_LEN]; (void)pair_build_offer(f, 0, 0);
+      CK(pair_frame_parse(f, PAIR_FRAME_LEN, &k, NULL, &r, NULL, NULL, NULL) == 1 && (r & PAIR_F_JOIN), "★ the OFFER says JOIN (flags %02x)", r); }
+    { pair_wiz_view v; pair_wiz_get(&v); CK(v.join && v.can_invite, "the panel sees an invite, offered on a master"); }
+    g_host_master = 0; { pair_wiz_view v; pair_wiz_get(&v); CK(!v.can_invite, "★ Invite to my net is not offered on a radio that is not master"); }
+    pair_cmd_cancel();
+}
+
+/* The inviter completes: the proof (both DMR IDs bound), then the registry admits the joiner BEFORE the CONFIRM airs, and
+ * the CONFIRM hands over THIS radio's root and the granted index. The inviter changes nothing of its own. */
+static void t_join_master(void)
+{
+    uint8_t f[PAIR_FRAME_LEN + 16]; uint32_t n;
+    /* a wrong code: refused at the proof; the registry is never asked */
+    reset(); pair_cmd_invite(); g_ctlb_rx.src = J_ID;
+    n = pair_frame_build(f, PAIR_KIND_REPLY, g_pair_session, 1u | PAIR_F_JOIN, ELEM, proof(1)); (void)pair_rx_frame(f, n, k_ticks);
+    CK(g_pwz.step == PWZ_FAIL && g_pwz.fail == PWZF_MISMATCH && g_host_admit_n == 0u,
+       "★ a wrong code at a join: MISMATCH, and no index is granted or burned (admits %u)", g_host_admit_n);
+    /* a REPLY whose source was rewritten on the air: its proof named the real joiner — refused, nobody admitted */
+    reset(); pair_cmd_invite(); g_ctlb_rx.src = J_ID;
+    { const uint8_t *t = proof(0); g_ctlb_rx.src = J_ID ^ 0x000101u;
+      n = pair_frame_build(f, PAIR_KIND_REPLY, g_pair_session, 1u | PAIR_F_JOIN, ELEM, t); }
+    (void)pair_rx_frame(f, n, k_ticks);
+    CK(g_pwz.step == PWZ_FAIL && g_pwz.fail == PWZF_MISMATCH && g_host_admit_n == 0u,
+       "★ the proof binds the joiner's DMR ID: a rewritten source is refused (step %u admits %u)", g_pwz.step, g_host_admit_n);
+    /* the right code */
+    reset(); pair_cmd_invite(); g_ctlb_rx.src = J_ID; g_pair_master_push = 0u;
+    n = pair_frame_build(f, PAIR_KIND_REPLY, g_pair_session, 1u | PAIR_F_JOIN, ELEM, proof(0)); (void)pair_rx_frame(f, n, k_ticks);
+    CK(g_host_admit_n == 1u && g_host_admit_id == J_ID, "★ the joiner is admitted by its DMR ID (n %u id %06x)", g_host_admit_n, g_host_admit_id);
+    CK(g_loaded == 0u && g_v3_role_set == -1 && g_pair_master_push == 0u && !g_host_pend,
+       "★ the inviter changes NOTHING of its own: no root loaded (%u), no role (%d), no seizure (%u), nothing pending",
+       g_loaded, g_v3_role_set, g_pair_master_push);
+    CK(g_pwz.step == PWZ_PLAN && g_pwz.matched && g_pwz.idx == 5u && g_pwz.peer == J_ID, "the inviter finishes (step %u idx %u)", g_pwz.step, g_pwz.idx);
+    { uint8_t tx[PAIR_FRAME_LEN], k, fl, e[PAIR_ELEM_LEN], t[PAIR_TAG_LEN], x[PAIR_EXT_LEN], w[AESFH_JOIN_LEN], root[32]; uint16_t idx = 0;
+      CK(pair_build_confirm(tx, 0, 0) == PAIR_FRAME_LEN && pair_frame_parse(tx, PAIR_FRAME_LEN, &k, NULL, &fl, e, t, x) == 1,
+         "the CONFIRM builds and parses");
+      CK(fl == (PAIR_CF_JOIN | PAIR_CF_PLAN), "it says JOIN and that a plan follows (flags %02x)", fl);
+      memcpy(w, e, PAIR_ELEM_LEN); memcpy(w + PAIR_ELEM_LEN, x, PAIR_EXT_LEN); memcpy(w + PAIR_ELEM_LEN + PAIR_EXT_LEN, t, PAIR_TAG_LEN);
+      CK(aesfh_join_unwrap(root, &idx, w, STUB_ROOT, g_pair_session, fl, J_ID) == 1 && memcmp(root, g_hseed, 32) == 0 && idx == 5u,
+         "★ the CONFIRM hands over THIS radio's root and the granted index (idx %u)", idx);
+      CK(aesfh_join_unwrap(root, &idx, w, STUB_ROOT, g_pair_session, fl, J_ID + 1u) == 0, "★ ...for that joiner's DMR ID only"); }
+    CK(g_host_join_push == 0u, "★ the plan waits for the CONFIRM to air (the joiner opens it with the root)");
+    run_for(20000u); pair_service();
+    CK(g_host_join_push == 1u && g_host_join_peer == J_ID && g_pair_master_push == 0u,
+       "★ then the plan goes to the joiner, without a seizure (join %u to %06x, master push %u)", g_host_join_push, g_host_join_peer, g_pair_master_push);
+    g_host_ho = 2; pair_service();
+    CK(g_pwz.step == PWZ_DONE && g_dec_yes == 0u && g_dec_no == 0u, "★ delivered: DONE, with nothing of its own to save (step %u)", g_pwz.step);
+    CK(g_host_bcast == 1u, "★ ...and the net is sent its registry with the new member (%u)", g_host_bcast);
+    CK(g_pair_join == 0u, "the exchange's join state ends with it");
+}
+
+/* The registry refuses the joiner: the CONFIRM says so under the inviter's proof; the inviter ends after a quiet period,
+ * with nothing put in use and no guess spent; nothing is aired that grants an index. */
+static void t_join_refused(void)
+{
+    static const struct { int e; uint8_t want; } R[] = {
+        { AESFH_REG_E_DUP, PWZF_DMRID }, { AESFH_REG_E_LOW16, PWZF_DMRID }, { AESFH_REG_E_ID, PWZF_DMRID },
+        { AESFH_REG_E_FULL, PWZF_NETFULL }, { 0x10, PWZF_NETFULL } };
+    uint8_t f[PAIR_FRAME_LEN + 16]; uint32_t n;
+    for (unsigned i = 0; i < sizeof R / sizeof R[0]; i++) {
+        reset(); g_host_admit = R[i].e; pair_cmd_invite(); g_ctlb_rx.src = J_ID;
+        n = pair_frame_build(f, PAIR_KIND_REPLY, g_pair_session, 1u | PAIR_F_JOIN, ELEM, proof(0)); (void)pair_rx_frame(f, n, k_ticks);
+        { uint8_t tx[PAIR_FRAME_LEN], fl, t[PAIR_TAG_LEN], x[PAIR_EXT_LEN], want[PAIR_TAG_LEN];
+          (void)pair_build_confirm(tx, 0, 0);
+          CK(pair_frame_parse(tx, PAIR_FRAME_LEN, NULL, NULL, &fl, NULL, t, x) == 1 && fl == (PAIR_CF_JOIN | PAIR_CF_REFUSED) && x[0] == (uint8_t)R[i].e,
+             "★ refusal %d: the CONFIRM says REFUSED and why (flags %02x ext %u)", R[i].e, fl, x[0]);
+          pair_kc_tag(want, STUB_ROOT, PAIR_KC_INITIATOR, g_pair_session, fl, x, me24(), J_ID);
+          CK(memcmp(want, t, PAIR_TAG_LEN) == 0, "...under the inviter's proof (over the reason)"); }
+        run_for(30000u); pair_service();
+        CK(g_pwz.step == PWZ_FAIL && g_pwz.fail == R[i].want && g_loaded == 0u && g_pairst.attempts == 0u && g_host_join_push == 0u && g_host_bcast == 0u,
+           "★ refusal %d: FAIL %u, nothing in use, no guess spent, no plan, no registry send (step %u fail %u)",
+           R[i].e, R[i].want, g_pwz.step, g_pwz.fail);
+    }
+    /* a NEW net's two radios are checked too (a pairing, not a join): IDs that cannot share a net are refused */
+    reset(); g_host_paircheck = AESFH_REG_E_LOW16; pair_cmd_auto(); g_ctlb_rx.src = J_ID; g_pair_master_push = 0u;
+    n = pair_frame_build(f, PAIR_KIND_REPLY, g_pair_session, 1u, ELEM, proof(0)); (void)pair_rx_frame(f, n, k_ticks);
+    CK(g_host_paircheck_n == 1u && g_loaded == 0u && g_pair_master_push == 0u, "★ a pairing of two clashing IDs loads nothing");
+    run_for(30000u); pair_service();
+    CK(g_pwz.step == PWZ_FAIL && g_pwz.fail == PWZF_DMRID, "★ ...and says why (step %u fail %u)", g_pwz.step, g_pwz.fail);
+}
+
+/* The joiner: an OFFER with JOIN loads nothing; the CONFIRM's wrap is the only thing that puts a root in use — the net's,
+ * with the granted index — and a wrap changed on the air (the index, the flags) or made for another joiner opens nothing. */
+static void t_join_joiner(void)
+{
+    uint8_t f[PAIR_FRAME_LEN + 16], w[AESFH_JOIN_LEN]; uint32_t n;
+    static const uint8_t NET_ROOT[32] = { 0xA1,0xB2,0xC3,0xD4,0xE5,0xF6,0x07,0x18,0x29,0x3A,0x4B,0x5C,0x6D,0x7E,0x8F,0x90,
+                                          0x01,0x12,0x23,0x34,0x45,0x56,0x67,0x78,0x89,0x9A,0xAB,0xBC,0xCD,0xDE,0xEF,0xF0 };
+    const uint8_t JF = PAIR_CF_JOIN | PAIR_CF_PLAN;
+    reset(); pair_cmd_join(123456u); g_ctlb_rx.src = M_ID; g_ts_soon = 0u;
+    n = pair_frame_build(f, PAIR_KIND_OFFER, g_pair_session, PAIR_F_JOIN, ELEM, 0); (void)pair_rx_frame(f, n, k_ticks);
+    CK(g_pwz.step == PWZ_CONFIRM && g_pwz.join && g_pair_join, "★ an OFFER with JOIN: this radio is joining a net (step %u)", g_pwz.step);
+    CK(g_loaded == 0u && g_v3_role_set == -1 && g_ts_soon == 0u, "★ ...and nothing is put in use yet (loaded %u role %d)", g_loaded, g_v3_role_set);
+    /* an authentic message before the CONFIRM is under this radio's previous key (another net's): it proves nothing */
+    CK(!pair_msg_proves(), "★ before its CONFIRM a joiner's authentic messages prove no peer (they are under its previous key)");
+    pair_peer_proved(M_ID);
+    CK(!g_pwz.matched, "★ ...not even one from the inviter's DMR ID: only the CONFIRM's wrap proves the inviter");
+    { uint8_t rep[PAIR_FRAME_LEN], fl, t[PAIR_TAG_LEN];
+      CK(pair_build_reply(rep, 0, 0) == PAIR_FRAME_LEN && pair_frame_parse(rep, PAIR_FRAME_LEN, NULL, NULL, &fl, NULL, t, NULL) == 1
+         && (fl & PAIR_F_JOIN) && memcmp(t, proof_j(), PAIR_TAG_LEN) == 0, "★ the REPLY answers as a joiner of a net, its proof over JOIN + both IDs"); }
+    /* a wrap whose index was changed on the air */
+    CK(aesfh_join_wrap(w, STUB_ROOT, g_pair_session, JF, me24(), NET_ROOT, 7u) == 0, "a wrap for this joiner");
+    { uint8_t bad[AESFH_JOIN_LEN]; memcpy(bad, w, sizeof bad); bad[PAIR_ELEM_LEN + 1u] ^= 0x01u;   /* the index's high byte */
+      n = confirm_from_wrap(f, JF, bad); (void)pair_rx_frame(f, n, k_ticks);
+      CK(g_loaded == 0u && !g_pwz_conf_seen && g_pwz_badtag == 1u, "★ a TAMPERED INDEX is refused: nothing loaded (badtag %u)", g_pwz_badtag); }
+    n = confirm_from_wrap(f, PAIR_CF_JOIN, w); (void)pair_rx_frame(f, n, k_ticks);
+    CK(g_loaded == 0u && g_pwz_badtag == 2u, "★ tampered FLAGS (the plan bit) are refused");
+    { uint8_t other[AESFH_JOIN_LEN]; (void)aesfh_join_wrap(other, STUB_ROOT, g_pair_session, JF, me24() ^ 0x10u, NET_ROOT, 7u);
+      n = confirm_from_wrap(f, JF, other); (void)pair_rx_frame(f, n, k_ticks);
+      CK(g_loaded == 0u && g_pwz_badtag == 3u, "★ a wrap made for another joiner's DMR ID is refused"); }
+    n = pair_frame_build(f, PAIR_KIND_CONFIRM, g_pair_session, PAIR_CF_PLAN, ELEM, kc_a(PAIR_CF_PLAN, 0)); (void)pair_rx_frame(f, n, k_ticks);
+    CK(g_loaded == 0u && g_pwz_badtag == 4u, "★ a new net's CONFIRM is not a join's: refused");
+    n = confirm_from_wrap(f, JF, w); (void)pair_rx_frame(f, n, k_ticks);
+    CK(g_loaded == 1u && memcmp(g_host_root, NET_ROOT, 32) == 0, "★ the right wrap puts the NET's root in use (not the exchange's key)");
+    CK(g_v3_role_set == 1 && g_pwz.idx == 7u && g_pair_join_idx == 7u && g_ts_soon == 1u && g_pwz.plan_follows,
+       "★ ...as a joiner (role %d), member %u, time from the master, a plan to come", g_v3_role_set, g_pwz.idx);
+    CK(g_host_live_idx == 7u && memcmp(g_host_live_root, NET_ROOT, 32) == 0,
+       "★ ...and index 7 in force for that root from now (%u), not the role's (another member's)", g_host_live_idx);
+    CK(pair_msg_proves(), "once the CONFIRM has opened, messages under the net's root are the net's");
+    (void)pair_rx_frame(f, n, k_ticks);
+    CK(g_loaded == 1u, "a repeat CONFIRM loads nothing twice");
+    pair_service();
+    CK(g_pwz.step == PWZ_PLAN && g_dec_yes == 0u, "waiting for the plan (step %u)", g_pwz.step);
+    pair_plan_arrived(1); pair_service();
+    CK(g_pwz.step == PWZ_DONE && g_dec_yes == 1u, "★ the plan arrived: the join is SAVED (step %u)", g_pwz.step);
+    /* refused by the inviter: says why, and nothing was ever in use */
+    reset(); pair_cmd_join(123456u); g_ctlb_rx.src = M_ID;
+    n = pair_frame_build(f, PAIR_KIND_OFFER, g_pair_session, PAIR_F_JOIN, ELEM, 0); (void)pair_rx_frame(f, n, k_ticks);
+    { uint8_t x[PAIR_EXT_LEN] = { AESFH_REG_E_DUP, 0u }, fl = PAIR_CF_JOIN | PAIR_CF_REFUSED;
+      uint8_t forged[PAIR_EXT_LEN] = { AESFH_REG_E_FULL, 0u };
+      n = pair_frame_build_x(f, PAIR_KIND_CONFIRM, g_pair_session, fl, ELEM, kc_a(fl, x), forged); (void)pair_rx_frame(f, n, k_ticks);
+      CK(!g_pwz_conf_seen && g_pwz_refused == 0u, "★ a refusal whose reason was changed on the air is not believed");
+      n = pair_frame_build_x(f, PAIR_KIND_CONFIRM, g_pair_session, fl, ELEM, kc_a(fl, x), x); (void)pair_rx_frame(f, n, k_ticks); }
+    pair_service();
+    CK(g_pwz.step == PWZ_FAIL && g_pwz.fail == PWZF_DMRID && g_loaded == 0u && g_dec_no == 0u && g_dec_yes == 0u,
+       "★ the inviter's refusal: FAIL DMRID, nothing was in use (step %u fail %u)", g_pwz.step, g_pwz.fail);
+}
+
+/* A radio of the previous pairing version: its frames are pairing frames (never the authenticated path's), refused and
+ * said — and the wizard's give-up names it instead of "no radio answered". */
+static void t_oldver(void)
+{
+    uint8_t v2[80]; unsigned i;
+    reset(); pair_cmd_join(123456u);
+    memset(v2, 0, sizeof v2);
+    v2[0] = PAIR_MAGIC0; v2[1] = PAIR_MAGIC1; v2[2] = 2u; v2[3] = PAIR_KIND_OFFER; v2[4] = (uint8_t)g_pair_session;
+    for (i = 0; i < PAIR_ELEM_LEN; i++) v2[9 + i] = ELEM[i];
+    pair_sum(v2 + PAIR_V2_FRAME_LEN - PAIR_SUM_LEN, v2, PAIR_V2_FRAME_LEN - PAIR_SUM_LEN);
+    { unsigned w0 = g_notify_warn;
+      CK(pair_rx_frame(v2, 70u, k_ticks) == 1 && g_pw_oldver == 1u && g_pw_rx == 0u && g_notify_warn == w0 + 1u,
+         "★ a v2 radio's OFFER is consumed, counted and said (oldver %u warn +%u)", g_pw_oldver, g_notify_warn - w0); }
+    CK(g_loaded == 0u && g_pwz.step == PWZ_LISTEN, "...and nothing is done with it");
+    k_ticks += PAIR_WINDOW_MS + 1u; pair_service();
+    CK(g_pwz.step == PWZ_FAIL && g_pwz.fail == PWZF_OLDVER, "★ the wizard says the other radio is older (fail %u)", g_pwz.fail);
+}
+
 int main(void)
 {
     t_session_leak(); t_answer_holds(); t_confirm_climbs();
     t_discriminate(); t_policy(); t_attempts(); t_tx(); t_rereply(); t_pair_master(); t_pair_park();
     t_pair_channel(); t_key_net(); t_beacon(); t_take_fm(); t_take_over(); t_pair_undecided_panel(); t_menu_offer_repeats(); t_initiator_dup_reply(); t_kc(); t_wizard(); t_low_power(); t_leave_dmr(); t_mode_refused(); t_retune_refused();
+    t_invite(); t_join_master(); t_join_refused(); t_join_joiner(); t_oldver();
     if (fails) { printf("pairwirehost: %d FAILED\n", fails); return 1; }
     printf("pairwirehost: all checks passed (frame %u B, %u attempts, %u ms window)\n",
            PAIR_FRAME_LEN, PAIR_MAX_ATTEMPTS, PAIR_WINDOW_MS);

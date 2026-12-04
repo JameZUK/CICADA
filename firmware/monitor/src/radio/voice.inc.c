@@ -41,10 +41,11 @@
  * voice_keyup_fresh() runs on the TX key path before the arm table airs the crypto-init blob.
  */
 /* ===================== AES voice bridge =====================================
- * The encryption half of f(seed,time): each vocoder/AMBE frame is encrypted with the per-PTT session key
- * (AES-256-CTR) and carried over the SCT codec-bypass path (TYPE bit7 = AMBE bypass). The session key rotates per
- * PTT: aesfh_session_init(seed, time_slot, tx_nonce) [crypto-core]. tx_nonce is chosen at key-up and announced
- * in-band so the receiver rebuilds the same session. (The DWT cycle-counter defines are in the CSPRNG section.) */
+ * The encryption half of f(seed,time): each vocoder/AMBE frame is encrypted with the per-superframe key (AES-256-CTR)
+ * and carried over the SCT codec-bypass path (TYPE bit7 = AMBE bypass). The key rotates every superframe:
+ * aesfh_session_init_v2(channel key, time_slot, IV_sf, sender) [crypto-core voice_session.c], where IV_0 is drawn at
+ * key-up and announced in-band, and the sender is this radio's DMR ID exactly as its LC carries it (dmr_lc_src), so
+ * a receiver keys with the talker the LC names. (The DWT cycle-counter defines are in the CSPRNG section.) */
 #define AMBE_FRAME 9u    /* one DMR AMBE codeword = 72 bits (field 0x43, DataLength=9) */
 #define AMBE_SUPER 3u    /* 3 frames = one 60 ms voice superframe (27 B) */
 /* The 9-byte voice slot is fixed by the DMR air interface, so there is no room for an inline MAC. AES-256-CTR is
@@ -939,6 +940,7 @@ static void dmr_get_lc(uint8_t *lc){
     if(g_dmr_lc_dynamic) dmr_build_lc(lc);
     else { for(int i=0;i<9;i++) lc[i]=g_dmr_lc_stock[i]; }
 }
+static uint32_t dmr_lc_src(void);   /* fwd (radio_id.inc.c): the SRC of this LC = the voice key's sender */
 /* The call-start burst pump, as stock sends it: four frames, fp 01 01 01 11 (3 x LC header + 1 x voice-superframe
  * announce), paced about one per 60 ms slot. The fp=02 terminator is sent at un-key only: a terminator inside the
  * pump ends the call ~160 ms after starting it, and the SCT's keyed-with-no-call guard then cuts the carrier at
@@ -1147,13 +1149,15 @@ static void sct_canon_subst_install(void){ g_canon_subst_hook = sct_canon_subst;
 static uint32_t gen_tx_nonce(void);   /* fwd: crypto_cmds.inc.c, included earlier in the TU */
 static void voice_keyup(uint32_t nonce);  /* fwd: defined immediately below */
 static void voice_keyup(uint32_t nonce){
-    /* Seed the shared TX state from (seed, slot, IV_0). The TX start also zeroes sfc/sub, so the MI run and the
-     * keystream start together by construction. v3: the advancing IV_0 (role-partitioned, persisted-monotonic), not the
+    /* Seed the shared TX state from (seed, slot, IV_0, sender). The TX start also zeroes sfc/sub, so the MI run and the
+     * keystream start together by construction. The sender is the SRC of this radio's LC (dmr_lc_src); one the key
+     * refuses (0) leaves g_vtx exhausted, sending zeros, and dmr_over's pre-key check refuses an encrypted over before
+     * that can happen (nid_tx_why). v3: the advancing IV_0 (role-partitioned, persisted-monotonic), not the
      * CSPRNG nonce. The IV_0 is drawn only by the TX chokepoint (voice_keyup_fresh -> g_v3_tx_iv0): the RX bootstrap also
      * comes through here (dmr_rx_crypto_arm) and must neither consume a TX over index nor write the lease log from inside
      * the RX service. With no fresh draw pending, g_vtx gets IV_0 = 0 as a placeholder: the RX path never transmits
      * g_vtx, and every TX key-down draws first (check_nonce_freshness.py). */
-    aesfh_voice_tx_start_v3(&g_vtx, ckey(), g_voice_key_slot, g_v3_tx_iv0_ok ? g_v3_tx_iv0 : 0u);
+    aesfh_voice_tx_start_v3(&g_vtx, ckey(), g_voice_key_slot, g_v3_tx_iv0_ok ? g_v3_tx_iv0 : 0u, dmr_lc_src());
     g_v3_tx_iv0_ok = 0;
     g_mi_sfc = 0; g_mi_sub = 0; g_mi_written = 0; g_mi_dropped = 0;
     /* The CSPRNG nonce keys nothing: the over's keystream is (seed, slot, IV_0) above. `nonce` survives as the readout

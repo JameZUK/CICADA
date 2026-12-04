@@ -37,8 +37,9 @@
  *       AESFH_CT_PRESENCE. A CALL_ACK is just as good evidence of presence as a presence beacon.
  *   (b) Identity: pb_learn() — the one writer of a peer's DMR ID and name — from the time-sync ask/reply tails
  *       (timesync_wire.inc.c) and from a NAME_ADVERT (pb_rx_ctl).
- *   (c) The store: the IDs and names (not presence, not RSSI, not ages) are kept in the NAND settings store, object
- *       NVO_PB, and come back at boot — named, not present, never heard this boot.
+ *   (c) The store: the IDs and names (not presence, not RSSI) are kept in the NAND settings store, object NVO_PB, and
+ *       come back at boot — named, not present, never heard this boot. The UTC hour each peer was last heard is kept
+ *       beside them, object NVO_PBH (#116): who a Radio Check expects to answer after a reboot.
  * An entry is never deleted by aging — aesfh_pb_age only clears `present`, so a name learned once
  * survives the peer going quiet. That is deliberate: the name is the expensive part.
  *
@@ -80,7 +81,8 @@ static uint32_t g_pb_learned;    /* identities that changed an entry (a new peer
 
 /* ── The store: object NVO_PB ───────────────────────────────────────────────────────────────────────────────────────────────
  * Only what a peer asserted (idx, DMR ID, name), in roster order. A save is made only when one of those changed (pb_learn,
- * pb_clear) — presence, RSSI and ages are never stored, so traffic alone costs no NAND program. At most PB_STORE_N peers (one
+ * pb_clear) — presence and RSSI are never stored, so traffic alone costs no NAND program here (the heard hour, NVO_PBH
+ * below, costs one an hour at most). At most PB_STORE_N peers (one
  * store entry is NV_MAX = 264 B); with more named peers than that, the most recently heard are kept and the rest relearned at
  * their next handshake. Saved 2 s after the last change on the real-time clock (the channel store's rule), never while a call
  * is up. */
@@ -111,6 +113,55 @@ static void pb_load(void)
         g_pb_loaded++;
     }
 }
+/* ── The hour each peer was last heard (#116): object NVO_PBH ────────────────────────────────────────────────────────────────
+ * A Radio Check keeps stepping up power while a member it EXPECTS has not answered — one present now, or one heard within
+ * AESFH_PB_RECENT_H hours by the clock (crypto-core aesfh_pb_expected; operator 2026-12-02 "Keep ramping for unheard",
+ * "Store last-heard time"). The hour is the entry's heard_h (UTC hours, aesfh_pb_hour), stamped on every authenticated
+ * message while the clock is plausible, and stored so a reboot keeps it: one record per heard peer, saved when an hour
+ * changes (so at most once an hour while peers are heard), 2 s settled and never mid-call — the names' rule. A peer not
+ * heard for more than a day is neither stored nor loaded. A peer with no stored name comes back from it as an unnamed
+ * entry: not present, not heard this boot, but expected. */
+#define PBH_VER 1u
+typedef struct { uint16_t idx, h; } pbh_srec;
+typedef struct { uint8_t n, _pad[3]; pbh_srec e[AESFH_PB_MAX]; } pbh_store_t;
+_Static_assert(sizeof(pbh_store_t) <= NV_MAX, "the heard hours are one store object");
+_Static_assert(NVO_PBH < NV_NOBJ, "the heard hours have an object of the settings store");
+static uint8_t  g_pbh_dirty;
+static uint32_t g_pbh_dirty_ms, g_pbh_saves, g_pbh_save_fail, g_pbh_loaded;
+/* the clock's hour now, or 0 when the clock cannot be trusted (then a stored hour is neither stamped nor judged) */
+static uint16_t pb_hour_now(void) { return rtc_plausible() ? aesfh_pb_hour(rtc_read()) : 0u; }
+static int pbh_stale(uint16_t h, uint16_t now) { return now && (uint16_t)(now - h) > AESFH_PB_RECENT_H; }
+static void pbh_load(void)
+{
+    pbh_store_t r; const uint16_t now = pb_hour_now();
+    if (!nvs_get(NVO_PBH, PBH_VER, &r, sizeof r) || r.n > AESFH_PB_MAX) return;
+    for (uint8_t i = 0; i < r.n; i++) {
+        aesfh_pb_entry *e;
+        if (!r.e[i].h || pbh_stale(r.e[i].h, now)) continue;          /* older than a day: forgotten */
+        e = aesfh_pb_find(&g_pb, r.e[i].idx);
+        if (!e) {                                                    /* heard, never named: an unnamed entry */
+            if (!aesfh_pb_set_name(&g_pb, r.e[i].idx, 0u, "", 0u, 0u)) break;
+            e = aesfh_pb_find(&g_pb, r.e[i].idx); e->named = 0;
+        }
+        e->heard_h = r.e[i].h;
+        g_pbh_loaded++;
+    }
+}
+static void pbh_save(void)
+{
+    pbh_store_t r; const uint16_t now = pb_hour_now(); unsigned n = 0;
+    memset(&r, 0, sizeof r);                       /* every byte decided */
+    for (uint16_t i = 0; i < g_pb.n; i++) {
+        const aesfh_pb_entry *e = &g_pb.e[i];
+        if (!e->heard_h || pbh_stale(e->heard_h, now)) continue;
+        r.e[n].idx = e->idx; r.e[n].h = e->heard_h; n++;
+    }
+    r.n = (uint8_t)n;
+    g_pbh_saves++;
+    if (!nvs_put(NVO_PBH, PBH_VER, &r, sizeof r)) g_pbh_save_fail++;   /* E-0403 noted by the store; RAM keeps the hours */
+}
+static void pbh_mark_dirty(void) { g_pbh_dirty = 1u; g_pbh_dirty_ms = g_boot_ms; }
+
 static void pb_save(void)
 {
     pb_store_t r; uint8_t pick[AESFH_PB_MAX]; unsigned n = 0, i, k;
@@ -145,6 +196,9 @@ static void pb_init(void)
 #ifndef PB_FAULT_NO_LOAD                   /* R-C3: the store is written but never read back -> settingsstorehost FAILS */
     pb_load();
 #endif
+#ifndef PB_FAULT_HOURS_NO_LOAD             /* R-C3: the heard hours are written but never read back -> settingsstorehost FAILS */
+    pbh_load();
+#endif
 }
 
 /* Every authenticated message is evidence its sender exists. `rssi_raw` is that message's signal (raw 0x1B, the
@@ -161,6 +215,14 @@ static void pb_note_heard(uint16_t idx, uint16_t rssi_raw)
 #ifdef PB_FAULT_DIRTY_ON_HEARD             /* R-C3: presence rewrites the store -> settingsstorehost FAILS */
     pb_mark_dirty();
 #endif
+    /* the hour it was heard (#116): a store write only when the hour moves on, never for each message */
+    { const uint16_t h = pb_hour_now();
+      if (h && e->heard_h != h) {
+          e->heard_h = h;
+#ifndef PB_FAULT_HOURS_NOT_STORED          /* R-C3: the hour is kept in RAM only -> settingsstorehost FAILS */
+          pbh_mark_dirty();
+#endif
+      } }
 }
 
 /* The one writer of a peer's DMR ID and name, from an authenticated statement of it (a time-sync tail, a NAME_ADVERT).
@@ -274,6 +336,7 @@ static void pb_clear(void)
     pb_init();
     aesfh_pb_init(&g_pb); g_pb_air = 0u; g_pb_caller = 0u;
     pb_mark_dirty();
+    pbh_mark_dirty();                     /* the heard hours were the old indexes' too */
 }
 #define PB_PAIR_QUIET_MS 3000u
 /* The two adverts would collide. Both radios reach pair_decide(confirm) within ~1 s of each other; with the same job
@@ -314,12 +377,30 @@ static const char *pb_name_for_dmrid(uint32_t dmr_id)
 
 /* CONTROL -> AIR. The map the call FSM needs to address a peer it only knows by index.
  * 0 means "not learned yet" — never a guess, and callers must have a defined behaviour for 0. */
+/* One past the highest net index this radio knows of (0 when none): the roster's, and the net's member registry's (a
+ * member not heard yet still takes its turn; net_reg.inc.c nreg_idx_end). The last turn a radio this one knows of can
+ * take (ping_wire.inc.c png_step_ms, timesync_wire.inc.c tsw_net_end), and the first index a join may be granted. */
+static uint32_t nreg_idx_end(void);   /* net_reg.inc.c (later) */
+static uint32_t pb_idx_end(void)
+{
+    uint32_t end = nreg_idx_end();
+    if (g_pb_ready) for (uint16_t i = 0; i < g_pb.n; i++) if ((uint32_t)g_pb.e[i].idx + 1u > end) end = (uint32_t)g_pb.e[i].idx + 1u;
+    return end;
+}
 static uint32_t pb_dmrid_for_idx(uint16_t idx)
 {
     aesfh_pb_entry *e;
     if (!g_pb_ready) return 0;
     e = aesfh_pb_find(&g_pb, idx);
     return e ? e->dmr_id : 0;
+}
+/* The roster's i-th radio: its net index and the DMR ID it announced (0 = not yet). 0 = no such entry (net_reg.inc.c
+ * nreg_take_roster walks it from 0). */
+static int pb_entry_at(unsigned i, uint16_t *idx, uint32_t *dmr_id)
+{
+    if (!g_pb_ready || i >= g_pb.n) return 0;
+    *idx = g_pb.e[i].idx; *dmr_id = g_pb.e[i].dmr_id;
+    return 1;
 }
 
 /* The one label for a peer — the main screen's, `pb`'s: its name; else its DMR ID ("ID 2341201"); else its net index
@@ -404,6 +485,9 @@ static void pb_service(void)
     if (g_pb_dirty && (uint32_t)(g_boot_ms - g_pb_dirty_ms) >= PB_SAVE_DEBOUNCE_MS && !g_tx_active && !radio_rx_call_active()) {
         g_pb_dirty = 0u; pb_save();
     }
+    if (g_pbh_dirty && (uint32_t)(g_boot_ms - g_pbh_dirty_ms) >= PB_SAVE_DEBOUNCE_MS && !g_tx_active && !radio_rx_call_active()) {
+        g_pbh_dirty = 0u; pbh_save();
+    }
     if ((uint32_t)(g_menu_ms - last_ms) < PB_AGE_MS) return;
     last_ms = g_menu_ms;
     aesfh_pb_age(&g_pb, g_menu_ms, PB_TTL_MS);
@@ -434,6 +518,8 @@ static void cmd_pb(int argc, char *argv[])
     puts_("\n  store: loaded="); putdec(g_pb_loaded);
     puts_(" saves="); putdec(g_pb_saves); puts_(" failed="); putdec(g_pb_save_fail);
     puts_(g_pb_dirty ? " (a change PENDING)" : " (saved)");
+    puts_("  hours: loaded="); putdec(g_pbh_loaded); puts_(" saves="); putdec(g_pbh_saves);
+    puts_(" failed="); putdec(g_pbh_save_fail); puts_(g_pbh_dirty ? " (PENDING)" : "");
     { char b[24]; char *q = pb_label(b, 0, g_pb_caller); *q = 0;
       puts_("  last caller: "); puts_(g_pb_caller ? b : "-"); }
     putc_('\n');
@@ -447,6 +533,9 @@ static void cmd_pb(int argc, char *argv[])
         putdec((uint32_t)(e->rssi < 0 ? -(int32_t)e->rssi : (int32_t)e->rssi)); puts_("dB  ");
         { char b[AESFH_PB_NAME + 12u]; char *q = pb_label(b, e, 0); *q = 0; puts_(b); }
         puts_((g_pb_air >> i) & 1u ? "  [air]" : (e->dmr_id || pb_name_len(e)) ? "  [stored]" : "");   /* where it came from */
+        { const uint16_t now = pb_hour_now();     /* #116: by the clock — a Radio Check expects it within a day */
+          if (e->heard_h && now) { puts_("  heard "); putdec((uint16_t)(now - e->heard_h)); puts_("h ago"); }
+          puts_(aesfh_pb_expected(e, now, AESFH_PB_RECENT_H) ? " (expected)" : ""); }
         putc_('\n');
     }
     if (!g_pb.n) puts_("  (empty — nothing authenticated has been heard yet)\n");

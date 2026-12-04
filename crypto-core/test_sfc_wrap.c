@@ -18,6 +18,7 @@
 #include "voice_session.h"
 
 #define SF_MS 360u
+#define TALKER 0x2345ABu   /* the transmitter's DMR ID: the voice key's sender (synthetic) */
 
 int main(void)
 {
@@ -28,7 +29,7 @@ int main(void)
     int fail = 0;
 
     aesfh_voice_tx tx;
-    aesfh_voice_tx_start_v3(&tx, seed, 777u, iv0);
+    aesfh_voice_tx_start_v3(&tx, seed, 777u, iv0, TALKER);
     uint8_t sf[AESFH_SUBFRAME_BYTES];
     uint32_t n_sf = 0, bad_adv = 0;
     for (uint32_t s = 0; s < 4096u * AESFH_SUBFRAMES; s++) {
@@ -52,11 +53,11 @@ int main(void)
 
     /* 3. control: the keystream the carry WOULD have used is exactly the next over's superframe 0 */
     aesfh_voice_tx a, b;
-    aesfh_voice_tx_start_v3(&a, seed, 777u, next_iv0);
+    aesfh_voice_tx_start_v3(&a, seed, 777u, next_iv0, TALKER);
     /* the successor comes from THE advance (aesfh_iv_advance, mi.c): writing `iv0 + 0x1000` here would restate the
      * arithmetic it is meant to check, and the control could not fail. */
     if (aesfh_iv_advance(iv0 | 0xFFFu) != next_iv0) { printf("  ⛔ the advance does not carry into the next over — re-read mi.c\n"); fail = 1; }
-    aesfh_session_init(&b.ses, seed, 777u, aesfh_iv_advance(iv0 | 0xFFFu));
+    aesfh_session_init_v2(&b.ses, seed, 777u, aesfh_iv_advance(iv0 | 0xFFFu), TALKER);
     { uint8_t ka[9] = {0}, kb[9] = {0}, z9[9] = {0};
       aesfh_frame_crypt(&a.ses, 0, z9, ka, 9); aesfh_frame_crypt(&b.ses, 0, z9, kb, 9);
       printf("control: (IV 0xFFF)+1 keys exactly like the next over's IV_0: %s\n", memcmp(ka, kb, 9) == 0 ? "yes" : "NO");

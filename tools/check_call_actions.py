@@ -175,7 +175,7 @@ def main():
         errs.append("call_wire.inc.c: a call message is sealed with the live g_my_idx at send time — the D8-1 hang-up's CALL_END "
                     "leaves under the NEW index and the peer drops it")
     v3 = strip_comments(open(fwsrc.path("v3lease_store.inc.c"), errors="ignore").read())
-    if not re.search(r"static void v3lease_idx_sync\(void\)\{ k_mutex_lock\(&g_call_mx\); uint16_t n = \(uint16_t\)\(g_v3ctr\.role & 1u\); if\(n != g_my_idx\)\{ g_my_idx = n; g_call_ready = 0; \} k_mutex_unlock\(&g_call_mx\); \}", v3):
+    if not re.search(r"static void v3lease_idx_sync\(void\)\{ k_mutex_lock\(&g_call_mx\); uint16_t n = nid_my_idx\(\(uint16_t\)\(g_v3ctr\.role & 1u\)\); if\(n != g_my_idx\)\{ g_my_idx = n; g_call_ready = 0; \} k_mutex_unlock\(&g_call_mx\); \}", v3):
         errs.append("v3lease_store.inc.c: a role write that leaves the index unchanged re-inits the call FSM — a live call is "
                     "hung up with a false 'identity changed', or it writes the index outside g_call_mx")
     # `call me <the same idx>` is not an identity change either

@@ -24,9 +24,26 @@
  * magic and the checksum), and a pairing frame is never fed to aesfh_ctrl_open.
  *
  * Note: the length is fixed, not the delivered length. The transport delivers whole blocks, so a
- * 61-byte frame (v2) arrives padded. pair_frame_parse requires len == PAIR_FRAME_LEN exactly, so
+ * 63-byte frame (v3) arrives padded. pair_frame_parse requires len == PAIR_FRAME_LEN exactly, so
  * it is called with the frame length, never with what the transport handed up. Passing the delivered
- * length would reject every real frame. */
+ * length would reject every real frame. A v2 radio's frame is recognised as one (pair_frame_old), refused and said.
+ *
+ * ── Joining an existing net (PAIR_VER 3)
+ * The same exchange, the same six-digit code, with one difference of purpose: the net's MASTER invites (`pair invite`,
+ * the wizard's "Invite to my net"), and the joiner receives the net's EXISTING root instead of both radios deriving a
+ * new one. The inviter's OFFER carries PAIR_F_JOIN. The joiner's REPLY proof binds both DMR IDs (as in every v3 pairing).
+ * The inviter checks the proof, admits the joiner to the member registry — stored before anything grants the index
+ * (net_reg.inc.c nreg_admit) — and its CONFIRM carries the root and the member index wrapped under the exchange's key:
+ * aesfh_join_wrap, KEK = HKDF(K_pake, "AESFH/join/v1" | session), associated data = label, side, session, the CONFIRM's
+ * flags and the joiner's DMR ID. 34 bytes of ciphertext fill the element and the two ext bytes, the 16-byte SIV the tag:
+ * the index is encrypted and authenticated with the root, in the one frame that carries it, so there is no separate
+ * grant to lose, and a changed index (or flags, or a wrap made for another joiner) does not open.
+ * The inviter changes NOTHING of its own: no new root, no role, no mastership seizure, no counter restart, no undo state.
+ * It hands its plan over (bpw_join_push: no new term) once its CONFIRM has aired, and after the joiner's linger sends the
+ * net its registry with the new member. The joiner adopts the root, role 1, the granted index and its own DMR ID frozen
+ * (nid_join_commit: the identity before the key), and the plan.
+ * A joiner the registry refuses (a DMR ID already in the net, its low 16 bits clashing with a member's, reserved, the net
+ * full) gets a CONFIRM with PAIR_CF_REFUSED and the reason in ext, under the inviter's proof: it fails saying why. */
 #define MON_UNIT_PAIRWIRE 1
 #include "pairwiz.h"     /* the wizard status this unit publishes */
 
@@ -47,6 +64,25 @@ static int  pair_decide(int yes);
 static pair_state g_pairst;
 static uint32_t g_pw_rx, g_pw_refused, g_pw_tx, g_pw_txfail, g_pw_badframe;
 static uint32_t g_pw_dup;   /* the joiner's REPLY heard again after this initiator already loaded from it */
+static uint32_t g_pw_oldver;   /* frames from a radio of an earlier pairing version: refused (and said) */
+/* A v3 frame airs in as many confirmed data blocks as a v2 one did: the two ext bytes cost no airtime. */
+_Static_assert((PAIR_FRAME_LEN + CTLB_CRC_LEN + CTLB_CONF_PAY - 1u) / CTLB_CONF_PAY
+               == (PAIR_V2_FRAME_LEN + CTLB_CRC_LEN + CTLB_CONF_PAY - 1u) / CTLB_CONF_PAY,
+               "the v3 pairing frame must air in the v2 frame's number of blocks");
+/* This exchange as a JOIN (the top of this file): the inviter invited (pair_cmd_invite), or the joiner heard an OFFER
+ * with PAIR_F_JOIN. Set at the arm / the offer, cleared with the exchange (pair_stop_all). */
+static uint8_t  g_pair_join;
+/* The two DMR IDs the proofs bind: [0] the initiator's, [1] the joiner's — this radio's own latched at the arm, the
+ * other's from the frame that completed the exchange (the burst's source). */
+static uint32_t g_pair_ids[2];
+static uint8_t  g_pair_wrap[AESFH_JOIN_LEN];   /* inviter: the CONFIRM's join wrap (deterministic: every airing alike) */
+static uint8_t  g_pair_conf_ext[PAIR_EXT_LEN]; /* inviter: a refusal's reason (ext[0]) */
+static uint8_t  g_pair_refusing;               /* inviter: the joiner was refused (the reason); its CONFIRM says so */
+static uint8_t  g_pwz_refused;                 /* joiner: the inviter's proven refusal (the reason) */
+static uint16_t g_pair_join_idx;               /* the member index this join granted (inviter) / received (joiner) */
+static uint8_t  g_pair_join_ho;                /* inviter: the join's plan handover was started */
+static uint32_t g_pwz_oldver0;                 /* g_pw_oldver when this attempt began */
+static uint8_t  pair_flag_join(void) { return (uint8_t)(g_pair_join ? PAIR_F_JOIN : 0u); }
 /* Note: 0xFF, not 0: PAIR_ACCEPT is 0, so a zero-initialised "last action" would read as ACCEPT on a radio
  * that has never received a single frame. A sentinel outside the enum makes "nothing arrived" say so. */
 #define PAIR_ACTION_NONE 0xFFu
@@ -65,6 +101,16 @@ static int  bpw_pair_handover_noclock(void);       /* it failed because the cloc
 static void bpw_pair_handover_abort(void);         /* a failed/cancelled pairing stops the handover it started */
 static void bpw_pair_refused_clear(void);          /* the handover refusal ends with the pairing */
 static void tsw_sync_soon(void);   /* fwd: timesync_wire.inc.c (included later) — the joiner syncs to its new master */
+static int  bpw_join_push(uint32_t peer);          /* bandplan_wire.inc.c: a join's plan handover (no new term) */
+static int  bp_is_master(void);                    /* bandplan_store.inc.c: mastership (the inviter is the master) */
+static int  bp_plan_ready(void);                   /* bandplan_store.inc.c: no plan, or one with a version to hand over */
+/* net_reg.inc.c (later): the member registry */
+static int  nreg_invite_why(void);
+static int  nreg_admit(uint32_t dmr_id, uint16_t *idx);
+static int  nreg_pair_check(uint32_t init_id, uint32_t join_id);
+static void nreg_bcast_soon(uint32_t delay_ms, uint8_t tries);
+static int  nid_member(uint16_t *idx, uint32_t *dmr_id, int *granted);   /* net_ident.inc.c (later) */
+static void nid_join_live(uint16_t idx, const uint8_t root[32]);       /* net_ident.inc.c (later): the granted index in use */
 
 /* Pairing parks the radio — it must not hop while it pairs.
  * Pairing is the one operation that cannot use the hop sequence, by definition: the sequence is derived from the root
@@ -280,14 +326,19 @@ static uint8_t  g_pair_reply_tag[PAIR_TAG_LEN];   /* ...and its key-confirmation
  * And the frame's flags byte (the role byte; on the CONFIRM bit0 = "a hop plan follows"): covered only by the unkeyed
  * pair_sum, anyone on the air could flip it and recompute the sum — 0->1 would leave the joiner waiting for a plan that
  * never came (it undoes) while the initiator saved, a silent split; 1->0 would make the joiner save before the plan
- * arrived. Label v2: a v1 build's proofs do not verify here, which fails a mixed-build pairing at the REPLY check,
- * cleanly, with nothing changed. The joiner's 'B' proof covers 0 (its REPLY's role byte carries nothing). */
+ * arrived.
+ * Label v3, and the two DMR IDs: a proof covers the initiator's and the joiner's DMR IDs (the burst source each side heard
+ * the other on, and its own). They are the registry's first members (a new net) and the one a join admits, so a source
+ * rewritten on the air fails the proof instead of naming a member. The ext bytes are covered too (a refusal's reason).
+ * The joiner's 'B' proof covers PAIR_F_JOIN (pair_flag_join): an invitation is answered as one. Earlier labels do not
+ * verify here — but an earlier radio is refused before that, by its frame's version (pair_frame_old). */
 #define PAIR_KC_INITIATOR 'A'
 #define PAIR_KC_JOINER    'B'
-static void pair_kc_tag(uint8_t out[PAIR_TAG_LEN], const uint8_t root[32], uint8_t who, uint32_t session, uint8_t flags)
+static void pair_kc_tag(uint8_t out[PAIR_TAG_LEN], const uint8_t root[32], uint8_t who, uint32_t session, uint8_t flags,
+                        const uint8_t *ext, uint32_t init_id, uint32_t join_id)
 {
-    static const char L[] = "AESFH/pair/kc/v2";
-    uint8_t m[sizeof L - 1u + 6u], h[32];
+    static const char L[] = "AESFH/pair/kc/v3";
+    uint8_t m[sizeof L - 1u + 6u + PAIR_EXT_LEN + 6u], h[32];
     unsigned i, k = 0;
     for (i = 0; i < sizeof L - 1u; i++) m[k++] = (uint8_t)L[i];
     m[k++] = who;
@@ -297,6 +348,12 @@ static void pair_kc_tag(uint8_t out[PAIR_TAG_LEN], const uint8_t root[32], uint8
 #else
     m[k++] = flags;
 #endif
+    for (i = 0; i < PAIR_EXT_LEN; i++) m[k++] = ext ? ext[i] : 0u;
+#ifdef PAIR_FAULT_KC_NO_IDS               /* R-C3: the DMR IDs are not bound -> pairwirehost t_join FAILS */
+    init_id = 0u; join_id = 0u;
+#endif
+    m[k++] = (uint8_t)(init_id >> 16); m[k++] = (uint8_t)(init_id >> 8); m[k++] = (uint8_t)init_id;
+    m[k++] = (uint8_t)(join_id >> 16); m[k++] = (uint8_t)(join_id >> 8); m[k++] = (uint8_t)join_id;
     hmac_sha256(root, 32u, m, k, h);
     for (i = 0; i < PAIR_TAG_LEN; i++) out[i] = h[i];
     aesfh_wipe(h, sizeof h);
@@ -425,6 +482,7 @@ static void pwz_begin(uint8_t step, uint8_t role)
     g_pwz.gen = gen; g_pwz.role = role; g_pwz_conf_seen = 0; g_pwz_plan_refused = 0;
     g_pwz_deadline = xch_now() + PAIR_WINDOW_MS;
     g_pwz_sess_rej0 = g_pairst.n[PAIR_REJ_SESSION];
+    g_pwz_oldver0 = g_pw_oldver;
     pwz_set(step, PWZF_NONE);
 }
 /* A refusal before a wizard runs is shown through the wizard (its FAIL screen), and only when none is live: a refusal
@@ -523,7 +581,7 @@ static unsigned pair_build_offer(uint8_t *m, uint8_t level, uint16_t try_n)
 {
     (void)level; (void)try_n;
     if (g_pake_role != 0 || !g_pair_have_code) return 0u;
-    return (unsigned)pair_frame_build(m, PAIR_KIND_OFFER, g_pair_session, 0u, g_pake.T, 0);
+    return (unsigned)pair_frame_build(m, PAIR_KIND_OFFER, g_pair_session, pair_flag_join(), g_pake.T, 0);
 }
 /* The reply — the joiner's stored element. Idempotent (same session, same T_B, same K), so airing it again
  * commits nothing new; it only gives the initiator another clean chance to catch it. */
@@ -531,7 +589,8 @@ static unsigned pair_build_reply(uint8_t *m, uint8_t level, uint16_t try_n)
 {
     (void)level; (void)try_n;
     if (!g_pair_replied) return 0u;
-    return (unsigned)pair_frame_build(m, PAIR_KIND_REPLY, g_pair_reply_session, 1u, g_pair_reply_elem, g_pair_reply_tag);
+    return (unsigned)pair_frame_build(m, PAIR_KIND_REPLY, g_pair_reply_session, (uint8_t)(1u | pair_flag_join()),
+                                      g_pair_reply_elem, g_pair_reply_tag);
 }
 
 /* The offer beacon — one shape for the menu and the console (R-U1): {air OFFER -> listen sized from the measured
@@ -586,14 +645,61 @@ static void pair_reply_start(void)
  *
  * Note: returns 1 even when the policy refuses. A refused pairing frame is still a pairing frame; handing
  * it to the authenticated path would just produce a spurious CMAC rejection and muddy that counter. */
+/* The joiner's check of the initiator's CONFIRM (pair_rx_frame). 1 = authentic. What it carries is acted on the first
+ * time only (a repeat is the same bytes): a new net's plan-follows bit, a refusal's reason, or — a join — the net's root
+ * and this radio's member index, opened from the wrap and the root put in use (unsaved, like any pairing's, until the
+ * plan has arrived). A CONFIRM of the other kind (a join's wrap to a pairing joiner, or the reverse) is not this
+ * exchange's and is refused. */
+static int pair_confirm_check(uint8_t flags, const uint8_t *elem, const uint8_t *tag, const uint8_t *ext)
+{
+    uint8_t want[PAIR_TAG_LEN];
+    if (((flags & PAIR_CF_JOIN) != 0u) != (g_pair_join != 0u)) return 0;
+    if ((flags & PAIR_CF_REFUSED) || !g_pair_join) {          /* the initiator's proof: a new net, or a refusal */
+        pair_kc_tag(want, g_pair_root, PAIR_KC_INITIATOR, g_pair_reply_session, flags, ext, g_pair_ids[0], g_pair_ids[1]);
+        if (!pair_tag_eq(want, tag)) return 0;
+        if (!g_pwz_conf_seen) {
+            if (flags & PAIR_CF_REFUSED) g_pwz_refused = (uint8_t)(ext[0] ? ext[0] : 0xFFu);
+            else g_pwz.plan_follows = (uint8_t)(flags & PAIR_CF_PLAN);
+        }
+        return 1;
+    }
+    /* a join: elem + ext + tag are the wrap of the net's root and this radio's index (the top of this file) */
+    uint8_t in[AESFH_JOIN_LEN], root[32]; uint16_t idx = 0u; unsigned i;
+    for (i = 0; i < PAIR_ELEM_LEN; i++) in[i] = elem[i];
+    for (i = 0; i < PAIR_EXT_LEN; i++)  in[PAIR_ELEM_LEN + i] = ext[i];
+    for (i = 0; i < PAIR_TAG_LEN; i++)  in[PAIR_ELEM_LEN + PAIR_EXT_LEN + i] = tag[i];
+    if (!aesfh_join_unwrap(root, &idx, in, g_pair_root, g_pair_reply_session, flags, g_pair_ids[1])) return 0;
+    if (!g_pwz_conf_seen) {
+        g_pair_join_idx = idx; g_pwz.idx = idx;
+        g_pwz.plan_follows = (uint8_t)(flags & PAIR_CF_PLAN);
+        pair_loaded(root);                                     /* the net's root in use; the pend keeps the previous key */
+        v3lease_set_role(1u);                                  /* a joiner, as in any pairing (pair_complete) */
+        /* and this radio's index for it: the plan and the clock come over under the root before anything is stored, and
+         * the role's index (1) is another member's — two senders on one index would share control keystream */
+#ifndef PAIRW_FAULT_JOIN_IDX_NOT_LIVE     /* R-C3: pairwirehost t_join_joiner FAILS */
+        nid_join_live(idx, root);
+#endif
+        tsw_sync_soon();                                       /* the net's master is the time authority */
+    }
+    aesfh_wipe(root, sizeof root);
+    return 1;
+}
+
 static int pair_rx_frame(const uint8_t *buf, unsigned len, uint32_t now_ms)
 {
-    uint8_t kind, role, elem[PAIR_ELEM_LEN], tag[PAIR_TAG_LEN];
+    uint8_t kind, role, elem[PAIR_ELEM_LEN], tag[PAIR_TAG_LEN], ext[PAIR_EXT_LEN];
     uint32_t session;
     pair_action a;
 
-    if (len < PAIR_FRAME_LEN) return 0;                    /* too short to be one */
-    if (!pair_frame_parse(buf, PAIR_FRAME_LEN, &kind, &session, &role, elem, tag)) return 0;
+    if (len < PAIR_FRAME_LEN || !pair_frame_parse(buf, PAIR_FRAME_LEN, &kind, &session, &role, elem, tag, ext)) {
+        /* A radio of the previous pairing version. Its frame is a pairing frame all the same (never the authenticated
+         * path's), and radios of different versions cannot pair: refused, counted, and said — on the screen now, and by
+         * the wizard when it gives up (PWZF_OLDVER), instead of "no radio answered". */
+#ifndef PAIRW_FAULT_OLDVER_SILENT     /* R-C3: pairwirehost t_oldver FAILS */
+        if (pair_frame_old(buf, len)) { g_pw_oldver++; ui_notify(UI_WARN, "PAIR REFUSED: OLD VERSION"); return 1; }
+#endif
+        return 0;
+    }
 
     g_pw_rx++;
     /* The initiator's proof. Not a guess at the code (it carries no element and runs no SPAKE2), so it does not go
@@ -602,10 +708,8 @@ static int pair_rx_frame(const uint8_t *buf, unsigned len, uint32_t now_ms)
      * acted on: this radio's REPLY proof already convinced the initiator, so a bad one here is not the initiator. */
     if (kind == PAIR_KIND_CONFIRM) {
         if (g_pwz.role == 1 && (g_pwz.step == PWZ_CONFIRM || g_pwz.step == PWZ_PLAN) && session == g_pair_reply_session) {
-            uint8_t want[PAIR_TAG_LEN];
-            pair_kc_tag(want, g_pair_root, PAIR_KC_INITIATOR, session, role);   /* over the flags it carries */
-            if (pair_tag_eq(want, tag)) {
-                if (!g_pwz_conf_seen) { g_pwz_conf_seen = 1; g_pwz.matched = 1; g_pwz.plan_follows = (uint8_t)(role & 1u); g_pwz.gen++; pair_answered(); }
+            if (pair_confirm_check(role, elem, tag, ext)) {
+                if (!g_pwz_conf_seen) { g_pwz_conf_seen = 1; g_pwz.matched = 1; g_pwz.gen++; pair_answered(); }
             } else g_pwz_badtag++;
         } else g_pw_dup++;
         return 1;
@@ -653,7 +757,9 @@ static int pair_rx_frame(const uint8_t *buf, unsigned len, uint32_t now_ms)
     if (kind == PAIR_KIND_OFFER) {
         /* This radio is the joiner. Capture its element for the reply, complete with theirs (the peer element is here
          * now) — which also computes its proof — then request the reply airings: the xch job keys them on the console
-         * thread. */
+         * thread. An OFFER with PAIR_F_JOIN is an invitation into the inviter's net (the top of this file). */
+        g_pair_join = (uint8_t)((role & PAIR_F_JOIN) ? 1u : 0u);
+        if (g_pair_join && !g_pwz.join) { g_pwz.join = 1u; g_pwz.gen++; }
         { unsigned i; for (i = 0; i < PAIR_ELEM_LEN; i++) g_pair_reply_elem[i] = g_pake.T[i]; }
         g_pair_reply_session = g_pair_session;
         if (pair_complete(elem, 0)) { g_pair_replied = 1; pair_reply_start(); }
@@ -725,6 +831,9 @@ static int pair_arm(uint32_t code, int role, uint32_t now_ms)
     g_pair_rung_n = 0u;                                  /* a new pairing starts at the ladder's first rung */
     g_pair_have_code = 1; g_pair_is_initiator = (uint8_t)(role == 0);
     g_pair_init_loaded = 0; g_pair_replied = 0;   /* fresh beacon-convergence state per pairing */
+    /* a pairing (not a join) until the invite or the joiner's offer says otherwise; this radio's DMR ID is the one its
+     * proof binds (the other's comes with the frame that completes the exchange) */
+    g_pair_join = 0u; g_pair_ids[0] = g_pair_ids[1] = 0u; g_pair_ids[role ? 1 : 0] = rid_dmr_id() & 0x00FFFFFFu;
     xch_cancel(XCH_PAIR_REPLY);                    /* no stale reply airings into a new pairing */
     return 1;
 }
@@ -738,8 +847,12 @@ static unsigned pair_build_confirm(uint8_t *m, uint8_t level, uint16_t try_n)
     uint8_t tag[PAIR_TAG_LEN]; unsigned n;
     (void)level; (void)try_n;
     if (g_pwz.role != 0 || g_pwz.step != PWZ_PLAN) return 0u;     /* the exchange ended: nothing to prove */
-    pair_kc_tag(tag, g_pair_root, PAIR_KC_INITIATOR, g_pair_session, g_pair_conf_flags);
-    n = (unsigned)pair_frame_build(m, PAIR_KIND_CONFIRM, g_pair_session, g_pair_conf_flags, ZERO, tag);
+    /* a join: the wrap is the proof (its SIV is a MAC under the exchange's key) — elem, ext, tag in the wrap's order */
+    if ((g_pair_conf_flags & PAIR_CF_JOIN) && !(g_pair_conf_flags & PAIR_CF_REFUSED))
+        return (unsigned)pair_frame_build_x(m, PAIR_KIND_CONFIRM, g_pair_session, g_pair_conf_flags, g_pair_wrap,
+                                            g_pair_wrap + PAIR_ELEM_LEN + PAIR_EXT_LEN, g_pair_wrap + PAIR_ELEM_LEN);
+    pair_kc_tag(tag, g_pair_root, PAIR_KC_INITIATOR, g_pair_session, g_pair_conf_flags, g_pair_conf_ext, g_pair_ids[0], g_pair_ids[1]);
+    n = (unsigned)pair_frame_build_x(m, PAIR_KIND_CONFIRM, g_pair_session, g_pair_conf_flags, ZERO, tag, g_pair_conf_ext);
     aesfh_wipe(tag, sizeof tag);
     return n;
 }
@@ -777,10 +890,9 @@ static void pair_stop_all(void)
 #endif
     aesfh_wipe(g_pwz.code, sizeof g_pwz.code);                            /* a finished pairing shows no code */
     aesfh_wipe(g_pair_code, sizeof g_pair_code);   /* the SPAKE2 password itself */
-    /* ...and an armed `pair pub` scalar: a finished or cancelled wizard must not leave it armed for a later `pair x` */
-#ifndef PAIRW_FAULT_FINISH_KEEPS_KEX     /* R-C3 */
-    if (g_kex_have) { aesfh_wipe(g_kex_priv, sizeof g_kex_priv); g_kex_have = 0; }
-#endif
+    aesfh_wipe(g_pair_wrap, sizeof g_pair_wrap);   /* the wrapped root: of no use without the exchange's key, gone anyway */
+    g_pair_join = 0u; g_pair_refusing = 0u; g_pwz_refused = 0u; g_pair_join_ho = 0u;
+    g_pair_conf_ext[0] = g_pair_conf_ext[1] = 0u; g_pair_ids[0] = g_pair_ids[1] = 0u;
 }
 
 /* The one finish. ok=1: this radio saves (pair_decide(1) — key, role, the deferred plan). ok=0: whatever the exchange
@@ -795,6 +907,11 @@ static void pwz_finish(int ok, uint8_t fail)
 #endif
     if (pair_pending()) (void)pair_decide(ok);
     else if (g_pairst.phase == PAIR_AWAIT_CONFIRM) (void)pair_confirm(&g_pairst, ok);   /* close the policy's state */
+    /* An inviter whose joiner is in: the whole net learns the new member (and a member that may be granted mastership
+     * later has it) — once the joiner's linger is over and both radios are back on the net's channel. */
+#ifndef PAIRW_FAULT_JOIN_NO_BCAST     /* R-C3: pairwirehost t_join FAILS */
+    if (ok && g_pwz.role == 0 && g_pair_join) nreg_bcast_soon(PAIR_LINGER_MS + PAIR_PARK_MARGIN_MS, 0u);
+#endif
     pair_stop_all();
     /* the joiner's linger is for ACKs it can still air: out of DMR nothing airs and nothing expires the park
      * (pair_hop_parked runs only from DMR paths), so a save out of DMR must not re-arm a park the next DMR entry would
@@ -820,21 +937,25 @@ static void pair_fail_attempt(uint8_t fail)
 }
 
 /* Complete the exchange from a peer element. peer_tag = the joiner's proof (this radio is the initiator), or 0 (it is
- * the joiner: it computes its own proof for the reply). Returns 1 when this radio holds the new root, in use but unsaved. */
+ * the joiner: it computes its own proof for the reply). Returns 1 when the exchange's key is agreed: a pairing's root is in
+ * use (unsaved), an inviter has admitted (or refused) the joiner, a joiner of a net waits for the root in the CONFIRM. */
 static int pair_complete(const uint8_t peer[PAIR_ELEM_LEN], const uint8_t *peer_tag)
 {
-    uint8_t root[32];
+    uint8_t root[32];                                    /* the exchange's key: a pairing's new root, or a join's K */
     int initiator = (g_pake_role == 0);
     if (g_pake_role < 0) return 0;
     if (spake2_finish(root, &g_pake, g_pake_role, peer) != 0) {   /* a malformed element */
         pair_fail_attempt(PWZF_MISMATCH);
         return 0;
     }
+    /* The other radio's DMR ID: the source of the frame that completed the exchange (the joiner's REPLY, the initiator's
+     * OFFER — pair_rx_frame <- ctlm_deliver, so g_ctlb_rx.src). Both proofs bind it with this radio's own. */
+    g_pair_ids[initiator ? 1 : 0] = g_ctlb_rx.src & 0x00FFFFFFu;
     if (initiator) {
-        /* Check the joiner's proof before loading anything. A different code gives a different root, so the tag cannot
-         * verify: the wrong code is caught here, nothing is put in use, and one guess is spent. */
+        /* Check the joiner's proof before anything is decided. A different code gives a different key, so the tag cannot
+         * verify: the wrong code is caught here, nothing is put in use or admitted, and one guess is spent. */
         uint8_t want[PAIR_TAG_LEN];
-        pair_kc_tag(want, root, PAIR_KC_JOINER, g_pair_session, 0u);
+        pair_kc_tag(want, root, PAIR_KC_JOINER, g_pair_session, pair_flag_join(), 0, g_pair_ids[0], g_pair_ids[1]);
         if (!peer_tag || !pair_tag_eq(want, peer_tag)) {
             g_pwz_badtag++;
             aesfh_wipe(root, sizeof root);
@@ -842,35 +963,73 @@ static int pair_complete(const uint8_t peer[PAIR_ELEM_LEN], const uint8_t *peer_
             return 0;
         }
     } else {
-        pair_kc_tag(g_pair_reply_tag, root, PAIR_KC_JOINER, g_pair_session, 0u);   /* this radio's proof, for every REPLY */
+        pair_kc_tag(g_pair_reply_tag, root, PAIR_KC_JOINER, g_pair_session, pair_flag_join(), 0, g_pair_ids[0], g_pair_ids[1]);
     }
     pair_result(&g_pairst, xch_now(), 1);
-    { unsigned i; for (i = 0; i < 32u; i++) g_pair_root[i] = root[i]; }
-    pair_loaded(root);                                   /* g_hseed = root, in use; the pend keeps the previous one */
-    /* Pairing assigns the v3 role: initiator 0, joiner 1 — the same asymmetry as the master below. Without it two freshly
-     * paired radios both sit at the default 0 and draw the same v3 IV_0 sequence; dmr_over refuses an encrypted v3 over
-     * until a role is assigned. A failed write is already a fault (E-0602) inside v3lease_set_role. (An undo puts the
-     * previous role back: pair_decide.)
-     * Immediately after the root goes in use (pair_loaded has already snapshotted the previous role for an undo): set
-     * after the plan push, whose bandplan_save (a flash erase) leaves a window, a preempting t_service could seal CFG /
-     * NAME adverts under the new key with the old index — possibly the peer's. */
-    v3lease_set_role((uint8_t)(initiator ? 0u : 1u));
-    aesfh_wipe(root, sizeof root);
-    /* the initiator completes on the joiner's REPLY and the joiner on the initiator's OFFER, both inside
-     * pair_rx_frame <- ctlm_deliver, so g_ctlb_rx.src is the other radio's DMR id. */
+    { unsigned i; for (i = 0; i < 32u; i++) g_pair_root[i] = root[i]; }   /* checks the CONFIRM; wiped at the end */
     pwz_peer(g_ctlb_rx.src);
     g_pwz.found = 1;
-    /* The seed is only half the net. The hop channel is f(seed, time, range), so pairing must also settle the range or
-     * two correctly-paired radios hop apart and neither can tell (measured: 440025 vs 440075). The initiator is master;
-     * the handover is addressed to the joiner and runs under ARQ. It is a step of the pairing: PAIRED means it arrived. */
     if (initiator) {
+        /* Who may be in the net: a new net's two radios (pairing), or the joiner against the registry (a join: admitted
+         * and STORED here, before the CONFIRM that grants its index can air). A refusal is not a wrong code — the proof
+         * verified — so it spends no guess: the CONFIRM says it, under this radio's proof, and nothing is put in use. */
+        uint16_t idx = 0u;
+        const int e = g_pair_join ? nreg_admit(g_pair_ids[1], &idx) : nreg_pair_check(g_pair_ids[0], g_pair_ids[1]);
         g_pwz.matched = 1;                               /* its proof verified above */
-        g_pwz.plan_follows = (uint8_t)(bpw_pair_master_push(g_ctlb_rx.src) ? 1u : 0u);
-        g_pair_conf_flags = g_pwz.plan_follows;
+#ifdef PAIRW_FAULT_REFUSAL_IGNORED    /* R-C3: the registry's refusal is not acted on -> pairwirehost t_join FAILS */
+        if (0) {
+#else
+        if (e != AESFH_REG_OK) {
+#endif
+            g_pair_refusing = (uint8_t)(e ? e : 0xFF); g_pair_conf_ext[0] = g_pair_refusing; g_pair_conf_ext[1] = 0u;
+            g_pair_conf_flags = (uint8_t)(PAIR_CF_REFUSED | (g_pair_join ? PAIR_CF_JOIN : 0u));
+            g_pwz.plan_follows = 0u;
+            puts_("pair: the joiner (DMR ID "); putdec(g_pair_ids[1]); puts_(") is REFUSED — registry reason ");
+            putdec((uint32_t)g_pair_refusing); puts_(" (1 reserved/oversize ID, 2 already a member, 3 low 16 bits clash, 4/5 full, 16 not stored)\n");
+        } else if (g_pair_join) {
+            /* The inviter changes nothing of its own: no root (the net's is handed over, wrapped), no role, no mastership
+             * seizure, no counter restart, no undo state. */
+            g_pair_join_idx = idx; g_pwz.idx = idx;
+            g_pwz.plan_follows = (uint8_t)(bp_plan_ready() > 0 ? 1u : 0u);   /* handed over once the CONFIRM has aired */
+            g_pair_conf_flags = (uint8_t)(PAIR_CF_JOIN | (g_pwz.plan_follows ? PAIR_CF_PLAN : 0u));
+            if (aesfh_join_wrap(g_pair_wrap, root, g_pair_session, g_pair_conf_flags, g_pair_ids[1], g_hseed, idx) != 0) {
+                /* unreachable: the registry admitted a 24-bit ID; refused all the same rather than airing nothing */
+                g_pair_refusing = AESFH_REG_E_ID; g_pair_conf_ext[0] = g_pair_refusing;
+                g_pair_conf_flags = (uint8_t)(PAIR_CF_REFUSED | PAIR_CF_JOIN); g_pwz.plan_follows = 0u;
+            } else { puts_("pair: invited DMR ID "); putdec(g_pair_ids[1]); puts_(" as member "); putdec(idx); puts_(" (stored)\n"); }
+        }
     }
-    /* the joiner now belongs to the initiator's net, whose master is the time authority: sync to it now
-     * (a background exchange — it waits for the channel to go quiet, i.e. for the pairing's own traffic). */
-    if (!initiator) tsw_sync_soon();
+    /* A pairing (a new net), not refused: the new root goes in use (pair_loaded: unsaved, the pend keeps the previous key),
+     * with its role. A joiner of a net loads nothing yet: the root, its index and the time sync come with the CONFIRM
+     * (pair_confirm_check). */
+#ifndef PAIR_FAULT_JOIN_REROOTS       /* R-C3: the inviter is treated like a pairing's initiator -> pairwirehost t_join FAILS */
+    if (!g_pair_join && !g_pair_refusing) {
+#else
+    if (!g_pair_refusing && (initiator || !g_pair_join)) {
+#endif
+        pair_loaded(root);
+        /* Pairing assigns the v3 role: initiator 0, joiner 1 — the same asymmetry as the master below. Without it two
+         * freshly paired radios both sit at the default 0 and draw the same v3 IV_0 sequence; dmr_over refuses an
+         * encrypted v3 over until a role is assigned. A failed write is already a fault (E-0602) inside v3lease_set_role.
+         * (An undo puts the previous role back: pair_decide.)
+         * Immediately after the root goes in use (pair_loaded has already snapshotted the previous role for an undo): set
+         * after the plan push, whose bandplan_save (a flash erase) leaves a window, a preempting t_service could seal CFG /
+         * NAME adverts under the new key with the old index — possibly the peer's. */
+        v3lease_set_role((uint8_t)(initiator ? 0u : 1u));
+        if (initiator) {
+            /* The seed is only half the net. The hop channel is f(seed, time, range), so pairing must also settle the
+             * range or two correctly-paired radios hop apart and neither can tell (measured: 440025 vs 440075). The
+             * initiator is master; the handover is addressed to the joiner and runs under ARQ. It is a step of the
+             * pairing: PAIRED means it arrived. */
+            g_pwz.plan_follows = (uint8_t)(bpw_pair_master_push(g_ctlb_rx.src) ? 1u : 0u);
+            g_pair_conf_flags = g_pwz.plan_follows;
+        } else {
+            /* the joiner now belongs to the initiator's net, whose master is the time authority: sync to it now
+             * (a background exchange — it waits for the channel to go quiet, i.e. for the pairing's own traffic) */
+            tsw_sync_soon();
+        }
+    }
+    aesfh_wipe(root, sizeof root);
     /* Do not unpark here. The seed is valid now, but the exchange is not over: pairing is over when the peer holds the
      * root too — and the joiner still owes the initiator a REPLY at this point. A joiner that unparked here would air its
      * replies on the channel derived from the brand-new seed (measured: 275 kHz away) while the initiator listened on the
@@ -889,11 +1048,23 @@ static int pair_complete(const uint8_t peer[PAIR_ELEM_LEN], const uint8_t *peer_
     return 1;
 }
 
+/* An authentic control message proves the pairing's peer holds the exchange's root (ctl_msg.inc.c ctlm_deliver: it ends
+ * the reply beacon; pair_peer_proved) — when the key in use IS that root. A pairing's joiner puts it in use at
+ * pair_complete. A join's joiner holds no root of the inviter's net until the CONFIRM's wrap opens: until then an
+ * authentic message is under its previous key, from its previous net, and says nothing about the inviter; and after it,
+ * the CONFIRM was the proof. 1 = a message proves the peer. */
+static int pair_msg_proves(void)
+{
+#ifndef PAIRW_FAULT_JOIN_PROVED_BY_MSG    /* R-C3: pairwirehost t_join_joiner FAILS */
+    if (g_pair_join && g_pwz.role == 1 && !g_pwz_conf_seen) return 0;
+#endif
+    return 1;
+}
 /* RX-side evidence, recorded only (pair_service decides). */
 static void pair_peer_proved(uint32_t src)
 {
-    if (g_pwz.role != 1 || g_pwz.step != PWZ_CONFIRM || g_pwz.matched) return;
-    if (g_pwz.peer && src != g_pwz.peer) return;          /* another radio of the new net cannot exist yet */
+    if (g_pwz.role != 1 || g_pwz.step != PWZ_CONFIRM || g_pwz.matched || !pair_msg_proves()) return;
+    if (g_pwz.peer && src != g_pwz.peer) return;          /* a pairing's: another radio of the new net cannot exist yet */
     g_pwz.matched = 1; g_pwz.gen++;      /* proven — but not "a plan follows": only the CONFIRM says that */
 }
 /* the joiner refused the initiator's plan (bandplan_wire.inc.c withheld its ACK): nothing more can come, so it fails
@@ -917,6 +1088,12 @@ static void pair_plan_arrived(int saved)
 /* The wizard's clock — from the console thread's idle tick, beside xch_service(). Every give-up and every commit is
  * decided here. A commit or an undo writes flash (IRQs off ~30 ms a page), so neither runs while the radio is keyed or
  * receiving — the same rule as a menu Save; it runs on the first quiet pass. */
+/* A registry refusal (AESFH_REG_E_*, or the inviter's own store) as the wizard's reason: the joiner's DMR ID is the
+ * problem (in the net already, its low 16 bits taken, reserved) — change it — or the net cannot take another member. */
+static uint8_t pair_refusal_fail(uint8_t why)
+{
+    return (why == AESFH_REG_E_ID || why == AESFH_REG_E_DUP || why == AESFH_REG_E_LOW16) ? PWZF_DMRID : PWZF_NETFULL;
+}
 /* The save already decided. Leaving DMR ends a live wizard with an undo — except one whose peer has committed: a joiner
  * holding the plan it ACKed (the initiator saved on that ACK) or a CONFIRM with no plan to follow, and an initiator whose
  * handover was ACKed (the joiner adopted it). Undoing those would split the pair. The no-plan initiator is undone —
@@ -925,7 +1102,7 @@ static int pwz_save_decided(void)
 {
 #ifndef PAIRW_FAULT_MODE_UNDOES_DECIDED     /* R-C3 */
     if (g_pwz.role == 1)
-        return !g_pwz_plan_refused && (g_pwz.plan_done || (g_pwz_conf_seen && !g_pwz.plan_follows));
+        return !g_pwz_plan_refused && !g_pwz_refused && (g_pwz.plan_done || (g_pwz_conf_seen && !g_pwz.plan_follows));
     return g_pwz.step == PWZ_PLAN && g_pwz.plan_follows && bpw_pair_handover_state() == 2;
 #else
     return 0;
@@ -973,9 +1150,17 @@ static void pair_service(void)
     switch (g_pwz.step) {
     case PWZ_OFFER: case PWZ_LISTEN:
         if (left <= 0)
-            pwz_finish(0, (g_pwz.role == 1 && g_pairst.n[PAIR_REJ_SESSION] != g_pwz_sess_rej0) ? PWZF_OTHERCODE : PWZF_NOPEER);
+            pwz_finish(0,
+#ifndef PAIRW_FAULT_OLDVER_SILENT
+                       g_pw_oldver != g_pwz_oldver0 ? PWZF_OLDVER :   /* a radio of the previous version was heard */
+#endif
+                       (g_pwz.role == 1 && g_pairst.n[PAIR_REJ_SESSION] != g_pwz_sess_rej0) ? PWZF_OTHERCODE : PWZF_NOPEER);
         break;
     case PWZ_CONFIRM:                                    /* the joiner, waiting for the initiator's CONFIRM */
+        if (g_pwz_refused) {                             /* the inviter refused this radio (its proof verified): why */
+            if (!g_tx_active && !radio_rx_call_active()) pwz_finish(0, pair_refusal_fail(g_pwz_refused));
+            break;
+        }
         if (g_pwz_plan_refused) {                        /* the plan came and this radio refused it */
             if (!g_tx_active && !radio_rx_call_active()) pwz_finish(0, PWZF_PLAN);
             break;
@@ -993,6 +1178,13 @@ static void pair_service(void)
     case PWZ_PLAN:
         if (g_tx_active || radio_rx_call_active()) break;   /* a decision may write flash: not mid-call */
         if (g_pwz.role == 0) {
+            /* A join hands its plan over once its CONFIRM has aired: the joiner opens the plan's messages with the root that
+             * CONFIRM carries. (A lost CONFIRM costs the handover's first try: the joiner re-replies, the CONFIRM is aired
+             * again, and the ARQ resends.) No new term: this radio is the master already (bpw_join_push). */
+            if (g_pair_join && !g_pair_refusing && g_pwz.plan_follows && !g_pair_join_ho && !xch_busy(XCH_PAIR_CONFIRM)) {
+                g_pair_join_ho = 1u;
+                if (!bpw_join_push(g_pwz.peer)) { pwz_finish(0, PWZF_PLAN); break; }
+            }
             int h = g_pwz.plan_follows ? bpw_pair_handover_state()
                   : (xch_busy(XCH_PAIR_CONFIRM) || (uint32_t)(now - g_pwz_conf_t) < PAIR_CONF_QUIET_MS) ? 1 : 2;   /* the no-plan quiet period */
 #ifdef PAIR_FAULT_NOPLAN_NO_QUIET         /* R-C3: save the moment the CONFIRM airings end -> pairwirehost t_wizard FAILS */
@@ -1001,11 +1193,14 @@ static void pair_service(void)
 #ifdef PAIR_FAULT_COMMIT_EARLY            /* R-C3: commit without waiting for the plan -> pairwirehost t_wizard FAILS */
             h = 2;
 #endif
-            if (h == 2)      { g_pwz.plan_done = (uint8_t)g_pwz.plan_follows; pwz_finish(1, PWZF_NONE); }
+            /* a refusal is finished, undone (nothing was in use), once its CONFIRM has had its quiet period */
+            if (h == 2 && g_pair_refusing) pwz_finish(0, pair_refusal_fail(g_pair_refusing));
+            else if (h == 2) { g_pwz.plan_done = (uint8_t)g_pwz.plan_follows; pwz_finish(1, PWZF_NONE); }
             else if (h == 3) pwz_finish(0, bpw_pair_handover_noclock() ? PWZF_NOCLOCK : PWZF_PLAN);
             else if (left <= 0) pwz_finish(0, PWZF_LOST);
         } else {
-            if (g_pwz.plan_done) pwz_finish(1, PWZF_NONE);
+            if (g_pwz_refused) pwz_finish(0, pair_refusal_fail(g_pwz_refused));
+            else if (g_pwz.plan_done) pwz_finish(1, PWZF_NONE);
             else if (g_pwz_plan_refused) pwz_finish(0, PWZF_PLAN);   /* refused here: fail now, undo */
             else if (left <= 0) pwz_finish(0, PWZF_LOST);
         }
@@ -1021,6 +1216,9 @@ static void pair_wiz_get(pair_wiz_view *v)
     *v = g_pwz;
     v->ch_khz = pair_park_channel();   /* the channel this exchange is on, else the one the next will use */
     v->ch_refused = g_pair_ch_refused;
+    /* the wizard offers "Invite to my net" on a radio that holds a net key and is its master (RAM reads only: the
+     * panel's thread); pair_cmd_invite still checks everything else and says why when it refuses */
+    v->can_invite = (uint8_t)(nid_member(0, 0, 0) && bp_is_master());
 }
 
 /* The pairing counters answer the first questions at a bench ("did anything arrive at all?", "was it refused, or
@@ -1033,6 +1231,7 @@ static void pair_wire_report(void)
     puts_(" tx=");             putdec(g_pw_tx);
     puts_(" txfail=");         putdec(g_pw_txfail);
     puts_(" dup=");            putdec(g_pw_dup);      /* a repeat of the REPLY already completed from */
+    puts_(" oldver=");         putdec(g_pw_oldver);   /* frames from a radio of the previous pairing version, refused */
     /* the hop park. "parked N times" answers the question a failed pairing raises first — did the radio actually stop
      * hopping for it, or did it walk off the channel mid-exchange? */
     puts_(" parked=");         putdec(g_pair_parks);
@@ -1078,7 +1277,8 @@ static void pair_wire_report(void)
     /* the wizard's step, as the panel shows it (pairwiz.h) */
     { static const char *const ST[] = { "IDLE", "OFFER", "LISTEN", "CONFIRM", "PLAN", "DONE", "FAIL" };
       static const char *const FL[PWZF__N] = { "", "CANCEL", "NOPEER", "OTHERCODE", "MISMATCH", "LOST", "LOCKED",
-                                               "NOCLOCK", "NOSTART", "PLAN", "MODE", "UNDECIDED" };
+                                               "NOCLOCK", "NOSTART", "PLAN", "MODE", "UNDECIDED",
+                                               "DMRID", "NETFULL", "OLDVER", "NOTMASTER", "NONET" };
       puts_("\n  wizard: step="); puts_(g_pwz.step <= PWZ_FAIL ? ST[g_pwz.step] : "?");
       if (g_pwz.step == PWZ_FAIL) { puts_(" why="); puts_(g_pwz.fail < PWZF__N ? FL[g_pwz.fail] : "?"); }
       puts_(" role="); puts_(g_pwz.role ? "joiner" : "initiator");
@@ -1089,6 +1289,7 @@ static void pair_wire_report(void)
       puts_(" mode-refused="); putdec(g_pair_mode_refused);   /* mode changes refused mid-pairing */
       puts_(" retune-refused="); putdec(g_pair_retune_refused);   /* retunes refused mid-pairing */
       puts_(" confirm-job="); puts_(xch_busy(XCH_PAIR_CONFIRM) ? "LIVE" : "idle");
+      if (g_pwz.join) { puts_(" join=1 idx="); putdec(g_pwz.idx); }   /* a join: the member index granted / received */
       puts_(" arq-aborted="); putdec(g_ctlb_arq_aborted); puts_(" held="); putdec(g_ctlb_arq_held);
       if (g_pwz.step == PWZ_OFFER) { puts_(" code="); puts_(g_pwz.code); } }   /* the code the screen shows (bench reads it) */
 #if !defined(MON_HOST_BUILD)
@@ -1108,6 +1309,8 @@ static void pair_wire_report(void)
 #define PAIR_SWITCH_MS 10000u   /* a cold DMR entry is ~2 s; five times that is "it is not coming" */
 static void pair_cmd_auto(void);
 static void pair_cmd_join(uint32_t code);
+static void pair_cmd_invite(void);
+/* role: 0 = start a pairing (`pair auto`), 1 = join one (`pair join`), 2 = invite into this radio's net (`pair invite`) */
 static void pair_start_via_dmr(uint8_t role, uint32_t code)
 {
     if (g_pair_start.pend) { puts_("pairing: already switching to DMR for a pairing\n"); return; }
@@ -1123,7 +1326,7 @@ static void pair_start_service(void)
     if (g_mode == MODE_DMR && settings_mode_settled()) {
         uint8_t role = g_pair_start.role; uint32_t code = g_pair_start.code;
         pair_start_drop();
-        if (role) pair_cmd_join(code); else pair_cmd_auto();
+        if (role == 1u) pair_cmd_join(code); else if (role == 2u) pair_cmd_invite(); else pair_cmd_auto();
         return;
     }
 #ifndef PAIR_FAULT_SWITCH_NEVER_FAILS     /* R-C3: pairwirehost t_take_fm FAILS */
@@ -1131,7 +1334,7 @@ static void pair_start_service(void)
         uint8_t role = g_pair_start.role;
         pair_start_drop(); g_ptake_switch_fail++;
         pair_give_back();
-        pwz_begin(role ? PWZ_LISTEN : PWZ_OFFER, role); pwz_set(PWZ_FAIL, PWZF_MODE);
+        pwz_begin(role == 1u ? PWZ_LISTEN : PWZ_OFFER, (uint8_t)(role == 1u)); pwz_set(PWZ_FAIL, PWZF_MODE);
         ui_notify(UI_WARN, "PAIRING: NO DMR"); puts_("pairing: the switch to DMR did not happen — not started\n");
     }
 #endif
@@ -1156,28 +1359,60 @@ static void pair_cmd_chan(int has_arg, uint32_t khz)
     putdec(PAIR_TAKE_TS); puts_(" for the exchange; set the SAME channel on both radios (`pair chan <kHz>`, decimal)\n");
 }
 
-/* ── the three console entry points, called from cmd_pair (crypto_cmds.inc.c) ─────────────────── */
-static void pair_cmd_auto(void)
+/* ── the console entry points, called from cmd_pair (crypto_cmds.inc.c) and the wizard (settings_apply.inc.c) ── */
+/* Why an invite cannot start, as the wizard says it (0 = it can): the net's registry (net_reg.inc.c nreg_invite_why:
+ * a stored key in use, mastership, a registry that can check the joiner, room), then the plan this radio hands over (it
+ * must have a version: the joiner adopts only a newer one than nothing) and the encrypted handover's own needs (a set
+ * clock). Said on the console with the reason. */
+static const char *nreg_why_text(int w);                 /* net_reg.inc.c (later) */
+static uint8_t     nreg_invite_pwzf(int w);
+static uint8_t pair_invite_refusal(void)
+{
+    const int w = nreg_invite_why();
+    if (w) {
+        puts_("pair invite: REFUSED — "); puts_(nreg_why_text(w)); puts_(" (`plan net`)\n");
+        return nreg_invite_pwzf(w);
+    }
+    if (bp_plan_ready() < 0) { puts_("pair invite: REFUSED — the hop plan has no version to hand over: `plan save` it first\n"); return PWZF_NONET; }
+    if (bp_plan_ready() > 0 && ctlm_enc_why() != CTLM_ENC_OK) {
+        puts_("pair invite: REFUSED — the plan handover is encrypted and cannot be sealed now (`ctl`: clock / role)\n");
+        return (uint8_t)(ctlm_enc_why() == CTLM_ENC_NOCLOCK ? PWZF_NOCLOCK : PWZF_NONET);
+    }
+    return PWZF_NONE;
+}
+/* `pair auto` / the wizard's "start here" (join = 0) and `pair invite` / the wizard's "Invite to my net" (join = 1): one
+ * start (R-U1). An invite is a pairing whose OFFER says JOIN (the top of this file). */
+static void pair_start_offer(int join)
 {
     uint8_t rnd[32]; uint32_t code = 0;
-    /* Not while a manual pairing (pw/fin, pub/x) is undecided: a failed wizard's pair_decide(0) would undo it silently (a
+    /* Not while a manual pairing (pw/fin) is undecided: a failed wizard's pair_decide(0) would undo it silently (a
      * split pair nobody decided), and a successful one would confirm it on the user's behalf. Nor over an armed manual
-     * exchange (`pair pw a|b` sent, `pair fin` not yet, or an armed `pair pub`): pair_arm would overwrite g_pake and the
-     * peer would finish with this radio's published element. The refusal reaches the panel too. */
-    if (pwz_active() || pair_pending() || (g_pake_role >= 0 && !g_pair_have_code) || g_kex_have) {
+     * exchange (`pair pw a|b` sent, `pair fin` not yet): pair_arm would overwrite g_pake and the peer would finish with
+     * this radio's published element. The refusal reaches the panel too. */
+    if (pwz_active() || pair_pending() || (g_pake_role >= 0 && !g_pair_have_code)) {
         /* through the wizard when none is live (else the panel sits on "Starting..."); a live wizard is left alone */
 #ifndef PAIRW_FAULT_UNDECIDED_SILENT     /* R-C3 */
         pwz_refuse(PWZ_OFFER, 0, PWZF_UNDECIDED);
 #endif
         ui_notify(UI_WARN, "PAIRING UNDECIDED");
         puts_("a pairing is already running or undecided — `pair confirm`, `pair reject` or `pair cancel` first\n"); return; }
+    /* An invite only from a radio that can grant: refused before anything is borrowed, through the wizard. */
+    if (join) {
+        const uint8_t why = pair_invite_refusal();
+#ifndef PAIRW_FAULT_INVITE_UNCHECKED     /* R-C3: pairwirehost t_invite FAILS */
+        if (why) { pwz_refuse(PWZ_OFFER, 0, why); ui_notify(UI_WARN, "CANNOT INVITE"); return; }
+#else
+        (void)why;
+#endif
+    }
     /* DMR only: every pairing over is a control burst (refused outside DMR), and a wizard armed in FM would park the FM
      * receiver on the pairing channel and time out saying nothing. Out of DMR the pairing switches the radio to DMR first
      * and starts once it is there (pair_start_service); the give-back puts FM back. Never armed outside DMR. */
 #ifndef PAIRW_FAULT_ARMS_OUTSIDE_DMR     /* R-C3 */
-    if (g_mode != MODE_DMR) { pair_start_via_dmr(0u, 0u); return; }
+    if (g_mode != MODE_DMR) { pair_start_via_dmr(join ? 2u : 0u, 0u); return; }
 #endif
     pwz_begin(PWZ_OFFER, 0);                            /* the panel follows from here (and shows any refusal) */
+    g_pwz.join = (uint8_t)(join ? 1u : 0u);
     int picked = gen_scalar32(rnd) && pair_code_pick(rnd, 32u, &code);   /* (gen_scalar32 prints why) */
     aesfh_wipe(rnd, sizeof rnd);                        /* the draw the code was picked from */
     if (!picked) {
@@ -1185,9 +1420,11 @@ static void pair_cmd_auto(void)
     if (!pair_arm(code, 0, xch_now())) {
         puts_("pairing refused (locked out, or the entropy draw failed)\n");
         pwz_set(PWZ_FAIL, g_pairst.phase == PAIR_LOCKED ? PWZF_LOCKED : PWZF_NOSTART); return; }
+    g_pair_join = (uint8_t)(join ? 1u : 0u);            /* (pair_arm cleared it) the OFFER says JOIN */
     { unsigned i; for (i = 0; i < PAIR_CODE_DIGITS; i++) g_pwz.code[i] = (char)g_pair_code[i]; g_pwz.code[i] = 0; }
     g_pwz.gen++;
-    puts_("PAIRING CODE: "); puts_((const char*)g_pair_code);
+    puts_(join ? "INVITE CODE: " : "PAIRING CODE: "); puts_((const char*)g_pair_code);
+    if (join) puts_("\n  the joiner receives THIS net's key and the next member index; this radio changes nothing");
     puts_("\n  read it to the other operator, who runs:  pair join ");
     puts_((const char*)g_pair_code);
     puts_("\n  beaconing the offer (KEYS THE PA) until the peer replies or the window closes (`ctl xch`)\n");
@@ -1196,6 +1433,9 @@ static void pair_cmd_auto(void)
      * budget is the pairing window: a REPLY after it would be refused as EXPIRED anyway. */
     pair_offer_start(PAIR_WINDOW_MS);
 }
+
+static void pair_cmd_auto(void)   { pair_start_offer(0); }
+static void pair_cmd_invite(void) { pair_start_offer(1); }
 
 /* `pair offer` — restart the beacon now on the current armed offer (same code, same session, same committed element
  * g_pake.T; re-arming would change T and the joiner's session). It is the beacon, not a single inline airing. */
@@ -1231,7 +1471,7 @@ static void pair_cmd_join(uint32_t code)
     /* The joiner does not key here: it arms and listens. The first emission on this side is the
      * REPLY, and only after an OFFER has been accepted by the policy. */
     /* Not while a manual pairing is undecided, nor over an armed manual exchange — as pair_cmd_auto. */
-    if (pwz_active() || pair_pending() || (g_pake_role >= 0 && !g_pair_have_code) || g_kex_have) {
+    if (pwz_active() || pair_pending() || (g_pake_role >= 0 && !g_pair_have_code)) {
         /* through the wizard when none is live; a live wizard is left alone */
 #ifndef PAIRW_FAULT_UNDECIDED_SILENT_JOIN     /* R-C3 */
         pwz_refuse(PWZ_LISTEN, 1, PWZF_UNDECIDED);
@@ -1260,15 +1500,9 @@ static void pair_cmd_cancel(void)
         /* An armed manual SPAKE2 (`pair pw` with no `pair fin`) is a pairing too: the refusals name `pair cancel` as the
          * way out. Disarmed here: the scalar is wiped, nothing was put in use. */
 #ifndef PAIRW_FAULT_MANUAL_UNCANCELLABLE     /* R-C3 */
-        /* an armed `pair pub` scalar is wiped by a cancel too: it must not outlive the operation that was cancelled, or a
-         * later `pair x` would use it with a public key the peer may never have had */
-        int had_kex = 0;
-#ifndef PAIRW_FAULT_CANCEL_KEEPS_KEX     /* R-C3 */
-        if (g_kex_have) { aesfh_wipe(g_kex_priv, sizeof g_kex_priv); g_kex_have = 0; had_kex = 1; }
-#endif
-        /* An undecided manual pairing (`pair fin` / `pair x` done, root in use) is undone here too — the refusals name
-         * `pair cancel` as the way out and the front panel's CANCEL is this function. Checked first: with a `pw` also armed
-         * the disarm below would report "nothing was changed" while the `x` root stayed in use. */
+        /* An undecided manual pairing (`pair fin` done, root in use) is undone here too — the refusals name `pair cancel`
+         * as the way out and the front panel's CANCEL is this function. Checked first: with a new `pw` also armed the
+         * disarm below would report "nothing was changed" while the earlier root stayed in use. */
 #ifndef PAIRW_FAULT_CANCEL_KEEPS_PENDING     /* R-C3 */
         if (pair_pending()) {
             if (g_pake_role >= 0 && !g_pair_have_code) { g_pake_role = -1; aesfh_wipe(&g_pake, sizeof g_pake); }
@@ -1279,7 +1513,6 @@ static void pair_cmd_cancel(void)
             g_pake_role = -1; aesfh_wipe(&g_pake, sizeof g_pake);
             puts_("manual pairing disarmed — nothing was changed\n"); return;
         }
-        if (had_kex) { puts_("manual key exchange disarmed (the `pair pub` scalar is wiped) — nothing was changed\n"); return; }
 #endif
         puts_("no pairing running\n"); return;
     }
@@ -1290,8 +1523,8 @@ static void pair_cmd_cancel(void)
 #if !defined(MON_HOST_BUILD)
 /* Confirm or undo — the radio half of pair_pend (pair_policy.inc.c). The one place a pairing answer is acted on. The
  * over-the-air pairing answers it itself (pwz_finish: both radios proved the key and the plan arrived -> 1; anything
- * else -> 0); `pair confirm|reject` remain for the hand-driven pw/fin and pub/x pairings, which have no key confirmation
- * and still need the users to compare the SAS. Firmware only — pairwirehost defines its own pair_decide/pair_pending
+ * else -> 0); `pair confirm|reject` remain for the hand-driven pw/fin pairing, which has no key confirmation and
+ * still needs the users to compare the SAS. Firmware only — pairwirehost defines its own pair_decide/pair_pending
  * and stubs pair_loaded. */
 static int     radio_cfg_store_key(const uint8_t *seed, uint8_t raw_role);   /* radio_cfg.inc.c (later) */
 static uint8_t v3lease_role_raw(void);                                      /* v3lease_store.inc.c (later) */
@@ -1300,6 +1533,8 @@ static int     bandplan_save(void);                                         /* b
 static void    bpw_pair_snapshot(void);                                     /* bandplan_wire.inc.c (later) */
 static void    bpw_pair_restore(void);
 static void    bpw_pair_restore_drop(void);
+static int     nid_join_commit(uint16_t idx, uint32_t dmr_id, const uint8_t seed[32], uint8_t raw_role);   /* net_ident.inc.c */
+static int     nreg_new_net(uint32_t init_id, uint32_t join_id);                                        /* net_reg.inc.c */
 /* The DMR receive follows a colour code moved outside an arm (the take-over and its give-back). The warm tail (R-R7,
  * dmr_drv_rearm), under g_bus, never under a call being received and never on a chip that lost its DMR front (the RX
  * service re-enters that one itself). Anything that cannot re-arm now is caught at the next onset: dmr_rx_arm_stale
@@ -1319,6 +1554,7 @@ static void pair_hold(const uint8_t sas[4])
     bpw_pair_snapshot();                         /* the plan + mastership a reject gives back */
     ctl_seq_key_pending();                       /* an exhausted counter restarts here, before any new-root message */
 }
+static int  bpw_pair_plan_commit(void);   /* bandplan_wire.inc.c (later): the deferred plan save, where it was filed */
 static int  pair_pending(void) { return g_pend.pending; }
 /* yes=1 CONFIRM: the live key + its role go to flash, and a deferred plan save is done.
  * yes=0 REJECT: the previous key and role come back, and the pre-pairing plan + mastership are restored from RAM. */
@@ -1329,9 +1565,14 @@ static int pair_decide(int yes)
     (void)pair_confirm(&g_pairst, yes);          /* the OTA counters (sasok / fail); phase back to IDLE */
     if (r == 1) {
         bpw_pair_restore_drop();                 /* confirmed: the snapshot is not needed */
-        int kok = radio_cfg_store_key(g_hseed, v3lease_role_raw());
+        /* A joiner of a net stores the identity the net granted it (its index, its DMR ID frozen) BEFORE the key, bound to
+         * the key: a power cut between leaves the previous key and its identity, never the net's key with a wrong index
+         * (net_ident.inc.c nid_join_commit). A pairing stores the key, and the new net's registry after it. */
+        int kok = (g_pwz.role == 1 && g_pair_join) ? nid_join_commit(g_pair_join_idx, g_pair_ids[1], g_hseed, v3lease_role_raw())
+                                                   : radio_cfg_store_key(g_hseed, v3lease_role_raw());
         ctl_seq_key_decided(1, kok);             /* the floor comes down only once the new key is stored (ctl_seq.inc.c) */
-        int pok = owed ? bandplan_save() : 1;
+        if (kok && !g_pair_join && g_pair_ids[0] && g_pair_ids[1]) (void)nreg_new_net(g_pair_ids[0], g_pair_ids[1]);
+        int pok = owed ? bpw_pair_plan_commit() : 1;   /* #114: the plan where it was filed (bandplan_wire.inc.c) */
         g_pwz.save_failed = (uint8_t)((kok && pok) ? 0u : 1u);   /* the wizard's DONE screen says it too */
         /* the last step: a new net's roster (the old net's indexes are other radios), then each radio announces its name +
          * DMR ID once both are back on the net's channel — after the joiner's linger on the pairing channel (pwz_finish) */

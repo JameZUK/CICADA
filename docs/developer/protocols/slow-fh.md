@@ -58,6 +58,15 @@ the channel net and the ranges under the channel key. A channel with no plan of 
 
 - **One master radio** may edit plans. Mastership can be handed over (Take Master, a grant) and every edit is issued
   under the master's term, so the master's latest edit outranks every older one.
+- **A grant** (`plan grant <DMR ID>`) sends the net's member registry, then `CFG_GRANT {to, term+1}`. The successor
+  takes the new term and asserts it with an advert, which demotes the old master; a granter that hears no assert takes
+  mastership back at term+2 and shows `FH GRANT NOT TAKEN`. A radio with no plan on its channel refuses a grant to it
+  (`FH GRANT REFUSED (no plan)`, counted as `noplan=` in `plan`): it could never assert, and an empty plan must never
+  be advertised.
+- **A step-down is saved when it happens**: a master that hears a higher term (or loses the same-term tiebreak, where
+  the lower ID wins) stores itself as a slave at once, before the new master's plan arrives, so a reboot cannot bring
+  back a second master. Adopting a plan from another master at a higher term demotes too, in case the advert that
+  should have demoted the radio was missed.
 - A radio **advertises** `{channel net, version, digest, mastership term}` in a short authenticated `CFG_ADVERT`
   control message. A radio that hears an advert *older* than its own plan sends its plan as `CFG_CHUNK` messages
   (fragments of up to 48 bytes, the blob authenticated whole by the digest). The exchange is symmetric: there is no
@@ -66,9 +75,13 @@ the channel net and the ranges under the channel key. A channel with no plan of 
   refused. An advert or plan for another channel net is ignored.
 - **Same version, different digest** should be impossible and is never resolved automatically: the radio shows
   `FH PLAN MISMATCH` and leaves it to the operator.
-- Automatic advertising is off by default, because an advert is a transmission. The master's **Send to Net**
-  (Hopping page) or `plan advert` / `plan push` on the console sends one on demand. Pairing hands the initiator's plan
-  for the channel in use to the joiner.
+- Automatic advertising is off by default, because an advert is a transmission, and with it off a master does not
+  answer a peer's older advert either. The master's **Send to Net** (Hopping page), or `plan push` on the console,
+  sends the plan on demand: the advert, then the chunks. A peer takes chunks only for the version an advert announced,
+  so chunks on their own are dropped. Pairing hands the initiator's plan for the channel in use to the joiner.
+- A group send is not acknowledged. A member that missed it gets the plan from the master's next send, or from the
+  master's answer to its own advert when automatic advertising is on. On the console, a member that already holds the
+  plan can send it too (`plan push`), so a radio with a poor link to the master can take it from a neighbour.
 - A plan reaches a peer only where the two can hear each other: on a fixed channel, or on a plan both still hop.
 
 ## Timing

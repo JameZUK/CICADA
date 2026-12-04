@@ -78,6 +78,8 @@ RETIRED = {
     "rf <retired with the re-latch>":     "nothing — rxbias (closed: a receive offset is not the burst-FH fix)",
     "dmr2 <retired with the re-latch>":   "nothing — hoplog (the hop-landing log; `hop burst` prints relatch= and the retune trace) "
                             "relatch (a bench switch: the burst-FH re-latch is unconditional; `hop burst` prints relatch=)",
+    # the manual X25519 public-key pairing, retired for flash room: `pair` prints its usage line and pairs nothing
+    "pair pub / pair x": "`pair auto` + `pair join <code>` (over the air), or `pair pw a|b` + `pair fin` (by hand)",
 }
 _R377_SCT = "dlraw|rawrd|nohdr|multiread|rawreply|activate|rdy|strobe|csframe|i2caddr|lowpower|chipreset|codecselect|parity|paritystat|berreport|acktest|bootstat"
 _R377_RF = "bpab|bringup|early|bandpath|calmode|tunestat|idlesettle|subaudio"
@@ -92,6 +94,7 @@ _R61_DASH = "smeter"
 _R61_SCT = "wire|cdstash"
 _R65_RF = "rxbias"
 _R65_DMR2 = "hoplog|relatch"
+_RX25519_PAIR = "pub|x"
 PAT = re.compile(r"^\s*(voice\s+(?:dmr|dpmr|test|send|mac)\b|voice\s+enc\s+(?:0x)?[0-9a-f]|flwr(?![\w-])|cfg\s+digest(?![\w-])"
                  r"|sct\s+(?:" + _R377_SCT + r")(?![\w-])|rf\s+(?:" + _R377_RF + r")(?![\w-])"
                  r"|voice\s+(?:" + _R377_VOICE + r")(?![\w-])|hw\s+(?:" + _R377_HW + r")(?![\w-])"
@@ -99,7 +102,8 @@ PAT = re.compile(r"^\s*(voice\s+(?:dmr|dpmr|test|send|mac)\b|voice\s+enc\s+(?:0x
                  r"|sct\s+(?:" + _R463_SCT + r")(?![\w-])|rf\s+(?:" + _RB2_RF + r")(?![\w-])"
                  r"|rf\s+(?:" + _R61_RF + r")(?![\w-])|(?:dash|display)\s+(?:" + _R61_DASH + r")(?![\w-])"
                  r"|sct\s+(?:" + _R61_SCT + r")(?![\w-])"
-                 r"|rf\s+(?:" + _R65_RF + r")(?![\w-])|dmr2\s+(?:" + _R65_DMR2 + r")(?![\w-]))", re.I)
+                 r"|rf\s+(?:" + _R65_RF + r")(?![\w-])|dmr2\s+(?:" + _R65_DMR2 + r")(?![\w-])"
+                 r"|pair\s+(?:" + _RX25519_PAIR + r")(?![\w-]))", re.I)
 
 SCAN_DIRS = ["tools", "bench", "firmware", private_ref.PRIVATE_DIR + "/firmware-private"]   # + the lab scripts that left firmware/
 
@@ -188,6 +192,11 @@ def selftest():
         ('tx.fire("dmr2 relatchx")', False, "token, not substring: `dmr2 relatchx` is not `dmr2 relatch`"),
         ('tx.fire("hop burst")', False, "`hop burst` (it prints relatch=) passes"),
         ('tx.fire("rf rxbiasx")', False, "token, not substring: `rf rxbiasx` is not `rf rxbias`"),
+        ('tx.fire("pair pub")', True, "`pair pub` IS caught"),
+        ('x = f"pair x {peer}"', True, "`pair x <peer>` (f-string) IS caught"),
+        ('tx.fire("pair pw a 123456")', False, "`pair pw` (kept) passes"),
+        ('tx.fire("pair auto")', False, "`pair auto` (kept) passes"),
+        ('tx.fire("pair xyz")', False, "token, not substring: `pair xyz` is not `pair x`"),
     ]
     bad = 0
     for src, want, why in cases:

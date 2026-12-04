@@ -80,7 +80,10 @@ Every setting CICADA keeps is an object in one append-only, power-cut-safe store
 
 **Nothing is written until the store is armed**, and it is armed only by a verified backup: the backup tool reads
 the whole chip, verifies the image, and then sends `nv arm <crc>`. A radio whose NAND has never been backed up
-refuses every store write (and says so in `fault`).
+refuses every store write (and says so in `fault`), and counts them (`nv`: `unarmed=`, since boot). Nothing retries a
+refused write — a first boot's channel list is made only at boot, when the store holds no channel — so after a
+successful arm the tools (`nandtool`, the bench's `nandbackup arm=1`; nandlib `finish_setup`) restart a radio whose
+count is not 0 and then require `unarmed=0 putfail=0`.
 
 ### Format
 
@@ -106,6 +109,9 @@ refuses every store write (and says so in `fault`).
 | CH | which channel is in use (saved 2 s after the last change, never during a call) |
 | CHAN0–7 | the 64 memory channels, eight to an object |
 | PLAN0–21 | per-channel hop plans, three channels to an object, created only once a channel has a plan of its own |
+| PB | the roster's learned DMR IDs and names |
+| NID | the net identity: this radio's member index and frozen DMR ID, bound to the stored root's check value |
+| REG | the net's member registry (member index -> DMR ID, the next index), bound to the stored root's check value ([protocols/pairing.md](protocols/pairing.md#the-member-registry)) |
 
 ### The sealed root
 

@@ -85,6 +85,25 @@ CASES = [
  ("painterlock.py", "FAULT_LINE", "faults this session: 3   last=E-0501\n  newest first:   when        code    context   errcode  meaning  <- caller\n"
   "    123456ms  E-0501  2c/00  0x00     PA ran past the key-down cap\n", ("123456", "0501"),
   "devcheck.inc.c", 'puts_("ms  E-"'),
+ # joinota proves the inviter's v3 over counter unchanged across a join: it reads `dmr2 role` (v3lease_store's print)
+ ("joinota.py", "OVER_RE", "dmr2 role = 0 (v3 IV_0 bit31) assigned=yes refused=0 over=3825 lease-hi=3840 lease-fail=0\n",
+  ("3825", "3840"),
+  "v3lease_store.inc.c", 'puts_(" over="); putdec(g_v3ctr.over); puts_(" lease-hi=");'),
+ # #114: where a join filed the net's plan — the sync line's counter and each channel's plan line (version, own/base,
+ # ranges, hopset size: a plan's identity across a join; its digest is keyed by the key the join changes)
+ ("joinota.py", "FILED_RE", "  sync: adv tx=0/rx=1  chunk tx=0/rx=1  applied=1 rejected=0 other-net=0  pair-handover=0 filed-other=1\n",
+  ("1",),
+  "bandplan_wire.inc.c", 'puts_(" filed-other="); putdec(g_bpw_filed_other);'),
+ ("joinota.py", "PLAN_SIG", "plan v21.1  ch 17 own  MASTER T21  ranges=2  hopset N=3520  VALID  band=live\n",
+  ("21", "1", "own", "2", "3520"),
+  "bandplan_store.inc.c", 'puts_("  ranges="); putdec(g_bp.n);'),
+ # the ARQ ramp phase reads the sender's/receiver's ARQ counters and the data-key history (one code/APC/type token per
+ # over); a stale history pattern made every ARQ arm read "a radio did not answer" while both radios answered
+ ("ctlqual.py", "ARQ_RE", "  arq: sent=3 acked=2 resends=1 failed=0 pending=0 left=0 ho-refused=0\n", ("3", "2", "1", "0"),
+  "ctl_msg.inc.c",      'puts_("\\n  arq: sent="'),
+ ("ctlqual.py", "DKEY_HIST", "  history (code dec/APC dec/type hex, oldest first, of 5 since boot): 1/71/40 2/80/40\n",
+  ("5", " 1/71/40 2/80/40"),
+  "ctl_msg.inc.c",      'puts_("  history (code dec/APC dec/type hex, oldest first, of "'),
  ("ctlqual.py", "CTL_OK",  "ctl: rx ok=5 reject=0 noseed=0 nospace=0 lastT=3\n", ("5",),
   "ctl_msg.inc.c",      'puts_("ctl: rx ok="'),
  ("ctlqual.py", "CTL_REJ", "ctl: rx ok=5 reject=2 noseed=0 nospace=0 lastT=3\n", ("2",),
@@ -170,6 +189,17 @@ CASES = [
   ("55", "3", "MASTER", "2000"), "bandplan_store.inc.c", 'puts_(g_ms.is_master ? "  MASTER T" : "  slave T");'),
  ("pairota.py",    "RANGE_RE", "  [0] ON  400000..479960 kHz  @40000 Hz  x2000  UHF\n",
   ("ON", "400000", "479960", "40000", "2000"), "bandplan_store.inc.c", 'puts_(" Hz  x"); putdec(g_bp.r[i].count);'),
+ # joinota's readers: the registry (`plan net`), the identity (`cfg show` NET, a granted one and a pair's), the invite's code
+ ("joinota.py",    "NET_HEAD", "net: members=3 next=18 kcv=0x0A1B2C3D invite: ready\n",
+  ("3", "18", "0A1B2C3D", "ready"), "net_reg.inc.c", 'puts_(" invite: "); puts_(nreg_why_text(nreg_invite_why()));'),
+ ("joinota.py",    "NET_HEAD", "net: members=1 next=2 kcv=0x00000001 PEER-UNKNOWN invite: the other member's DMR ID is not known yet\n",
+  ("1", "2", "00000001", " PEER-UNKNOWN", "the other member's DMR ID is not known yet"), "net_reg.inc.c", 'puts_(g_nreg_peer ? " PEER-UNKNOWN" : "");'),
+ ("joinota.py",    "NID_RE",   "  NET: idx=18 (granted) dmrid=2310505 (frozen while this key is held; `cfg wipe` lifts it) derived=0\n",
+  ("18", "granted", "2310505"), "net_ident.inc.c", 'puts_(g_nid.granted ? " (granted)" : " (the role)");'),
+ ("joinota.py",    "NID_RE",   "  NET: idx=1 (the role) dmrid=2310202 (frozen while this key is held; `cfg wipe` lifts it) derived=0\n",
+  ("1", "the role", "2310202"), "net_ident.inc.c", 'puts_(" dmrid="); putdec(g_nid.dmr_id);'),
+ ("joinota.py",    "INVITE",   "INVITE CODE: 123456\n  the joiner receives THIS net's key\n",
+  ("123456",), "pair_wire.inc.c", 'puts_(join ? "INVITE CODE: " : "PAIRING CODE: ");'),
  # vbert's slot-in-the-burst line: 12 counts (clean, bit-err, unmatched, muted for slots 0, 1, 2)
  ("vbert.py",      "SLOT",     "vbert slot: 10 2 0 5 11 3 1 0 12 0 0 0\n",
   (" 10 2 0 5 11 3 1 0 12 0 0 0",), "mode_dmr.inc.c", 'puts_("\\nvbert slot:");'),

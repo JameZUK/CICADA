@@ -75,6 +75,9 @@ static int pair_rx_frame(const uint8_t *buf, unsigned len, uint32_t now_ms)
 /* the pairing's peer-proof hook — counted, so t_ack_after_auth proves it fires on an authentic message only */
 static unsigned g_peer_proved;
 static void pair_peer_proved(uint32_t src) { (void)src; g_peer_proved++; }
+/* pair_wire.inc.c: 0 while a join's joiner has not opened its CONFIRM (it holds no root of the inviter's net yet) */
+static int g_msg_proves = 1;
+static int pair_msg_proves(void) { return g_msg_proves; }
 /* the roster hooks. phonebook.inc.c is a separate unit this test does not include; it needs ctl_burst_tx and mode_dmr,
  * which would drag half the firmware in. Counted rather than ignored, so a test can assert the trust boundary feeds the
  * roster — see t_delivery_feeds_the_roster. */
@@ -122,6 +125,8 @@ static int rtc_plausible(void) { return g_host_rtc_ok; }
 static int g_host_role_set = 1;         /* stub: v3lease_assigned (v3lease_store.inc.c in firmware) */
 static int v3lease_assigned(void) { return g_host_role_set; }
 static uint8_t v3lease_role(void) { return (uint8_t)(g_my_idx & 1u); }   /* stub: the index is the role */
+static int g_host_granted = -1;         /* stub: net_ident's granted member index; -1 = none (the index is the role) */
+static uint16_t nid_my_idx(uint16_t role) { return g_host_granted >= 0 ? (uint16_t)g_host_granted : role; }
 static int g_host_ctr_out = 0;          /* stub: ctl_seq_exhausted (rtc_hop.inc.c in firmware) */
 static int ctl_seq_exhausted(void) { return g_host_ctr_out; }
 #ifndef CTLM_SRC
@@ -134,7 +139,8 @@ static int fails;
                                  printf(__VA_ARGS__); printf("\n"); fails++; } }while(0)
 
 /* the feature handlers ctlm_deliver dispatches to — decline, so the generic path runs */
-static int call_rx_ctl(uint8_t t, uint16_t i, const uint8_t *m, unsigned l){ (void)t;(void)i;(void)m;(void)l; return 0; }
+static unsigned g_call_rx_n;            /* messages handed to the call handler: a duplicate must never reach it twice */
+static int call_rx_ctl(uint8_t t, uint16_t i, const uint8_t *m, unsigned l){ (void)t;(void)i;(void)m;(void)l; g_call_rx_n++; return 0; }
 static int tsw_rx_ctl (uint8_t t, uint16_t i, const uint8_t *m, unsigned l){ (void)t;(void)i;(void)m;(void)l; return 0; }
 static int g_host_bpw_refuse;            /* the plan handler refuses what it was given (bpw_pair_refuse) */
 static int bpw_rx_ctl (uint8_t t, uint16_t i, const uint8_t *m, unsigned l)
@@ -146,7 +152,7 @@ static void png_cmd(int c, char *v[]){ (void)c;(void)v; }
 static int echo_rx_ctl(uint8_t t, uint16_t i, const uint8_t *m, unsigned l){ (void)t;(void)i;(void)m;(void)l; return 0; }   /* the range test's handlers (echo_wire.inc.c), stubbed as the Radio Check's are */
 static void echo_cmd(int c, char *v[]){ (void)c;(void)v; }
 static void reset(void)
-{ memset(g_ctlm,0,sizeof g_ctlm); g_ctlm_ok=g_ctlm_reject=g_ctlm_noseed=g_ctlm_nospace=0; g_ctlm_rej_auth=g_ctlm_rej_replay=0; g_ctlm_rej_air=0; g_ctlm_rej_len=0;
+{ aesfh_rw_init(&g_ctlm_rw); g_ctlm_dup=0; g_call_rx_n=0; g_ctlm_rej_type=0; g_ctlm_rej_idx=0; g_ctlm_rej_ctr=0; g_ctlm_rej_hw=0; g_ctlm_ok=g_ctlm_reject=g_ctlm_noseed=g_ctlm_nospace=0; g_ctlm_rej_auth=g_ctlm_rej_replay=0; g_ctlm_rej_air=0; g_ctlm_rej_len=0;
   g_ctlm_last_type=0; g_notify=0; g_tx_calls=0; g_ctlm_rej_stale=0; g_rtc_stub=0;
   g_ctlm_ts_oow=0; g_ctlm_last_oow=0; g_ctlm_last_ctr=0; g_ctlm_skew_any=0; g_ctlm_skew_tk=0;
   for(unsigned i=0;i<32;i++) g_hseed[i]=(uint8_t)(0xA0+i); }
@@ -162,20 +168,23 @@ static void t_replay_per_key(void)
     reset();
     n = build(msg, AESFH_CT_CFG_ADVERT, 0, 900, 8);
     CK(ctlm_open(msg,(unsigned)n,&type,&idx,pay,&plen) == 1, "K17-1 setup: key A's message opens");
-    n = build(msg, AESFH_CT_CFG_ADVERT, 0, 800, 8);
+    n = build(msg, AESFH_CT_CFG_ADVERT, 0, 700, 8);        /* 200 below: under the sender's 128-counter window */
     CK(ctlm_open(msg,(unsigned)n,&type,&idx,pay,&plen) == 0, "K17-1 setup: an older counter under key A is a replay");
     g_hseed[0] ^= 0x5Au;                                   /* a new pairing root */
-    n = build(msg, AESFH_CT_CFG_ADVERT, 0, 800, 8);
+    n = build(msg, AESFH_CT_CFG_ADVERT, 0, 700, 8);
     CK(ctlm_open(msg,(unsigned)n,&type,&idx,pay,&plen) == 1, "★ #337 K17-1 the new key's message refused as a replay of the OLD key's");
-    /* ...and the table, full of the old key's slots, makes room for the new key (never for the current one: see TABLE FULL) */
+    /* ...and the table, full of the old key's senders, makes room for the new key (never for the current one: see TABLE
+     * FULL), and counts each entry it takes back */
     g_hseed[0] ^= 0x5Au;
     reset();
-    for (unsigned i = 0; i < CTLM_SLOTS; i++) { n = build(msg, AESFH_CT_PRESENCE, (uint16_t)(100 + i), 10, 4);
-                                                (void)ctlm_open(msg,(unsigned)n,&type,&idx,pay,&plen); }
+    for (unsigned i = 0; i < AESFH_RW_SENDERS; i++) { n = build(msg, AESFH_CT_PRESENCE, (uint16_t)(100 + i), 10, 4);
+                                                      (void)ctlm_open(msg,(unsigned)n,&type,&idx,pay,&plen); }
     g_hseed[0] ^= 0x5Au;
-    n = build(msg, AESFH_CT_PRESENCE, 0, 20, 4);
-    CK(ctlm_open(msg,(unsigned)n,&type,&idx,pay,&plen) == 1 && g_ctlm_nospace == 0,
-       "★ #337 K17-1 a table full of another key's slots refused the current key (nospace=%u)", g_ctlm_nospace);
+    { const uint32_t rc0 = g_ctlm_rw.reclaimed;
+      n = build(msg, AESFH_CT_PRESENCE, 0, 20, 4);
+      CK(ctlm_open(msg,(unsigned)n,&type,&idx,pay,&plen) == 1 && g_ctlm_nospace == 0,
+         "★ #337 K17-1 a table full of another key's senders refused the current key (nospace=%u)", g_ctlm_nospace);
+      CK(g_ctlm_rw.reclaimed == rc0 + 1u, "the entry taken back from the old key is counted (`ctl reclaimed=`)"); }
     g_hseed[0] ^= 0x5Au;
 }
 
@@ -196,7 +205,7 @@ static void t_authentic(void)
     n = build(msg, AESFH_CT_PRESENCE, 7, 500, 8);
     for (unsigned b = 0; b < (unsigned)n; b++) {
         uint8_t t[AESFH_CTRL_MAX]; memcpy(t,msg,n); t[b] ^= 0x01u;
-        memset(g_ctlm,0,sizeof g_ctlm);
+        aesfh_rw_init(&g_ctlm_rw);
         CK(ctlm_open(t,(unsigned)n,&type,&idx,pay,&plen) == 0,
            "★ a 1-bit tamper at byte %u must be REJECTED", b);
     }
@@ -261,24 +270,72 @@ static void t_replay(void)
     reset();
     n = build(msg, AESFH_CT_PRESENCE, 7, 500, 4);
     CK(ctlm_open(msg,(unsigned)n,&type,&idx,pay,&plen) == 1, "first delivery accepted");
-    CK(ctlm_open(msg,(unsigned)n,&type,&idx,pay,&plen) == 0, "★ THE SAME MESSAGE MUST BE REPLAY-REJECTED");
+    CK(ctlm_open(msg,(unsigned)n,&type,&idx,pay,&plen) == 0, "★ THE SAME MESSAGE MUST NOT BE PROCESSED TWICE");
     CK(ctlm_open(msg,(unsigned)n,&type,&idx,pay,&plen) == 0, "★ and again");
-    CK(g_ctlm_ok == 1 && g_ctlm_reject == 2, "ok=%u reject=%u", g_ctlm_ok, g_ctlm_reject);
-    CK(g_ctlm_rej_replay == 2 && g_ctlm_rej_auth == 0, "★ #213 both counted as REPLAY, not auth (replay=%u auth=%u)", g_ctlm_rej_replay, g_ctlm_rej_auth);
-    CK(g_ctlm_rej_idx == 7 && g_ctlm_rej_ctr == 500 && g_ctlm_rej_hw == 500, "★ the refusal's idx/ctr/high-water recorded");
+    CK(g_ctlm_ok == 1 && g_ctlm_dup == 2 && g_ctlm_reject == 0,
+       "★ a re-air is a DUPLICATE (ACKed, not processed), not a refusal (ok=%u dup=%u reject=%u)", g_ctlm_ok, g_ctlm_dup, g_ctlm_reject);
+    CK(g_ctlm_last_authentic == 1, "★ ...and it owes its ACK again (the first may be what was lost)");
 
-    /* an OLDER counter is a rollback and must also be refused */
+    /* an OLDER counter inside the sender's window, never seen here: the late first copy of an earlier message (the
+     * ARQ's re-air of a message whose first airing was lost) — processed once */
     n = build(msg, AESFH_CT_PRESENCE, 7, 499, 4);
-    CK(ctlm_open(msg,(unsigned)n,&type,&idx,pay,&plen) == 0, "★ a rollback must be refused");
+    CK(ctlm_open(msg,(unsigned)n,&type,&idx,pay,&plen) == 1, "★ a late first copy inside the window is processed");
+    CK(ctlm_open(msg,(unsigned)n,&type,&idx,pay,&plen) == 0 && g_ctlm_dup == 3, "★ ...once");
     /* a NEWER counter is fresh and must be accepted */
     n = build(msg, AESFH_CT_PRESENCE, 7, 501, 4);
     CK(ctlm_open(msg,(unsigned)n,&type,&idx,pay,&plen) == 1, "a newer counter is accepted");
+    /* below the window: whether it was seen is forgotten, so it is refused and owes no ACK */
+    n = build(msg, AESFH_CT_PRESENCE, 7, 501u - AESFH_RW_BITS, 4);
+    CK(ctlm_open(msg,(unsigned)n,&type,&idx,pay,&plen) == 0 && g_ctlm_last_authentic == 0,
+       "★ a counter below the window is refused, with no ACK");
+    CK(g_ctlm_rej_replay == 1 && g_ctlm_rej_auth == 0, "★ #213 counted as REPLAY, not auth (replay=%u auth=%u)", g_ctlm_rej_replay, g_ctlm_rej_auth);
+    CK(g_ctlm_rej_idx == 7 && g_ctlm_rej_ctr == 501u - AESFH_RW_BITS && g_ctlm_rej_hw == 501, "★ the refusal's idx/ctr/high-water recorded");
 
-    /* high-water is PER (idx,type): a different peer, and a different type, are independent */
+    /* the window is PER SENDER: another index has its own; another type from the same sender shares the sender's (one
+     * counter per radio across every type) */
     n = build(msg, AESFH_CT_PRESENCE, 8, 1, 4);
-    CK(ctlm_open(msg,(unsigned)n,&type,&idx,pay,&plen) == 1, "★ a different idx has its own counter");
-    n = build(msg, AESFH_CT_NAME, 7, 1, 4);
-    CK(ctlm_open(msg,(unsigned)n,&type,&idx,pay,&plen) == 1, "★ a different type has its own counter");
+    CK(ctlm_open(msg,(unsigned)n,&type,&idx,pay,&plen) == 1, "★ a different idx has its own window");
+    n = build(msg, AESFH_CT_NAME, 7, 501, 4);
+    CK(ctlm_open(msg,(unsigned)n,&type,&idx,pay,&plen) == 0 && g_ctlm_dup == 4, "★ a counter its sender already used is a duplicate, whatever the type");
+    n = build(msg, AESFH_CT_NAME, 7, 502, 4);
+    CK(ctlm_open(msg,(unsigned)n,&type,&idx,pay,&plen) == 1, "...and its next counter is accepted");
+}
+
+/* N senders, through the real ctlm_deliver: the ARQ re-airs, the table's size, and a duplicate never reaching a handler.
+ * The three -D faults of crypto-core's window (no window, eviction, a duplicate processed) each fail here. */
+static void t_n_senders(void)
+{
+    uint8_t msg[AESFH_CTRL_MAX], a[AESFH_CTRL_MAX], pay[64], plen, type; uint16_t idx; size_t n, na;
+    #define LOAD(m, len) do{ memset(&g_ctlb_rx,0,sizeof g_ctlb_rx); memcpy(g_ctlb_rx.buf,(m),(len)); \
+        g_ctlb_rx.want = (uint8_t)(((len) + 9u) / 10u); g_ctlb_resp_cand.pend = 1; g_ctlb_resp_cand.dst = 0x55; }while(0)
+    /* the ARQ: CALL A (counter 1000) is lost; the sender's next 75 counters (37.5 s at two a second) arrive; A's re-air
+     * still arrives inside the window — processed once, ACKed; its later re-airs ACKed and never processed again */
+    reset(); g_ctlb_resp_due.pend = 0; g_ctlb_resp_due_n = 0;
+    na = build(a, AESFH_CT_CALL, 7, 1000, 8);
+    for (unsigned k = 1; k <= 75u; k++) { n = build(msg, AESFH_CT_PING, 7, 1000u + k, 8); LOAD(msg, n); (void)ctlm_deliver(); }
+    { const unsigned c0 = g_call_rx_n, due0 = g_ctlb_resp_due_n;
+      g_ctlb_resp_due.pend = 0; LOAD(a, na); (void)ctlm_deliver();
+      CK(g_call_rx_n == c0 + 1u && g_ctlb_resp_due_n == due0 + 1u,
+         "★ an ARQ re-air of a message lost 37.5 s ago is processed and ACKed (handled +%u, ACK +%u)", g_call_rx_n - c0, g_ctlb_resp_due_n - due0);
+      for (unsigned r = 0; r < 4u; r++) { g_ctlb_resp_due.pend = 0; LOAD(a, na); (void)ctlm_deliver(); }
+      CK(g_call_rx_n == c0 + 1u, "★ its four later re-airs never reach the handler (handled +%u)", g_call_rx_n - c0);
+      CK(g_ctlb_resp_due_n == due0 + 5u && g_ctlm_dup == 4u, "★ ...and each is ACKed again (ACK +%u dup=%u)", g_ctlb_resp_due_n - due0, g_ctlm_dup); }
+    /* a full net: AESFH_RW_SENDERS senders each send, all accepted; each one's re-air is a duplicate; one more sender is
+     * refused (no ACK) and refused again — and no current sender was evicted to make room */
+    reset();
+    { unsigned ok = 0, dup = 0;
+      for (unsigned i = 0; i < AESFH_RW_SENDERS; i++) { n = build(msg, AESFH_CT_PRESENCE, (uint16_t)(200u + i), 50u + i, 4);
+                                                        ok += (unsigned)ctlm_open(msg,(unsigned)n,&type,&idx,pay,&plen); }
+      CK(ok == AESFH_RW_SENDERS && g_ctlm_nospace == 0, "★ %u senders fit the table (ok=%u nospace=%u)", AESFH_RW_SENDERS, ok, g_ctlm_nospace);
+      n = build(msg, AESFH_CT_PRESENCE, 999, 77, 4);
+      CK(ctlm_open(msg,(unsigned)n,&type,&idx,pay,&plen) == 0 && g_ctlm_nospace == 1 && g_ctlm_last_authentic == 0,
+         "★ one sender more is refused, owing no ACK (nospace=%u)", g_ctlm_nospace);
+      for (unsigned i = 0; i < AESFH_RW_SENDERS; i++) { n = build(msg, AESFH_CT_PRESENCE, (uint16_t)(200u + i), 50u + i, 4);
+                                                        if (!ctlm_open(msg,(unsigned)n,&type,&idx,pay,&plen) && g_ctlm_last_authentic) dup++; }
+      CK(dup == AESFH_RW_SENDERS, "★ ...and no current sender was evicted for it: every re-air is still a duplicate (%u)", dup);
+      n = build(msg, AESFH_CT_PRESENCE, 999, 77, 4);
+      CK(ctlm_open(msg,(unsigned)n,&type,&idx,pay,&plen) == 0 && g_ctlm_nospace == 2, "the extra sender is refused again"); }
+    #undef LOAD
 }
 
 /* 3. the two refusals that are security.
@@ -368,28 +425,36 @@ static void t_refusals(void)
        "★ #337 C3-7 ctlm_enc_why names the role, counts nothing (norole=%u noclock=%u)",
        (unsigned)g_ctlm_enc_norole, (unsigned)g_ctlm_enc_noclock);
     g_host_role_set = 1;
+    /* a net of more than two: a granted index seals encrypted control; the role's index no longer does, an override
+     * back to it is refused like any other */
+    g_host_granted = 5; g_my_idx = 5;
+    CK(ctlm_enc_ready() == 1, "★ a granted member index (5) seals encrypted control");
+    g_my_idx = 1;
+    CK(ctlm_enc_why() == CTLM_ENC_IDX, "★ ...and the role's index (1) is refused once an index is granted");
+    g_host_granted = -1;
+    CK(ctlm_enc_ready() == 1, "(control) with no grant, the role's index seals");
     /* an exhausted counter would repeat its CTR block: encrypted sends refused and counted */
     g_host_ctr_out = 1; CK(ctlm_enc_ready() == 0 && g_ctlm_enc_exhausted == 1, "★ #337 K3-2 counter exhausted: encrypted sends refused");
     g_host_ctr_out = 0;
 
-    /* one peer using every control type must fit (8 slots would refuse its 9th type forever) */
+    /* one peer using every control type takes ONE entry (its counter is one across every type) */
     reset();
     { static const uint8_t T[] = { AESFH_CT_PRESENCE, AESFH_CT_PRESENCE_ACK, AESFH_CT_NAME, AESFH_CT_CFG_ADVERT,
                                    AESFH_CT_CFG_GRANT, AESFH_CT_CFG_CHUNK, AESFH_CT_PWRCTL, AESFH_CT_CALL,
                                    AESFH_CT_CALL_ACK, AESFH_CT_CALL_END, AESFH_CT_TIMEREQ, AESFH_CT_TIMERESP,
                                    AESFH_CT_PING, AESFH_CT_PONG };
-      CK(sizeof T == CTLM_TYPES, "the type list matches CTLM_TYPES");
       for (unsigned i = 0; i < sizeof T; i++) {
-          n = build(msg, T[i], 0, 10, 4);   /* the peer's index (1 is ours: a reflection, dropped) */
+          n = build(msg, T[i], 0, 10u + i, 4);   /* the peer's index (1 is ours: a reflection, dropped) */
           CK(ctlm_open(msg,(unsigned)n,&type,&idx,pay,&plen) == 1, "★ one peer's type 0x%02x accepted (C1)", T[i]);
       }
-      CK(g_ctlm_nospace == 0, "★ one peer's full type set fits the replay table, nospace=%u", g_ctlm_nospace); }
+      { unsigned used = 0; for (unsigned i = 0; i < AESFH_RW_SENDERS; i++) used += g_ctlm_rw.e[i].used;
+        CK(g_ctlm_nospace == 0 && used == 1u, "★ one peer's full type set is one replay entry (used=%u nospace=%u)", used, g_ctlm_nospace); } }
 
     /* table full: must refuse, never fall back to opening without a replay check */
     reset();
-    for (unsigned i = 0; i < CTLM_SLOTS; i++) {
+    for (unsigned i = 0; i < AESFH_RW_SENDERS; i++) {
         n = build(msg, AESFH_CT_PRESENCE, (uint16_t)(100 + i), 10, 4);
-        CK(ctlm_open(msg,(unsigned)n,&type,&idx,pay,&plen) == 1, "slot %u taken", i);
+        CK(ctlm_open(msg,(unsigned)n,&type,&idx,pay,&plen) == 1, "entry %u taken", i);
     }
     n = build(msg, AESFH_CT_PRESENCE, 999, 10, 4);
     CK(ctlm_open(msg,(unsigned)n,&type,&idx,pay,&plen) == 0,
@@ -398,7 +463,7 @@ static void t_refusals(void)
     CK(g_ctlm_last_authentic == 0, "★ #314 C1 a nospace refusal owes no ACK (it was never processed)");
     /* and the existing peers still work, with their counters intact */
     n = build(msg, AESFH_CT_PRESENCE, 100, 10, 4);
-    CK(ctlm_open(msg,(unsigned)n,&type,&idx,pay,&plen) == 0, "★ an existing peer's replay still refused");
+    CK(ctlm_open(msg,(unsigned)n,&type,&idx,pay,&plen) == 0 && g_ctlm_dup == 1, "★ an existing peer's re-air is still a duplicate");
     n = build(msg, AESFH_CT_PRESENCE, 100, 11, 4);
     CK(ctlm_open(msg,(unsigned)n,&type,&idx,pay,&plen) == 1, "and its fresh message still accepted");
 }
@@ -512,6 +577,16 @@ static void t_ack_after_auth(void)
     CK(g_ctlb_resp_due.pend && g_ctlb_resp_due_n == 1, "★ authentic -> ACK owed");
     CK(g_peer_proved == 1, "★ #305 an authentic message is offered to the pairing as the peer's proof (%u)", g_peer_proved);
     CK(!xch_busy(XCH_PAIR_REPLY) && g_ctlm_beacon_quieted == 1, "★ (C) an authentic message ends the pairing reply job");
+    /* a JOIN's reply: the joiner holds only its previous key until the CONFIRM opens, so an authentic message is from its
+     * previous net and proves nothing about the inviter: the reply job airs on */
+    { xch_spec rs; memset(&rs, 0, sizeof rs); rs.build = rb_build; rs.tries = 2u;
+      xch_request(XCH_PAIR_REPLY, &rs); }
+    g_msg_proves = 0; g_ctlm_beacon_quieted = 0;
+    n = build(msg, AESFH_CT_PRESENCE, 7, 901, 8);
+    LOAD(msg, n); (void)ctlm_deliver();
+    CK(xch_busy(XCH_PAIR_REPLY) && g_ctlm_beacon_quieted == 0, "★ (C) a join's reply job is not ended by a message under another key");
+    g_msg_proves = 1; xch_cancel(XCH_PAIR_REPLY); g_peer_proved = 1; g_ctlb_resp_due_n = 1;
+    n = build(msg, AESFH_CT_PRESENCE, 7, 900, 8);
     g_ctlb_resp_due.pend = 0;
     LOAD(msg, n); (void)ctlm_deliver();                  /* the SAME message again: a resend whose ACK we lost */
     CK(g_ctlb_resp_due.pend && g_ctlb_resp_due_n == 2, "★ a replay-refused DUPLICATE is still ACKed (else the sender resends forever)");
@@ -589,7 +664,7 @@ static void t_refuse(void)
     g_host_bpw_refuse = 1; LOAD(msg, n, 1); (void)ctlm_deliver();          /* refused: sticky from here */
     g_host_bpw_refuse = 0; g_host_bpw_sticky = 1;
     LOAD(msg, n, 1); (void)ctlm_deliver();                                  /* the resend */
-    CK(g_ctlm_rej_replay >= 1, "C4 setup: the resend was not refused as a replay");
+    CK(g_ctlm_dup >= 1, "C4 setup: the resend was not taken as a duplicate");
     CK(!g_ctlb_resp_due.pend && g_ctlb_resp_due_n == 0, "★ #337 C4 a refused handover's RESEND (a replay) was ACKed");
     /* control: a replay of an ordinary message, with no refusal standing, still owes its ACK (the lost-ACK resend) */
     g_host_bpw_sticky = 0; g_ctlb_resp_due.pend = 0; g_ctlb_resp_due_n = 0;
@@ -601,9 +676,9 @@ static void t_refuse(void)
 
 int main(void)
 {
-    t_authentic(); t_replay_per_key(); t_replay(); t_fresh(); t_ts_oow(); t_refusals(); t_fits(); t_rejsnap_deliver(); t_padded(); t_send_route(); t_ack_after_auth();
+    t_authentic(); t_replay_per_key(); t_replay(); t_fresh(); t_ts_oow(); t_refusals(); t_fits(); t_rejsnap_deliver(); t_padded(); t_send_route(); t_ack_after_auth(); t_n_senders();
     t_refuse();
     if (fails) { printf("ctlmsghost: %d FAILED\n", fails); return 1; }
-    printf("ctlmsghost: all checks passed (%u replay slots, real AES-CMAC)\n", CTLM_SLOTS);
+    printf("ctlmsghost: all checks passed (%u replay senders x %u counters, real AES-CMAC)\n", AESFH_RW_SENDERS, AESFH_RW_BITS);
     return 0;
 }

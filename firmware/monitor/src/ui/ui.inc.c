@@ -1296,6 +1296,12 @@ static void pairwiz_fail_text(uint8_t why, uint8_t role, const char **a, const c
                          else      { *a = "The hop plan was not"; *b = "taken by the other radio."; } break;
     case PWZF_MODE:      *a = "Could not switch to DMR"; *b = "for the pairing."; break;   /* it switches itself */
     case PWZF_UNDECIDED: *a = "Another pairing is"; *b = "undecided: finish it."; break;
+    case PWZF_DMRID:     if (role) { *a = "This radio's DMR ID"; *b = "can't join: change it."; }
+                         else      { *a = "That radio's DMR ID"; *b = "can't join: change it."; } break;
+    case PWZF_NETFULL:   *a = "The net could not take"; *b = "another radio."; break;
+    case PWZF_OLDVER:    *a = "The other radio runs an"; *b = "older version: update."; break;
+    case PWZF_NOTMASTER: *a = "Only the net's master"; *b = "can invite a radio."; break;
+    case PWZF_NONET:     *a = "This radio's net is not"; *b = "ready to invite yet."; break;
     default:             *a = "Could not start."; break;
     }
 }
@@ -1401,6 +1407,9 @@ static void pairwiz_paint(int full)
                  g_ui_pal[g_pwui.sel == 0 ? UI_HI : UI_DIM], g_ui_pal[UI_BG]);
         lcd_text(0, 56, g_pwui.sel == 1 ? "> 2 Yes - join it" : "  2 Yes - join it",
                  g_ui_pal[g_pwui.sel == 1 ? UI_HI : UI_DIM], g_ui_pal[UI_BG]);
+        if (v.can_invite)                         /* the net's master: bring another radio into this net */
+            lcd_text(0, 68, g_pwui.sel == 2 ? "> 3 Invite to my net" : "  3 Invite to my net",
+                     g_ui_pal[g_pwui.sel == 2 ? UI_HI : UI_DIM], g_ui_pal[UI_BG]);
         /* side by side the receiver overloads: pair at 2 to 3 metres */
         pairwiz_line(80, "Keep the radios 2-3 m", UI_DIM);
         pairwiz_line(90, "apart while pairing.", UI_DIM);
@@ -1433,7 +1442,7 @@ static void pairwiz_paint(int full)
     switch (v.step) {
     case PWZ_OFFER:
         if (full) {
-            pairwiz_head("YOUR CODE");
+            pairwiz_head(v.join ? "INVITE CODE" : "YOUR CODE");
             q = w; { unsigned i; for (i = 0; v.code[i] && i < 6u; i++) { *q++ = v.code[i]; if (i == 2u) *q++ = ' '; } } *q = 0;
             lcd_text2x(32, 14, w, g_ui_pal[UI_HI], g_ui_pal[UI_BG]);
             pairwiz_line(40, "On the other radio:", UI_WHT);
@@ -1472,9 +1481,13 @@ static void pairwiz_paint(int full)
         return;
     case PWZ_DONE:
         if (!full) return;
-        pairwiz_head("PAIRED");
-        q = w; { const char *t = "Paired with "; while (*t) *q++ = *t++; } pairwiz_who(q, &v);
+        pairwiz_head(v.join ? (v.role ? "JOINED" : "INVITED") : "PAIRED");
+        q = w; { const char *t = v.join ? (v.role ? "Joined " : "Added to the net: ") : "Paired with "; while (*t) *q++ = *t++; }
+        if (v.join && v.role) { const char *t = "the net of "; while (*t) *q++ = *t++; }
+        pairwiz_who(q, &v);
         pairwiz_line(20, w, UI_HI);
+        if (v.join) { q = w; { const char *t = "Member "; while (*t) *q++ = *t++; } q = ui_u32(q, v.idx); *q = 0;
+                      pairwiz_line(28, w, UI_DIM); }
         if (v.save_failed) {                     /* in use, but a reboot brings back the old key */
             pairwiz_line(36, "In use, but NOT saved.", UI_RED);
             pairwiz_line(46, "A restart brings back", UI_RED);

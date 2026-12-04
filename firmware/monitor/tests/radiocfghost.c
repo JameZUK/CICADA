@@ -61,6 +61,11 @@ static void prefs_show_line(void) { }
 static int  prefs_wipe(void) { return 1; }
 static int  chan_store_wipe(void) { return 1; }
 static int  bpc_store_wipe(void) { return 1; }   /* bandplan_chan.inc.c's; settingsstorehost proves it (t_plan_wipe) */
+/* net_ident.inc.c's (the net identity follows the stored key): nidhost runs the real ones over this same record */
+static void nid_key_stored(void) { }
+static void v3lease_idx_sync(void) { }   /* v3lease_store.inc.c's: g_my_idx for the key in use (nidhost runs the real rule) */
+static int  nid_wipe(void) { return 1; }
+static void nid_show(void) { }
 
 static const uint8_t SEED_A[32] = { 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7, 0xA8, 0xA9, 0xAA, 0xAB, 0xAC, 0xAD, 0xAE, 0xAF, 0xB0,
                                     0xB1, 0xB2, 0xB3, 0xB4, 0xB5, 0xB6, 0xB7, 0xB8, 0xB9, 0xBA, 0xBB, 0xBC, 0xBD, 0xBE, 0xBF, 0xC0 };

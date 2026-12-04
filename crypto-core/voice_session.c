@@ -1,6 +1,7 @@
-/* The v3 voice codec (voice_session.h): the TX that encrypts each AMBE sub-frame on its superframe's IV key and stamps
- * the IV nibble, and the RX that recovers the IV and phase from the air — PI anchor, blind 2-of-2 acquire, free-wheel,
- * boundary re-sync, parallel re-acquire — with the held call head, the nibble guard and burst-FH concealment.
+/* The v3 voice codec (voice_session.h): the TX that encrypts each AMBE sub-frame on its superframe's IV key (named for
+ * this radio as the sender) and stamps the IV nibble, and the RX that recovers the IV and phase from the air — PI anchor,
+ * blind 2-of-2 acquire, free-wheel, boundary re-sync, parallel re-acquire — with the held call head, the wait for the
+ * talker's DMR ID, the nibble guard and burst-FH concealment.
  *
  * Pure functions on caller-owned state: no I/O, no blocking, no locking. Each "fault injection (R-C3)" switch below
  * reintroduces one defect for a crypto-core test to catch. */
@@ -26,18 +27,21 @@ static void crypt49(const aesfh_session *s, uint32_t frame_index,
 
 /* v3 transmit — begin an advancing-IV over. IV_0 is the fresh per-PTT base (its own phase, no SFC).
  * Superframe 0 is keyed from IV_0 and its 18 nibbles carry IV_0; each wrap advances the IV, re-keys from it
- * (K_sf = HKDF(seed, slot, IV_sf)) and re-encodes. */
-void aesfh_voice_tx_start_v3(aesfh_voice_tx *tx, const uint8_t seed[32],
-                             uint64_t time_slot, uint32_t iv0)
+ * (K_sf = HKDF(seed, slot, IV_sf, sender)) and re-encodes. */
+int aesfh_voice_tx_start_v3(aesfh_voice_tx *tx, const uint8_t seed[32],
+                            uint64_t time_slot, uint32_t iv0, uint32_t sender_id)
 {
-    aesfh_session_init(&tx->ses, seed, time_slot, iv0);   /* K_sf for superframe 0, keyed from IV_0 */
+    /* K_sf for superframe 0. A refused sender wipes the session (derive.c): exhausted, so nothing is encrypted with it */
+    const int r = aesfh_session_init_v2(&tx->ses, seed, time_slot, iv0, sender_id);
     tx->seed   = seed;
     tx->nonce  = iv0;                    /* diag/interop echo; the live value is v3_iv */
     tx->slot   = time_slot;
+    tx->sender = sender_id;
     tx->sub    = 0;
     tx->v3_iv  = iv0;
-    tx->exhausted = 0;
+    tx->exhausted = (uint8_t)(r != 0);
     aesfh_iv_encode(iv0, tx->nib);       /* the 18 nibbles for superframe 0 */
+    return r;
 }
 
 /* Encrypt one sub-frame on the superframe's IV key (frame_index = sub) and stamp its IV nibble. At the
@@ -62,7 +66,7 @@ void aesfh_voice_tx_subframe(aesfh_voice_tx *tx, uint8_t sf[AESFH_SUBFRAME_BYTES
         if ((tx->v3_iv & 0xFFFu) == 0xFFFu) { tx->exhausted = 1; return; }
 #endif
         tx->v3_iv = aesfh_iv_advance(tx->v3_iv);
-        aesfh_session_init(&tx->ses, tx->seed, tx->slot, tx->v3_iv);
+        if (aesfh_session_init_v2(&tx->ses, tx->seed, tx->slot, tx->v3_iv, tx->sender) != 0) tx->exhausted = 1;
         aesfh_iv_encode(tx->v3_iv, tx->nib);
     }
 }
@@ -119,13 +123,68 @@ void aesfh_voice_rx_pi_anchor(aesfh_voice_rx *rx, uint32_t nonce)
  * FREE-WHEEL — advance the IV every superframe and re-key from it, so a locked session is never lost to
  * a noise burst. */
 
-/* re-key rx->ses to K_sf = HKDF(seed, v3_slot, iv) for this superframe's IV, if not already there. */
-static void v3_rekey(aesfh_voice_rx *rx, uint32_t iv)
+/* re-key rx->ses to K_sf = HKDF(seed, v3_slot, iv, sender) for this superframe's IV, if not already there. 0 = no key:
+ * the talker is not known yet, so nothing may be decrypted (the caller makes the sub-frame wait for it, or mutes it). */
+static int v3_rekey(aesfh_voice_rx *rx, uint32_t iv)
 {
-    if (rx->v3_have_key && rx->v3_key_iv == iv) return;
-    aesfh_session_init(&rx->ses, rx->seed, rx->v3_slot, iv);
+#ifndef AESFH_V3_FAULT_TALKER_GUESSED   /* fault injection (R-C3): an unknown talker is keyed as a guessed one */
+    const uint32_t snd = rx->sender;
+#else
+    const uint32_t snd = rx->sender ? rx->sender : 1u;
+#endif
+    if (!snd) return 0;
+    if (rx->v3_have_key && rx->v3_key_iv == iv) return 1;
+    if (aesfh_session_init_v2(&rx->ses, rx->seed, rx->v3_slot, iv, snd) != 0) { rx->v3_have_key = 0; return 0; }
     rx->v3_key_iv   = iv;
     rx->v3_have_key = 1;
+    return 1;
+}
+
+/* The sub-frame being fed is placed at (iv, sub) but there is no key: the talker is not known yet. With the ordered
+ * path (hold_head) it waits in the output queue (feed() queues it; aesfh_voice_rx_set_sender decrypts it); the in-place
+ * path has no queue and mutes it. */
+static aesfh_rx_state v3_keywait(aesfh_voice_rx *rx, uint32_t iv, uint8_t sub)
+{
+    if (rx->hold_head) {
+        rx->key_req = 1; rx->key_iv = iv; rx->key_st = (uint8_t)(AESFH_OQ_KEYWAIT | sub);
+        return AESFH_RX_HELD;
+    }
+    rx->talker_lost++; rx->sf_muted++;
+    return AESFH_RX_ACQUIRING;
+}
+
+/* The sub-frame being fed, at (iv, sub): decrypted in place (AESFH_RX_OK), or waiting for the talker. */
+static aesfh_rx_state v3_crypt_fed(aesfh_voice_rx *rx, uint32_t iv, uint8_t sub, uint8_t sf[AESFH_SUBFRAME_BYTES])
+{
+    if (!v3_rekey(rx, iv)) return v3_keywait(rx, iv, sub);
+    crypt49(&rx->ses, sub, sf);
+    rx->matched++;
+    return AESFH_RX_OK;
+}
+
+/* A held head entry (queue index `at`) whose phase is now known: decrypted in place, or left waiting for the talker. */
+static void v3_place(aesfh_voice_rx *rx, uint8_t at, uint32_t iv, uint8_t sub)
+{
+    if (v3_rekey(rx, iv)) {
+        crypt49(&rx->ses, sub, rx->oq[at]);
+        rx->oq_st[at] = 1; rx->held_recovered++; rx->matched++;
+        return;
+    }
+    rx->oq_st[at] = (uint8_t)(AESFH_OQ_KEYWAIT | AESFH_OQ_KW_HEAD | sub);
+    rx->oq_iv[at] = iv;
+}
+
+/* The wait for the talker is bounded like the head hold: once AESFH_V3_HOLD_MAX entries are queued from the oldest one
+ * still waiting, that one is released muted, in order, so the playout delay never exceeds the head hold's. */
+static void v3_keywait_bound(aesfh_voice_rx *rx)
+{
+    for (;;) {
+        uint8_t k = 0;
+        while (k < rx->oq_n && !(rx->oq_st[(rx->oq_head + k) % AESFH_V3_OQ_N] & AESFH_OQ_KEYWAIT)) k++;
+        if (k >= rx->oq_n || (uint8_t)(rx->oq_n - k) <= AESFH_V3_HOLD_MAX) return;
+        rx->oq_st[(rx->oq_head + k) % AESFH_V3_OQ_N] = 0;
+        rx->talker_lost++; rx->sf_muted++;
+    }
 }
 
 /* The IV was just adopted from the air: ask the firmware which slot the sender keyed in, BEFORE anything is
@@ -141,21 +200,61 @@ static void v3_slot_at_lock(aesfh_voice_rx *rx, uint32_t iv)
 #endif
 }
 
-/* The held entries are the LAST held_n of the output queue; this is the i-th of them. */
-static uint8_t *v3_held_at(aesfh_voice_rx *rx, uint8_t i, uint8_t **st)
+/* The held entries are the LAST held_n of the output queue; this is the queue index of the i-th of them. */
+static uint8_t v3_held_at(const aesfh_voice_rx *rx, uint8_t i)
 {
-    uint8_t at = (uint8_t)((rx->oq_head + rx->oq_n - rx->held_n + i) % AESFH_V3_OQ_N);
-    *st = &rx->oq_st[at];
-    return rx->oq[at];
+    return (uint8_t)((rx->oq_head + rx->oq_n - rx->held_n + i) % AESFH_V3_OQ_N);
 }
 
 /* The PI search ended without a phase: the held head is released MUTED, in order. */
 static void v3_release_held_muted(aesfh_voice_rx *rx)
 {
-    for (uint8_t i = 0; i < rx->held_n; i++) { uint8_t *st; (void)v3_held_at(rx, i, &st); *st = 0; }
+    for (uint8_t i = 0; i < rx->held_n; i++) rx->oq_st[v3_held_at(rx, i)] = 0;
     rx->held_dropped += rx->held_n;
     rx->sf_muted     += rx->held_n;
     rx->held_n = 0;
+}
+
+/* The talker (voice_session.h aesfh_voice_rx_set_sender). */
+int aesfh_voice_rx_set_sender(aesfh_voice_rx *rx, uint32_t sender_id)
+{
+    if (sender_id == 0u || sender_id > 0xFFFFFFu) return -1;
+    if (sender_id == rx->sender) return 0;
+    const int changed = rx->sender != 0u;
+    if (changed) {
+#ifdef AESFH_V3_FAULT_TALKER_KEPT        /* fault injection (R-C3): another talker is ignored, the first one is kept */
+        return 1;
+#endif
+        rx->talker_changes++;
+#ifndef AESFH_V3_FAULT_TALKER_KEEPS_KEY  /* fault injection (R-C3): the previous talker's cached key stays in use */
+        rx->v3_have_key = 0;
+#endif
+        v3_release_held_muted(rx);       /* held before its phase was known: whose it was cannot be told */
+#ifndef AESFH_V3_FAULT_TALKER_NO_VOID    /* fault injection (R-C3): what the previous talker's key decrypted still plays */
+        for (uint8_t k = 0; k < rx->oq_n; k++) {
+            uint8_t *st = &rx->oq_st[(rx->oq_head + k) % AESFH_V3_OQ_N];
+            if (*st == 1u || *st == (uint8_t)AESFH_RX_CONCEAL) { *st = 0; rx->talker_voided++; rx->sf_muted++; }
+        }
+#endif
+    }
+    rx->sender = sender_id;
+    /* everything placed while the talker was unknown is decrypted now, in place, in order */
+    for (uint8_t k = 0; k < rx->oq_n; k++) {
+        const uint8_t at = (uint8_t)((rx->oq_head + k) % AESFH_V3_OQ_N);
+        const uint8_t st = rx->oq_st[at];
+        if (!(st & AESFH_OQ_KEYWAIT)) continue;
+#ifndef AESFH_V3_FAULT_TALKER_LATE_MUTED /* fault injection (R-C3): what waited for the talker is released muted */
+        if (v3_rekey(rx, rx->oq_iv[at])) {
+            crypt49(&rx->ses, st & AESFH_OQ_KW_SUB, rx->oq[at]);
+            rx->oq_st[at] = (st & AESFH_OQ_KW_CONCEAL) ? (uint8_t)AESFH_RX_CONCEAL : 1u;
+            rx->matched++; rx->talker_held++;
+            if (st & AESFH_OQ_KW_HEAD) rx->held_recovered++;
+            continue;
+        }
+#endif
+        rx->oq_st[at] = 0; rx->talker_lost++; rx->sf_muted++;
+    }
+    return changed;
 }
 
 /* The call head is still unlocked: HOLD this sub-frame (or mute it). Holding covers the PI search AND the blind 2-of-2
@@ -173,7 +272,7 @@ static aesfh_rx_state v3_unlocked(aesfh_voice_rx *rx)
     if (rx->hold_head && !rx->have_session) {
 #endif
         if (rx->held_n >= AESFH_V3_HOLD_MAX) {          /* full: the oldest held goes out muted, in order */
-            uint8_t *st; (void)v3_held_at(rx, 0, &st); *st = 0;
+            rx->oq_st[v3_held_at(rx, 0)] = 0;
             rx->held_n--;
 #ifndef AESFH_V3_HOLD_SLIDE_KEEPS_BASE   /* fault injection (R-C3): the slide loses its base */
             rx->held_base++;
@@ -194,22 +293,21 @@ static aesfh_rx_state v3_unlocked(aesfh_voice_rx *rx)
 /* The blind 2-of-2 locked on candidate (civ, cat): that window completed sub 17 of superframe IV civ at
  * call index cat-1, so call index h sits rel = h - (cat-1-17) sub-frames into that superframe's stream — superframe
  * civ advanced rel/18 times, sub rel%18. Every held sub-frame at or after the candidate's superframe is placed and
- * decrypted; one before it (rel < 0) cannot be (the IV does not run backwards) and is released muted. */
+ * decrypted (or waits for the talker); one before it (rel < 0) cannot be (the IV does not run backwards) and is released
+ * muted. */
 static void v3_place_held_blind(aesfh_voice_rx *rx, uint32_t civ, uint32_t cat)
 {
     int32_t start = (int32_t)cat - 1 - (int32_t)(AESFH_SUBFRAMES - 1u);
     for (uint8_t i = 0; i < rx->held_n; i++) {
-        uint8_t *st; uint8_t *hf = v3_held_at(rx, i, &st);
+        const uint8_t at = v3_held_at(rx, i);
         int32_t rel = (int32_t)rx->held_base + (int32_t)i - start;
 #ifdef AESFH_V3_BLIND_PLACE_SKEW   /* fault injection (R-C3): held head placed one sub-frame off */
         rel++;
 #endif
-        if (rel < 0) { *st = 0; rx->held_dropped++; rx->sf_muted++; continue; }
+        if (rel < 0) { rx->oq_st[at] = 0; rx->held_dropped++; rx->sf_muted++; continue; }
         uint32_t iv = civ;
         for (int32_t z = 0; z < rel / (int32_t)AESFH_SUBFRAMES; z++) iv = aesfh_iv_advance(iv);
-        v3_rekey(rx, iv);
-        crypt49(&rx->ses, (unsigned)(rel % (int32_t)AESFH_SUBFRAMES), hf);
-        *st = 1; rx->held_recovered++; rx->matched++;
+        v3_place(rx, at, iv, (uint8_t)(rel % (int32_t)AESFH_SUBFRAMES));
     }
     rx->held_n = 0;
 }
@@ -409,13 +507,12 @@ static aesfh_rx_state v3_rx_subframe(aesfh_voice_rx *rx, uint8_t sf[AESFH_SUBFRA
                  * is one of the SCT's non-voice head records and is released muted. */
 #ifndef AESFH_V3_NO_HOLD_DECRYPT   /* fault injection (R-C3): the held head is released MUTED */
                 for (uint8_t i = 0; i < rx->held_n; i++) {
-                    uint8_t *st; uint8_t *hf = v3_held_at(rx, i, &st);
+                    const uint8_t at = v3_held_at(rx, i);
                     int32_t pi = (int32_t)pos - ((int32_t)(n - 1u) - ((int32_t)rx->held_base + (int32_t)i));
-                    if (pi >= 0) {
-                        v3_rekey(rx, pi < (int32_t)AESFH_SUBFRAMES ? rx->v3_pi_iv : aesfh_iv_advance(rx->v3_pi_iv));
-                        crypt49(&rx->ses, (unsigned)(pi % (int32_t)AESFH_SUBFRAMES), hf);
-                        *st = 1; rx->held_recovered++; rx->matched++;
-                    } else { *st = 0; rx->held_dropped++; rx->sf_muted++; }
+                    if (pi >= 0)
+                        v3_place(rx, at, pi < (int32_t)AESFH_SUBFRAMES ? rx->v3_pi_iv : aesfh_iv_advance(rx->v3_pi_iv),
+                                 (uint8_t)(pi % (int32_t)AESFH_SUBFRAMES));
+                    else { rx->oq_st[at] = 0; rx->held_dropped++; rx->sf_muted++; }
                 }
                 rx->held_n = 0;
 #else
@@ -464,8 +561,7 @@ static aesfh_rx_state v3_rx_subframe(aesfh_voice_rx *rx, uint8_t sf[AESFH_SUBFRA
             (void)hit; (void)v3_place_held_blind; v3_release_held_muted(rx);
 #endif
             rx->v3_iv  = cand;
-            v3_rekey(rx, cand);
-            crypt49(&rx->ses, AESFH_SUBFRAMES - 1, sf);        /* sub 17 of the completed superframe */
+            const aesfh_rx_state got = v3_crypt_fed(rx, cand, AESFH_SUBFRAMES - 1u, sf);   /* sub 17 of the completed superframe */
             rx->v3_locked = 1;
             rx->v3_cand_n = rx->v3_cand_head = 0;
             rx->v3_pend_valid = rx->v3_disagree = 0;
@@ -475,8 +571,7 @@ static aesfh_rx_state v3_rx_subframe(aesfh_voice_rx *rx, uint8_t sf[AESFH_SUBFRA
             if (rx->dbg_first_sync == 0xFFFFu) rx->dbg_first_sync = (uint16_t)rx->sf_total;
             rx->v3_iv  = aesfh_iv_advance(cand);               /* next feed = sub 0 of the next superframe */
             rx->v3_sub = 0;
-            rx->matched++;
-            return AESFH_RX_OK;
+            return got;
         }
         /* record this clean window in the candidate ring (circular, saturating). A false positive is
          * recorded harmlessly — its own advance never continues, and it can never advance-match a real
@@ -534,9 +629,7 @@ static aesfh_rx_state v3_rx_subframe(aesfh_voice_rx *rx, uint8_t sf[AESFH_SUBFRA
                  * correctly on the new IV, then set up sub 0 of the next superframe and clear the ring. */
                 rx->v3_iv = cand;
                 v3_slot_at_lock(rx, aesfh_iv_advance(cand));    /* a new over = a new key-down slot, maybe */
-                v3_rekey(rx, cand);
-                crypt49(&rx->ses, AESFH_SUBFRAMES - 1, sf);
-                rx->matched++;
+                const aesfh_rx_state got = v3_crypt_fed(rx, cand, AESFH_SUBFRAMES - 1u, sf);
                 rx->v3_iv = aesfh_iv_advance(cand);
                 rx->v3_sub = 0;
                 rx->v3_cand_n = rx->v3_cand_head = 0;
@@ -544,7 +637,7 @@ static aesfh_rx_state v3_rx_subframe(aesfh_voice_rx *rx, uint8_t sf[AESFH_SUBFRA
                 rx->v3_reacq++;
                 v3_nib_reset(rx);                               /* back on the air's stream */
                 rx->dbg_last_desync = (uint16_t)rx->sf_total;
-                return AESFH_RX_OK;
+                return got;
             }
             /* record this clean window for the pairing above (ring is idle while locked) */
             rx->v3_cand_iv[rx->v3_cand_head] = cand;
@@ -557,9 +650,13 @@ static aesfh_rx_state v3_rx_subframe(aesfh_voice_rx *rx, uint8_t sf[AESFH_SUBFRA
 
     const int nib_mute = v3_nib_guard(rx, recv_nib);  /* is the air still on our IV stream? (before the sub advances) */
     v3_conceal_check(rx, recv_nib);                   /* the burst-FH at-risk sub-frame */
-    v3_rekey(rx, rx->v3_iv);
-    crypt49(&rx->ses, rx->v3_sub, sf);
-    rx->matched++;
+    /* decrypted, but not on the air's stream: mute. No talker yet: wait for it (unless the guard mutes it anyway). */
+    aesfh_rx_state got;
+    if (v3_rekey(rx, rx->v3_iv)) {
+        crypt49(&rx->ses, rx->v3_sub, sf);
+        rx->matched++;
+        got = nib_mute ? AESFH_RX_ACQUIRING : AESFH_RX_OK;
+    } else got = nib_mute ? AESFH_RX_ACQUIRING : v3_keywait(rx, rx->v3_iv, rx->v3_sub);
 
     if (++rx->v3_sub >= AESFH_SUBFRAMES) {
         /* superframe complete: the trailing window carried THIS superframe's IV (== v3_iv if aligned). */
@@ -591,7 +688,7 @@ static aesfh_rx_state v3_rx_subframe(aesfh_voice_rx *rx, uint8_t sf[AESFH_SUBFRA
             rx->v3_sub = 0;
         }
     }
-    return nib_mute ? AESFH_RX_ACQUIRING : AESFH_RX_OK;   /* decrypted, but not on the air's stream: mute */
+    return got;
 }
 
 
@@ -609,8 +706,8 @@ void aesfh_voice_tx_frame(aesfh_voice_tx *tx, uint8_t *buf, int len)
         aesfh_voice_tx_subframe(tx, buf + f * AESFH_SUBFRAME_BYTES);
 }
 
-/* ordered output queue */
-static void oq_push(aesfh_voice_rx *rx, const uint8_t sf[AESFH_SUBFRAME_BYTES], uint8_t st)
+/* ordered output queue. Returns the entry's index. */
+static uint8_t oq_push(aesfh_voice_rx *rx, const uint8_t sf[AESFH_SUBFRAME_BYTES], uint8_t st)
 {
     if (rx->oq_n >= AESFH_V3_OQ_N) {                       /* full: drop the OLDEST (sized so it is never reached) */
         rx->oq_head = (uint8_t)((rx->oq_head + 1u) % AESFH_V3_OQ_N); rx->oq_n--; rx->oq_overflow++;
@@ -619,6 +716,7 @@ static void oq_push(aesfh_voice_rx *rx, const uint8_t sf[AESFH_SUBFRAME_BYTES], 
     memcpy(rx->oq[at], sf, AESFH_SUBFRAME_BYTES);
     rx->oq_st[at] = st;
     rx->oq_n++;
+    return at;
 }
 
 int aesfh_voice_rx_feed(aesfh_voice_rx *rx, const uint8_t *buf, int len)
@@ -628,16 +726,28 @@ int aesfh_voice_rx_feed(aesfh_voice_rx *rx, const uint8_t *buf, int len)
         uint8_t sf[AESFH_SUBFRAME_BYTES];
         memcpy(sf, buf + f * AESFH_SUBFRAME_BYTES, AESFH_SUBFRAME_BYTES);
         aesfh_rx_state st = aesfh_voice_rx_subframe(rx, sf);
-        if (rx->hold_req) { rx->hold_req = 0; oq_push(rx, sf, 2); continue; }   /* held: pending, decrypted later */
-        if (rx->conceal_req) { rx->conceal_req = 0; if (st == AESFH_RX_OK) { oq_push(rx, sf, AESFH_RX_CONCEAL); q++; continue; } }
-        oq_push(rx, sf, (uint8_t)(st == AESFH_RX_OK)); q++;
+        if (rx->hold_req) { rx->hold_req = 0; (void)oq_push(rx, sf, 2); continue; }   /* held: pending, decrypted later */
+        if (rx->key_req) {                                 /* placed, waiting for the talker: decrypted at set_sender */
+            uint8_t ks = rx->key_st;
+            if (rx->conceal_req) { rx->conceal_req = 0; ks |= AESFH_OQ_KW_CONCEAL; }
+            rx->key_req = 0;
+            rx->oq_iv[oq_push(rx, sf, ks)] = rx->key_iv;
+            v3_keywait_bound(rx);
+            continue;
+        }
+        if (rx->conceal_req) { rx->conceal_req = 0; if (st == AESFH_RX_OK) { (void)oq_push(rx, sf, AESFH_RX_CONCEAL); q++; v3_keywait_bound(rx); continue; } }
+        (void)oq_push(rx, sf, (uint8_t)(st == AESFH_RX_OK)); q++;
+        v3_keywait_bound(rx);
     }
     return q;
 }
 
+/* pending: held for its phase (2), or waiting for the talker */
+static int oq_pending(uint8_t st) { return st == 2u || (st & AESFH_OQ_KEYWAIT); }
+
 int aesfh_voice_rx_pop(aesfh_voice_rx *rx, uint8_t out[AESFH_SUBFRAME_BYTES])
 {
-    if (!rx->oq_n || rx->oq_st[rx->oq_head] == 2) return -1;    /* empty, or the head is still held */
+    if (!rx->oq_n || oq_pending(rx->oq_st[rx->oq_head])) return -1;   /* empty, or the head is still pending */
     memcpy(out, rx->oq[rx->oq_head], AESFH_SUBFRAME_BYTES);
     int ok = rx->oq_st[rx->oq_head];
     rx->oq_head = (uint8_t)((rx->oq_head + 1u) % AESFH_V3_OQ_N);
@@ -648,6 +758,11 @@ int aesfh_voice_rx_pop(aesfh_voice_rx *rx, uint8_t out[AESFH_SUBFRAME_BYTES])
 void aesfh_voice_rx_drop_queue(aesfh_voice_rx *rx)
 {
     v3_release_held_muted(rx);
+    for (uint8_t k = 0; k < rx->oq_n; k++) {               /* the call ended before its talker was named */
+        uint8_t *st = &rx->oq_st[(rx->oq_head + k) % AESFH_V3_OQ_N];
+        if (*st & AESFH_OQ_KEYWAIT) { *st = 0; rx->talker_lost++; rx->sf_muted++; }
+    }
+    rx->key_req = 0;
 #ifndef AESFH_V3_FAULT_DROP_KEEPS_QUEUE           /* fault injection (R-C3): the queue survives the call */
     rx->oq_head = 0; rx->oq_n = 0;
 #endif
@@ -665,7 +780,7 @@ int aesfh_voice_rx_queued(const aesfh_voice_rx *rx)
     return rx->oq_n - rx->held_n;
 #else
     int n = 0;
-    while (n < rx->oq_n && rx->oq_st[(rx->oq_head + n) % AESFH_V3_OQ_N] != 2) n++;
+    while (n < rx->oq_n && !oq_pending(rx->oq_st[(rx->oq_head + n) % AESFH_V3_OQ_N])) n++;
     return n;
 #endif
 }

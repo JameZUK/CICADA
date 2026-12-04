@@ -95,22 +95,26 @@ static void cmd_help(void)
     puts_("  plan show|add <base_kHz> <step_Hz> <count>|on|off|del <i>|clear|save\n");
     puts_("       the FH band plan: up to 8 ranges, persisted\n");
     puts_("  plan master|force|grant <id>  who may edit the plan (one master)\n");
-    puts_("  plan advert|push     share the plan over the paired link (TRANSMITS)\n");
+    puts_("  plan net [send]      the net's members (index, DMR ID), the next index; send = to the net (TRANSMITS)\n");
+    puts_("  plan advert          announce the plan's version to the net (TRANSMITS)\n");
+    puts_("  plan push            send the plan to the net: advert + chunks, as Send to Net (TRANSMITS)\n");
     puts_("  chan [<n>|list|new|del <n>|name <text>]  memory channels 1..64 (DECIMAL, as on screen)\n");
     puts_("  chan tone tx|rx <off|67.0|D023N|D023I> | chan sq carrier|ctc  FM sub-audio / squelch mode\n");
     puts_("  chan txf <kHz>       the channel's FM Tx Freq (repeater split)\n");
     puts_("  chan get <n> | chan set k=v ..  a channel as DECIMAL key=value (set = the channel in use; then cfg save)\n");
     puts_("  chan burst off|1|2|3|6  Burst FH: encrypted calls hop every N bursts\n");
     puts_("                       (knob steps CW/CCW; the selection persists: settled, or at `cfg save`)\n");   /* stored on the NAND */
-    puts_("  voice keyup [nonce]|rng [n]|health [n]|enc on|off  voice session + encryption\n");
-    puts_("  pair pw a|b <phrase>|fin <hex>|pub|x <hex>  establish the shared root seed (SPAKE2)\n");
+    puts_("  voice keyup [nonce]|kcv <slot> [iv0] [sender]|rng [n]|health [n]|enc on|off  voice session + encryption (kcv: voice key check value)\n");
+    puts_("  pair pw a|b <phrase>|fin <hex>  establish the shared root seed (SPAKE2)\n");
     puts_("  pair confirm|reject   answer the SAS: confirm saves the new key + plan, reject restores the old\n");
     puts_("  pair auto|join <code>|cancel  over-the-air pairing (KEYS THE PA; takes the radio over, then gives it back)\n");
+    puts_("  pair invite          the net's master brings another radio into its net (KEYS THE PA; `plan net` = members)\n");
     puts_("  pair chan [kHz]       the pairing channel (DECIMAL, default 440000; the same on both)\n");
       puts_("  ctl [send <paylen>]  control messages over DMR data; send KEYS THE PA\n");
       puts_("  ctl ping [show]      Radio Check (paired radios answer); KEYS THE PA\n");
       puts_("  ctl echo [go|replay [idx]|replies on|off|default]  range test: paired radios play your last over back; go/replay KEY THE PA\n");
     puts_("  cfg save|wipe|show      settings on the NAND store (seed sealed)\n");
+    puts_("  cfg idx [<n>]           the net index; <n> (decimal) grants one, unique per radio\n");
     puts_("  txpwr [auto|fixed <l>|check]  Auto Power state / mode; check KEYS THE PA\n");
     /* `call` has one help line, above: it takes `call to <idx>`; bare `call <idx>` is not parsed. */
     puts_("  hw status|dump|mode|rx|tx|dmr|vol|mute|gain|mic|set   codec+baseband engine\n");
@@ -165,7 +169,11 @@ static void cmd_help(void)
 #define BUILD_VER_SHOWN (BUILD_FAULTS[0] ? BUILD_VER " FAULT" : BUILD_VER)
 static void cmd_id(void)
 {
-    puts_("build "); puts_(BUILD_VER); puts_(" ("); puts_(BUILD_DATE);
+    /* The stamp prints through a pointer, so it stays plain bytes in the image: the console-text compressor
+     * (tools/ztext.py) rewrites only literal arguments, and a stamp in its table would change the table on every commit
+     * and every minute, so no build could reuse it. The About page and boot screen hold the same plain strings. */
+    const char *ver = BUILD_VER, *date = BUILD_DATE;
+    puts_("build "); puts_(ver); puts_(" ("); puts_(date);
     puts_(")   <- flashed image; VERIFY this matches after every dfu install\n");
     if(BUILD_FAULTS[0]){ puts_("FAULT BUILD (an R-C3 A/B arm, NOT a release): "); puts_(BUILD_FAULTS); putc_('\n'); }
     puts_("IDCODE "); puthex32(REG(0xE0042000u));

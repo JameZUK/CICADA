@@ -7,7 +7,7 @@ gates freshness on every build. The source of truth is each file's docstring.
 In practice that means: give it a docstring whose first line says what it is for. The
 manifest then writes itself, and the gate refuses a tool that has none.
 
-## Build gates (93)
+## Build gates (94)
 
 | file | purpose |
 |---|---|
@@ -104,8 +104,9 @@ manifest then writes itself, and the gate refuses a tool that has none.
 | `check_vocoder_tone.py` | check_vocoder_tone — gate our VOCODER_TONE (0x08) descriptor against the D878 stock builder. |
 | `check_wait_budgets.py` | check_wait_budgets.py — a BLOCKING WAIT MUST NOT DEFEAT THE WATCHDOG, AND MUST BE BOUNDED. |
 | `check_wdt_raw.py` | check_wdt_raw — nothing may reload the watchdog by hand except the wdt_* helpers and the tick. |
+| `check_ztext.py` | check_ztext — prove the compressed console text prints exactly what the source literals say, call by call. |
 
-## Bench recipes (75)
+## Bench recipes (77)
 
 | file | purpose |
 |---|---|
@@ -137,6 +138,8 @@ manifest then writes itself, and the gate refuses a tool that has none.
 | `hopidle.py` | hopidle — is IDLE FH HOPPING what makes retunes fail to lock (E-0303)? Intervention test, non-keying. |
 | `hrfsens.py` | hrfsens — compare the two radios' RECEIVERS against ONE common source: the HackRF replaying a real DMR call. |
 | `ivlease.py` | ivlease — prove the v3 over counter never re-issues an IV_0 across a REBOOT. |
+| `joinota.py` | joinota — a radio JOINS an existing net over the air: the net's master invites, the joiner takes the net's key and the next member index. |
+| `ksprobe.py` | ksprobe — prove on the radios that two members with equal (key slot, IV_0) are keyed apart by their sender DMR ID. |
 | `lcwire.py` | lcwire — capture the HPI WIRE across a key-down and show the 0x43 LC bursts byte-for-byte. |
 | `montx.py` | montx — capture OUR key-down in the same record format as stock's, for a like-for-like diff. |
 | `nandbackup.py` | nandbackup — READ-ONLY whole-chip backup of a radio's SPI-NAND (codeplug, settings, identity, factory cal), verified twice. |
@@ -185,7 +188,7 @@ manifest then writes itself, and the gate refuses a tool that has none.
 | `wdgrx.py` | wdgrx — is the PLL WATCHDOG re-calibrating the VCO out from under the receiver? |
 | `wdtproof.py` | wdtproof — PROVE THE INDEPENDENT WATCHDOG ACTUALLY BITES. |
 
-## Tools (77)
+## Tools (78)
 
 | file | purpose |
 |---|---|
@@ -266,4 +269,5 @@ manifest then writes itself, and the gate refuses a tool that has none.
 | `vlc_rate.py` | vlc_rate.py — measure the Voice LC Header PASS RATE, with enough n to mean something. |
 | `wirehost_check.py` | wirehost_check.py — Tier 2 gate: run the host SCT wire harness and assert two things. |
 | `wiretype_census.py` | wiretype_census.py — what wire TYPE does stock actually send each SCT field with, per the captures. |
+| `ztext.py` | ztext — compress the console text the firmware prints through puts_(), at build time, with byte-identical output. |
 

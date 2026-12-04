@@ -36,6 +36,10 @@ onto it.
           and the menu's Hop Plan page (plan_menu.inc.c) both call. The page reaches the store only through
           plan_save_bumped() — never bandplan_save() itself — so a menu edit bumps the version exactly as a `plan save`
           does, and a peer with the same version and different ranges cannot exist.
+  RULE 8  ONE PLAN SEND: the console's `plan push` (cmd_plan) and the Hop Plan page's Send to Net (PLAN_MENU_NET_SEND)
+          both REQUEST the send through bpw_net_request(), and bpw_service keys it: the advert, then the chunks. cmd_plan
+          calls no bpw_push / bpw_push_to of its own. A peer takes chunks only for a version an advert announced, so the
+          console's bare push (2026-12-03) was heard whole by two members and applied by none, while the page converged.
 
 Prove it: `python3 check_ui_console_parity.py --selftest` (gateproof: each rule's fault must be caught).
 """
@@ -280,6 +284,21 @@ def main():
         bad.append("plan_menu.inc.c calls bandplan_save() directly (%s): the page saves only through plan_save_bumped(), "
                    "or a menu edit is stored under the version the net already has" % pm_saves)
 
+    # RULE 8 -- one plan send: `plan push` and the page's Send to Net are the same request, keyed by bpw_service
+    if "cmd_plan" not in {fn for _, fn in call_sites(units, "bpw_net_request")}:
+        bad.append("cmd_plan does not call bpw_net_request(): the console's `plan push` must be the Hop Plan page's Send to "
+                   "Net (R-U1) -- the advert, then the chunks, keyed by bpw_service")
+    own = [s_ for fn_ in ("bpw_push", "bpw_push_to") for s_ in call_sites(units, fn_) if s_[1] == "cmd_plan"]
+    if own:
+        bad.append("cmd_plan sends plan chunks itself (%s): with no advert ahead of them every peer drops them "
+                   "(ver != g_bpw_ver), and they key outside bpw_service's bracket" % own)
+    pm = strip_comments(open(fwsrc.path("plan_menu.inc.c"), encoding="utf-8").read())
+    if not re.search(r"#define\s+PLAN_MENU_NET_SEND\(\)\s+bpw_net_request\(\)\s*$", pm, re.M):
+        bad.append("plan_menu.inc.c: PLAN_MENU_NET_SEND() is not bpw_net_request() -- the page's Send to Net must be the "
+                   "request `plan push` makes")
+    if not {fn for _, fn in call_sites(["plan_menu.inc.c"], "PLAN_MENU_NET_SEND")} >= {"plan_menu_apply"}:
+        bad.append("plan_menu_apply() no longer sends through PLAN_MENU_NET_SEND()")
+
     if bad:
         print("check_ui_console_parity FAILED:")
         for b in bad: print("   " + b)
@@ -291,7 +310,7 @@ def main():
     print("UI/console TX parity: every DMR voice over is keyed by %s() (RULE 4); the button keys every mode "
           "through radio_over() and the FM over has one body (RULE 5); every mode switch is hw_set_mode() (RULE 6)" % TX_OVER_FN)
     print("UI/console plan parity: bp_ed_* only inside plan_edit(); `plan` and the Hop Plan page share plan_edit() and "
-          "plan_save_bumped() (RULE 7)")
+          "plan_save_bumped() (RULE 7); `plan push` and Send to Net are one request, bpw_net_request() (RULE 8)")
     return 0
 
 
@@ -326,6 +345,10 @@ def selftest():
         ("RULE 7: the console keeps its own copy of the add", "bandplan_store.inc.c",
          "        int e = plan_edit(PLAN_ED_ADD, 0u, &r);",
          "        int e = bp_ed_add(&g_bp, &r);"),
+        ("RULE 8: the console sends the chunks itself again (no advert)", "bandplan_store.inc.c",
+         "        if(!bpw_net_request()){", "        if(!bpw_push()){"),
+        ("RULE 8: the page's Send to Net keys its own pair", "plan_menu.inc.c",
+         "#define PLAN_MENU_NET_SEND() bpw_net_request()", "#define PLAN_MENU_NET_SEND() (bpw_advert() && bpw_push())"),
         ("RULE 6: `ptt arm` open-codes the mode switch again", "main.c",
          "                int r = hw_set_mode(g_pttp_mode);",
          "                mon_set_mode(g_pttp_mode); int r = radio_mode_entry(g_pttp_mode);"),

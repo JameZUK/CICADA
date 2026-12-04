@@ -3,11 +3,13 @@
 # Gates whose reference is not distributed (the stock firmware image, stock captures) print
 # "SKIPPED — needs the stock image (not distributed)" here and pass; they run in the maintainer's tree.
 #
-# It runs in an Arch Linux container, not on the runner image itself, because the firmware needs arm-none-eabi-gcc 16
-# or newer: the image fills 99.6 % of flash and GCC 14 (what Debian and Ubuntu ship) overflows it by 212 bytes. The
-# release was built and bench-tested with GCC 16.2, which is what this container installs. The package list is
+# It runs in an Arch Linux container, not on the runner image itself, because the firmware build requires
+# arm-none-eabi-gcc 16 or newer (Debian and Ubuntu ship 14): the release was built and bench-tested with GCC 16.2,
+# which is what this container installs. The package list is
 # complete for a bare image: zstd for the settings-store corpus, git for the history the build stamp and the README
-# freshness gate read.
+# freshness gate read, diffutils for cmp (the image has none: until 2026-12-04 every run printed ~300 "cmp: command not
+# found", one check failed on two identical images and the "mutant applied" guards never ran). The build's
+# hostcmdcheck now refuses to start without a command it calls.
 name: build
 
 on:
@@ -26,7 +28,7 @@ jobs:
       - name: Install the toolchain
         run: |
           pacman -Syu --noconfirm --needed make gcc git arm-none-eabi-gcc arm-none-eabi-binutils arm-none-eabi-newlib \
-            python python-numpy python-pillow zstd
+            python python-numpy python-pillow zstd diffutils
           arm-none-eabi-gcc --version | head -1
 
       - uses: actions/checkout@v4

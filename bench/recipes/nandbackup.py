@@ -44,7 +44,9 @@ region (the region is what the radio's `nv` says: first= n=, DECIMAL) and each c
 a mismatch is re-read up to TRIES times and counts only if every read disagrees. The region's own blocks are read and
 reported (same as the image / changed), never failed: the store writes there by design.
 The recipe itself never writes the NAND. `arm=1` writes one INTERNAL flash page (the arm record, NVK_ADDR) on the radio.
-Nothing is keyed.
+After a successful arm, a radio whose store refused writes before it (`nv store` unarmed=N: a first boot's channel list,
+its saved config — the radio retries none of them) is rebooted once, and the store must then show no refused write
+(nandlib.finish_setup, #113). Nothing is keyed.
 Args: who=tx|rx (one radio per run)  chunk=40 (hex blocks per call)  blocks=<hex> (stop after this many blocks — a timing
       probe; default the whole chip)  first=0 (hex first block)  arm=1  verify=1  image=<path>
 """
@@ -121,11 +123,27 @@ def run(ctx, args):
 
 
 def _arm(ctx, radio, sid, img):
-    """nandlib.arm (the wrong fingerprint first, then the right one) and its run record."""
+    """nandlib.arm (the wrong fingerprint first, then the right one) and its run record; then nandlib.finish_setup (#113):
+    a radio that had writes refused before the arm is rebooted once so its first-boot setup saves, and checked after."""
     rc, rec = L.arm(radio, img, ctx.log, sid)
     if rec is not None:
         ctx.record(rx_required=False, action="nandarm", relayed=1, **rec)
+    if rc == 0:
+        rc, _radio = L.finish_setup(radio, lambda: radio if _reboot_radio(ctx, sid) else None, ctx.log, sid,
+                                    rec.get("unarmed"))
     return rc
+
+
+def _reboot_radio(ctx, sid):
+    """The bench's one reboot (_common.reboot: waits for the radio back on USB, puts it back on the bench channel). True =
+    it came back. (The selftest replaces this with the simulated radio's `reset`.)"""
+    import _common as C
+    try:
+        C.reboot(sid, ctx)
+        return True
+    except Exception as e:
+        ctx.log("  reboot %s: %s" % (sid, e))
+        return False
 
 
 def _selftest():
@@ -143,12 +161,17 @@ def _selftest():
         def record(self, **kw): self.recs.append(kw)
 
     def run_on(sim, args, d):
+        global _reboot_radio
         sys.modules["benchctl"] = types.SimpleNamespace(mon=lambda sid, c, read_secs=12, idle_gap=None: sim.cmd(c, read_secs, idle_gap))
         sys.modules["benchlib"] = types.SimpleNamespace(tx_id=lambda: sim.tag, rx_id=lambda: "e5f6a7b8")
+        keep_reboot = _reboot_radio
+        # the simulated reset; a radio that ignores it did not reboot (as _common.reboot's uptime check would find)
+        _reboot_radio = lambda ctx, sid: (sim.cmd("reset"), not sim.faults.get("reset_ignored"))[1]
         ctx = Ctx(d)
         try:
             return run(ctx, args), ctx
         finally:
+            _reboot_radio = keep_reboot
             for k in ("benchctl", "benchlib"):
                 sys.modules.pop(k, None)
 
@@ -166,9 +189,19 @@ def _selftest():
                 bad.append("backup arm=1: the image is not the chip, or the manifest is not complete")
             if not any(l.startswith("nandbackup tx (%s): NAND 98/c2 = 1024 blocks (128 MB)" % sim.tag) for l in ctx.logs):
                 bad.append("the opening log line changed")
-            rc, ctx = run_on(L.SimRadio(), {"who": "tx", "arm": "1", "image": img}, td)
-            if rc or [r["action"] for r in ctx.recs] != ["nandarm"]:
-                bad.append("arm=1 image=: rc=%s records=%s" % (rc, ctx.recs))
+            sim = L.SimRadio()
+            rc, ctx = run_on(sim, {"who": "tx", "arm": "1", "image": img}, td)
+            if rc or [r["action"] for r in ctx.recs] != ["nandarm"] or sim.epoch != 0:
+                bad.append("arm=1 image=: rc=%s records=%s epoch=%d (no write was refused: no reboot)" % (rc, ctx.recs, sim.epoch))
+            sim = L.SimRadio(faults={"pre_arm_writes": 12})          # #113: the store refused the first boot's writes
+            rc, ctx = run_on(sim, {"who": "tx", "arm": "1", "image": img}, td)
+            if rc or sim.epoch != 1 or sim.unarmed or ctx.recs[-1].get("unarmed") != 12 or not any("setup saved" in l for l in ctx.logs):
+                bad.append("arm=1 after refused writes: rc=%s epoch=%d record=%s (#113)" % (rc, sim.epoch, ctx.recs[-1:]))
+            for flt, what in (({"pre_arm_writes": 12, "store_refuses": 3}, "a store still refusing after the reboot"),
+                              ({"pre_arm_writes": 12, "reset_ignored": 1}, "a reboot that did not happen")):
+                rc, ctx = run_on(L.SimRadio(faults=flt), {"who": "tx", "arm": "1", "image": img}, td)
+                if rc == 0:
+                    bad.append("NOT caught (#113): %s" % what)
             sim = L.SimRadio(); sim.chip[1022 * L.BLOCK] = 0x00     # the store wrote: verify still passes
             rc, ctx = run_on(sim, {"who": "tx", "verify": "1", "image": img, "chunk": "100"}, td)
             if rc or ctx.recs[-1]["action"] != "nandverify" or ctx.recs[-1]["checked"] != 1020:
@@ -184,7 +217,7 @@ def _selftest():
                     bad.append("NOT refused: %s (rc=%s)" % (name, rc))
     finally:
         shutil.which = which
-    print("nandbackup selftest:", "PASSED (backup + arm + verify on a simulated radio through run(); 4 refusals)"
+    print("nandbackup selftest:", "PASSED (backup + arm + verify on a simulated radio through run(); 4 refusals; #113 reboot after refused writes + 2 faults)"
           if not bad else "FAILED %s" % bad)
     return 1 if bad else 0
 

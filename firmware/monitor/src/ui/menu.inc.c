@@ -176,6 +176,7 @@ enum { ACT_NONE = 0, ACT_SAVE = ACT_BASE, ACT_PAIR_START,
        ACT_PLAN_PUSH,       /* Hop Plan: send the plan to the paired radios (`plan push`) — keys the PA, confirm */
        ACT_RC_SILENT,       /* the Radio Check screen's `#`: the silent check (a power-ramped ping) — keys the PA */
        ACT_RC_STOP,         /* the Radio Check screen's Stop: give up the test in progress — keys nothing */
+       ACT_PAIR_INVITE,     /* the wizard's "Invite to my net" (the master only): `pair invite` — the offer beacon keys */
        ACT__END };
 
 /* MI_INFO rows that show a live value. Same disjoint-range trick as ACT_BASE directly above, for the same reason:

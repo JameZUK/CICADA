@@ -94,6 +94,9 @@ static int16_t  rssi_raw_rel(uint16_t raw) { (void)raw; return 40; }   /* dB abo
 /* the roster (phonebook.inc.c): how many radios are present, and their names */
 static aesfh_pb_t g_pb; static int g_pb_ready = 0; static unsigned g_present = 1u;
 static unsigned pb_present(void) { return g_present; }
+/* one past the highest index in the roster (phonebook.inc.c's, over the same g_pb) */
+static uint32_t pb_idx_end(void)
+{ uint32_t e = 0u; if (g_pb_ready) for (uint16_t i = 0; i < g_pb.n; i++) if ((uint32_t)g_pb.e[i].idx + 1u > e) e = g_pb.e[i].idx + 1u; return e; }
 /* how strongly we hear the net (phonebook.inc.c pb_heard_rel), stubbed with state: in the window by default */
 static int16_t  g_heard = 50;
 static int16_t  pb_heard_rel(void) { return g_heard; }
@@ -112,6 +115,10 @@ static int      rtc_plausible(void) { return !g_clock_bad; }
 static int      g_skew_recent;        /* an authentic out-of-window message arrived recently */
 static uint32_t g_skew_asked_ms;      /* the window Auto asked about (must be AP_SKEW_HOLD_MS) */
 static int      ctlm_clock_skew_recent(uint32_t ms) { g_skew_asked_ms = ms; return g_skew_recent; }
+/* the clock's hour (phonebook.inc.c pb_hour_now: aesfh_pb_hour(rtc_read()) when the clock is plausible, else 0), stubbed
+ * with state: the hour arithmetic is crypto-core's (test_control pbhour/pbexpect), the stamp + store settingsstorehost's */
+static uint16_t g_hour_now = 8000u;
+static uint16_t pb_hour_now(void) { return g_hour_now; }
 #include "radiocheck.h"
 #ifndef PW_SRC
 #define PW_SRC "ping_wire.inc.c"
@@ -208,7 +215,7 @@ static void reset(void)
 {
     memset(g_xch, 0, sizeof g_xch); memset(g_xch_st, 0, sizeof g_xch_st);
     memset((void *)g_xch_req_pend, 0, sizeof g_xch_req_pend);
-    g_tx = 0; g_busy = 0; g_keyfail = 0; g_ts_txfail = 0; g_depth = 0; g_unbracketed = 0; g_seed = 1; g_present = 1u;
+    g_tx = 0; g_busy = 0; g_keyfail = 0; g_ts_txfail = 0; g_depth = 0; g_unbracketed = 0; g_seed = 1; g_present = 1u; g_hour_now = 8000u;
     g_png_state = PNG_ST_NEVER; g_png_nrep = 0;
     g_ap_on = 0; g_png_auto = 0; g_tx_pl = PWR_LOW; g_pttp_pl = 0xFFu; g_heard = 50;
     g_ts_awaiting = 0; g_ts_last_valid = 0; g_ts_reqs = g_ts_retries = g_ts_noreply = g_ts_resps = g_ts_served = 0; g_ts_giveups = 0;
@@ -248,7 +255,16 @@ static void t_ping_ramp_and_answer(void)
     pn = aesfh_pong(pong, g_hseed, 2u, 77u, 0u, n1, -70, 1u);
     CK(png_rx_ctl(AESFH_CT_PONG, 2u, pong, (unsigned)pn) == 1 && g_png_nrep == 1, "the PONG is credited");
     run_for(100u);
-    CK(g_png_state == PNG_ST_DONE, "★ all heard closes AT ONCE, not at the step deadline (state %u)", g_png_state);
+    /* #115 (operator 2026-12-02 "Present count, wait to last turn"): every PRESENT radio answered -> no further step,
+     * but the check stays open to the end of the step's window, where a member not heard yet answers in its turn */
+    CK(g_png_state == PNG_ST_WAITING && g_tx == 2,
+       "★ #115 all present heard: no further step, but still listening to the window's end (state %u, tx=%u)", g_png_state, g_tx);
+    { uint32_t late0 = g_png_late;                                 /* a since-boot counter: compare its change */
+      pn = aesfh_pong(pong, g_hseed, 3u, 79u, 0u, n1, -72, 1u);    /* a member the roster has not heard (idx 3) */
+      CK(png_rx_ctl(AESFH_CT_PONG, 3u, pong, (unsigned)pn) == 1 && g_png_nrep == 2 && g_png_late == late0,
+         "★ #115 a member not yet heard is credited in its turn, not counted late (nrep=%u late +%u)", g_png_nrep, g_png_late - late0); }
+    run_for(PNG_STEP_MS);
+    CK(g_png_state == PNG_ST_DONE, "★ #115 closed at the step window's end (state %u)", g_png_state);
     run_for(30000u);
     CK(g_png_state == PNG_ST_DONE, "★ all heard -> DONE (state %u)", g_png_state);
     CK(g_tx == 2, "★ and the ramp STOPS — no High/Turbo PING (tx=%u)", g_tx);
@@ -1446,8 +1462,197 @@ static void t_echo_ask(void)
     CK(g_echo_nrow == 0u && g_echo_late == 1u, "a report after the close is counted late");
 }
 
+/* ── A two-radio net puts the same bytes on the air as it did before the N-radio control plane ──────────────────────────
+ * Two radios, net indices 0 and 1 (in a net of two the index is the v3 role, nidhost). Each in turn runs a Radio Check
+ * (its PING, the other's PONG), asks the time (its TIMEREQ, the master's TIMERESP) and asks for a range test (its ECHO_REQ,
+ * the other's two ECHO_RPT copies). Every message aired is hashed in order — counters, nonces, clock fields, pseudonyms
+ * and tags. The digest was recorded on the two-radio control plane: anything that changes what a net of two puts on the
+ * air (its index, its counters, the replies' timing — the TIMERESP carries the responder's clock at its key) moves it. */
+#include "sha256.h"
+static const uint8_t TWO_RADIO_WIRE_SHA[32] = {
+    0x29, 0x49, 0xe7, 0x8c, 0x58, 0x1d, 0x04, 0x9f, 0xf8, 0xb2, 0x94, 0x1e, 0x36, 0x5a, 0x29, 0xfe,
+    0x17, 0xe3, 0xe9, 0x13, 0xa9, 0xbb, 0x0e, 0x58, 0x51, 0x0a, 0xf5, 0xcc, 0x0d, 0xb5, 0x30, 0x01 };
+static void wire_hash(sha256_ctx *h, unsigned *nmsg)
+{ for (unsigned i = 0; i < g_tx && i < 16u; i++) { sha256_update(h, g_air_msg[i], g_air_len[i]); (*nmsg)++; } }
+static void wire_reset(uint32_t salt)
+{ reset(); g_seq = 3000u + salt; g_nonce = 0x5150u + salt; k_ticks = 300000u; g_rtc_ms = 7000000u; g_boot_ms = 777u; g_menu_ms = 0u; }
+static void t_two_radio_wire(void)
+{
+    sha256_ctx h; uint8_t d[32]; unsigned nmsg = 0;
+    sha256_init(&h);
+    for (unsigned a = 0; a < 2u; a++) {
+        const uint16_t asker = (uint16_t)a, peer = (uint16_t)(1u - a);
+        /* Radio Check: the asker's PING, the peer's PONG after its stagger */
+        wire_reset(a);
+        g_my_idx = asker; CK(png_request() == 1, "2-radio wire: the Radio Check starts"); run_for(100u);
+        g_my_idx = peer;  (void)png_rx_ctl(AESFH_CT_PING, asker, g_air_msg[0], g_air_len[0]); run_for(5000u);
+        g_my_idx = asker; (void)png_rx_ctl(AESFH_CT_PONG, peer, g_air_msg[1], g_air_len[1]); run_for(PNG_STEP_MS);   /* #115: closes at the window's end */
+        CK(g_tx == 2u && g_png_nrep == 1u && g_png_rep[0].idx == peer && g_png_state == PNG_ST_DONE,
+           "2-radio wire: PING + PONG, the peer credited (asker %u: tx=%u nrep=%u)", asker, g_tx, g_png_nrep);
+        wire_hash(&h, &nmsg);
+        /* time sync: the asker is the slave, the peer the plan master (the one radio a net of two asks) */
+        wire_reset(10u + a);
+        g_my_idx = asker; g_master = 0; CK(tsw_request(0) == 1, "2-radio wire: the time ask starts"); run_for(500u);
+        g_my_idx = peer;  g_master = 1; (void)tsw_rx_ctl(AESFH_CT_TIMEREQ, asker, g_air_msg[0], g_air_len[0]); run_for(3000u);
+        g_my_idx = asker; g_master = 0; (void)tsw_rx_ctl(AESFH_CT_TIMERESP, peer, g_air_msg[1], g_air_len[1]);
+        CK(g_tx == 2u && g_ts_resps == 1u, "2-radio wire: TIMEREQ + the master's TIMERESP, taken (asker %u: tx=%u resps=%u)",
+           asker, g_tx, g_ts_resps);
+        wire_hash(&h, &nmsg);
+        /* the range test: the asker's request, the peer's two report copies */
+        echo_reset(); g_seq = 3020u + a; g_nonce = 0x5170u + a; g_master = 0;
+        g_my_idx = asker; CK(echo_request(AESFH_ECHO_F_LAST, AESFH_ECHO_ALL) == 1, "2-radio wire: the range test starts");
+        echo_run(2000u);
+        g_my_idx = peer; echo_feed(20u, 0x40u, 1);
+        (void)echo_rx_ctl(AESFH_CT_ECHO_REQ, asker, g_air_msg[0], g_air_len[0]);
+        echo_run(3000u + g_airtime + ECHO_RPT_GAP_MS);
+        CK(g_tx == 1u + ECHO_RPT_COPIES, "2-radio wire: ECHO_REQ + %u report copies (asker %u: tx=%u)", ECHO_RPT_COPIES, asker, g_tx);
+        wire_hash(&h, &nmsg);
+    }
+    g_my_idx = 1; g_master = 0;
+    sha256_final(&h, d);
+    CK(nmsg == 14u, "2-radio wire: 14 messages hashed (%u)", nmsg);
+    if (memcmp(d, TWO_RADIO_WIRE_SHA, 32) != 0) {
+        printf("  2-radio wire digest:"); for (unsigned i = 0; i < 32u; i++) printf(" 0x%02x,", d[i]); printf("\n");
+        CK(0, "★ a two-radio net's control messages are not byte-identical to the two-radio control plane's");
+    }
+}
+
+/* ── A net of more than two ─────────────────────────────────────────────────────────────────────────────────────────────
+ * The roster names radios 0..`n-1` (present). */
+static void net_of(unsigned n)
+{ aesfh_pb_init(&g_pb); g_pb_ready = 1; for (unsigned i = 0; i < n; i++) (void)aesfh_pb_seen(&g_pb, (uint16_t)i, 40, g_menu_ms); }
+static void net_done(void) { aesfh_pb_init(&g_pb); g_pb_ready = 0; g_my_idx = 1; g_master = 0; g_master_idx = 0xFFFFu; g_ts_badresp = 0; }
+/* this radio as a ranked relay (synced to its master, rank 2) */
+static void ranked(void) { g_ts.synced = 1; g_ts.stratum = 2u; g_ts.synced_ms = xch_now(); }
+static void t_n_radios(void)
+{
+    uint8_t m[AESFH_CTRL_MAX]; size_t n;
+    /* RADIO CHECK, six responders (indices 0..5) to a PING from index 7: each answers in its own turn, a PONG over apart */
+    { uint32_t at[6]; int ok = 1;
+      for (unsigned i = 0; i < 6u; i++) {
+          reset(); net_of(8u); g_my_idx = (uint16_t)i;
+          n = aesfh_ping(m, g_hseed, 7u, 60u + i, 0u, 0x7777u, 1u);
+          (void)png_rx_ctl(AESFH_CT_PING, 7u, m, (unsigned)n);
+          { const uint32_t t0 = k_ticks; run_for(6u * PNG_STAGGER_MS + 3000u); at[i] = g_tx ? g_air_start[0] - t0 : 0xFFFFFFFFu; }
+          if (g_tx != 1u) ok = 0; }
+      for (unsigned i = 0; i < 6u; i++) for (unsigned j = 0; j < 6u; j++)
+          if (i != j && (at[i] > at[j] ? at[i] - at[j] : at[j] - at[i]) < 1500u) ok = 0;
+      CK(ok, "★ N radios: six responders answer a PING in six distinct turns, a PONG over apart (%u %u %u %u %u %u ms)",
+         at[0], at[1], at[2], at[3], at[4], at[5]); }
+    /* ...and the asker's step window reaches the last of them: with radios 0..6 known, the next PING waits for turn 6 */
+    reset(); net_of(7u); g_my_idx = 0; g_present = 6u;
+    (void)png_request(); run_for(100u);
+    { const uint32_t t1 = g_air_start[0]; run_for(PNG_RTT_MS + 6u * PNG_STAGGER_MS + PNG_MARGIN_MS + 2000u);
+      CK(g_tx == 2u && g_air_start[1] - t1 >= PNG_RTT_MS + 6u * PNG_STAGGER_MS,
+         "★ N radios: the next step waits for the last turn of the radios it knows (%u ms)", g_tx > 1u ? g_air_start[1] - t1 : 0u); }
+    /* ...and every one of six present radios is credited: the ramp stops on the sixth, not the fourth; Auto Power's
+     * weakest peer is read from all six */
+    reset(); net_of(7u); g_my_idx = 0; g_present = 6u;
+    (void)png_request(); run_for(100u);
+    { uint32_t nonce = 0; uint8_t lv = 0; (void)air_ping(0, &nonce, &lv);
+      for (unsigned i = 1; i <= 6u; i++) {
+          n = aesfh_pong(m, g_hseed, (uint16_t)i, 90u + i, 0u, nonce, (int8_t)(i == 6u ? -20 : 30), 0u);
+          (void)png_rx_ctl(AESFH_CT_PONG, (uint16_t)i, m, (unsigned)n);
+          if (i == 4u) { run_for(100u); CK(g_png_state == PNG_ST_WAITING, "★ N radios: four of six answered: still waiting (state %u)", g_png_state); } }
+      run_for(100u);
+      CK(g_png_nrep == 6u && g_png_state == PNG_ST_WAITING && g_tx == 1u,
+         "★ N radios: all six present credited: no further step, still open to the last turn (#115; rows %u state %u tx %u)",
+         g_png_nrep, g_png_state, g_tx);
+      run_for(PNG_RTT_MS + 6u * PNG_STAGGER_MS + PNG_MARGIN_MS);
+      CK(g_png_nrep == 6u && g_png_state == PNG_ST_DONE && g_tx == 1u, "★ N radios: all six credited, then DONE at the window's end (rows %u state %u tx %u)",
+         g_png_nrep, g_png_state, g_tx);
+      { int8_t w = 127; for (unsigned i = 0; i < g_png_nrep; i++) if (g_png_rep[i].they < w) w = g_png_rep[i].they;
+        CK(w == -20, "★ N radios: the weakest report (the sixth radio's) is among the rows Auto Power reads (%d)", w); } }
+
+    /* #116 (operator 2026-12-02 "Keep ramping for unheard", "Store last-heard time"): the check waits for every member
+     * PRESENT or HEARD WITHIN A DAY by the clock. Radios 0..2: this radio is 0, radio 1 present, radio 2 not present
+     * (this radio rebooted) but heard 3 h ago. Radio 1 answers the first step; radio 2's first PING is lost — the ramp
+     * must go on to the next step for it (17:52Z on the bench: a member 4 whose Very Low PING arrived damaged got none). */
+    { struct { const char *what; uint16_t heard_ago; uint16_t clock; int other_answers; unsigned want_of; unsigned want_tx; } C[] = {
+          { "heard 3 h ago, its first PING lost: the ramp goes on to the next step", 3u, 8000u, 0, 2u, 2u },
+          { "heard 25 h ago: not waited for, no further step", 25u, 8000u, 0, 1u, 1u },
+          { "no clock: a stored hour is not used, no further step", 3u, 0u, 0, 1u, 1u },
+          { "★ a reply from a radio nobody waited for does not stand in for the missing one (a set, not a count)", 3u, 8000u, 1, 2u, 2u } };
+      for (unsigned c = 0; c < sizeof C / sizeof C[0]; c++) {
+          uint32_t nonce = 0; uint8_t lv = 0;
+          reset(); net_of(3u); g_my_idx = 0; g_hour_now = C[c].clock;
+          { aesfh_pb_entry *e = aesfh_pb_find(&g_pb, 2u); e->present = 0; e->heard_h = (uint16_t)(8000u - C[c].heard_ago); }
+          (void)png_request(); run_for(100u);
+          CK(g_png_target == C[c].want_of, "#116 %s: of=%u (want %u)", C[c].what, g_png_target, C[c].want_of);
+          (void)air_ping(0, &nonce, &lv);
+          n = aesfh_pong(m, g_hseed, 1u, 120u + c, 0u, nonce, 30, lv); (void)png_rx_ctl(AESFH_CT_PONG, 1u, m, (unsigned)n);
+          if (C[c].other_answers) { n = aesfh_pong(m, g_hseed, 9u, 130u + c, 0u, nonce, 30, lv); (void)png_rx_ctl(AESFH_CT_PONG, 9u, m, (unsigned)n); }
+          run_for(PNG_RTT_MS + 2u * PNG_STAGGER_MS + PNG_MARGIN_MS + 7000u);   /* past the first step's window */
+          CK(g_tx == C[c].want_tx, "★ #116 %s (PINGs aired %u, want %u)", C[c].what, g_tx, C[c].want_tx);
+          if (C[c].want_tx == 2u) {               /* radio 2 answers the second step: all heard, no third */
+              uint32_t n2 = 0; uint8_t l2 = 0; (void)air_ping(1, &n2, &l2);
+              n = aesfh_pong(m, g_hseed, 2u, 140u + c, 0u, n2, 30, l2); (void)png_rx_ctl(AESFH_CT_PONG, 2u, m, (unsigned)n);
+              run_for(30000u);
+              CK(g_tx == 2u && g_png_state == PNG_ST_DONE, "#116 %s: radio 2 answers the second step -> DONE, no third (tx %u state %u)",
+                 C[c].what, g_tx, g_png_state);
+          } else
+              CK(g_png_state == PNG_ST_DONE, "#116 %s: DONE at the window's end (state %u)", C[c].what, g_png_state);
+      } }
+
+    /* TIME SYNC. Five radios (0..4), the master is index 0; index 3 asks. The master answers first, the others in index
+     * order after it, a reply over apart */
+    { uint32_t at[5]; int ok = 1; const uint16_t who[4] = { 0u, 1u, 2u, 4u };
+      for (unsigned k = 0; k < 4u; k++) {
+          reset(); net_of(5u); g_my_idx = who[k]; g_master = (who[k] == 0u); if (!g_master) ranked();
+          n = aesfh_time_req(m, g_hseed, 3u, 70u + k, 0u, 0x3333u, PWR_LOW, 0);
+          (void)tsw_rx_ctl(AESFH_CT_TIMEREQ, 3u, m, (unsigned)n);
+          { const uint32_t t0 = k_ticks; run_for(5u * TS_TURN_MS + 3000u); at[k] = g_tx ? g_air_start[0] - t0 : 0xFFFFFFFFu; }
+          if (g_tx != 1u) ok = 0; }
+      CK(ok && at[0] < 500u, "★ N radios: the master answers a time ask at once (%u ms)", at[0]);
+      for (unsigned i = 0; i < 4u; i++) for (unsigned j = i + 1u; j < 4u; j++)
+          if ((at[i] > at[j] ? at[i] - at[j] : at[j] - at[i]) < 1500u) ok = 0;
+      CK(ok && at[1] < at[2] && at[2] < at[3], "★ N radios: the others answer in turns after it, by index (%u %u %u %u ms)", at[0], at[1], at[2], at[3]); }
+    /* the master asks: the first other radio answers at once, the next a turn later */
+    { uint32_t a1 = 0, a2 = 0;
+      g_pb_dmr_base = 50000u;
+      reset(); g_pb_dmr_base = 50000u; net_of(4u); g_my_idx = 1u; ranked(); g_master_idx = (uint16_t)50000u;   /* index 0 is the master */
+      n = aesfh_time_req(m, g_hseed, 0u, 80u, 0u, 0x4444u, PWR_LOW, 0); (void)tsw_rx_ctl(AESFH_CT_TIMEREQ, 0u, m, (unsigned)n);
+      { const uint32_t t0 = k_ticks; run_for(3u * TS_TURN_MS + 3000u); a1 = g_tx ? g_air_start[0] - t0 : 0xFFFFFFFFu; }
+      reset(); g_pb_dmr_base = 50000u; net_of(4u); g_my_idx = 2u; ranked(); g_master_idx = (uint16_t)50000u;
+      n = aesfh_time_req(m, g_hseed, 0u, 81u, 0u, 0x4445u, PWR_LOW, 0); (void)tsw_rx_ctl(AESFH_CT_TIMEREQ, 0u, m, (unsigned)n);
+      { const uint32_t t0 = k_ticks; run_for(3u * TS_TURN_MS + 3000u); a2 = g_tx ? g_air_start[0] - t0 : 0xFFFFFFFFu; }
+      CK(a1 < 500u && a2 >= TS_TURN_MS && a2 < 2u * TS_TURN_MS + 500u,
+         "★ N radios: the master asked — index 1 answers at once, index 2 one turn later (%u / %u ms)", a1, a2);
+      g_pb_dmr_base = 0u; }
+    /* a radio with no time authority does not answer in a net of more than two (it answers in a net of two: t_time_responder) */
+    reset(); net_of(5u); g_my_idx = 2u; g_ts_noauth = 0;
+    n = aesfh_time_req(m, g_hseed, 3u, 90u, 0u, 0x5555u, PWR_LOW, 0); (void)tsw_rx_ctl(AESFH_CT_TIMEREQ, 3u, m, (unsigned)n);
+    run_for(5u * TS_TURN_MS + 3000u);
+    CK(g_tx == 0u && g_ts_noauth == 1u, "★ N radios: an unsynced radio stays silent (tx=%u noauth=%u)", g_tx, g_ts_noauth);
+    /* a better reply heard first: this radio's own is dropped before it keys; a worse one does not stop it */
+    reset(); net_of(5u); g_my_idx = 2u; ranked(); g_ts_quieted = 0;
+    n = aesfh_time_req(m, g_hseed, 3u, 91u, 0u, 0x6666u, PWR_LOW, 0); (void)tsw_rx_ctl(AESFH_CT_TIMEREQ, 3u, m, (unsigned)n);
+    run_for(500u);
+    n = aesfh_time_resp(m, g_hseed, 4u, 92u, 0u, 0x6666u, g_rtc_ms / 1000u, 0u, TS_STRATUM_NONE, 0u, 0u, 0u, 0);
+    (void)tsw_rx_ctl(AESFH_CT_TIMERESP, 4u, m, (unsigned)n);
+    CK(g_ts_quieted == 0u && xch_busy(XCH_TIMERESP), "(control) a worse reply heard (no authority) does not drop this radio's");
+    n = aesfh_time_resp(m, g_hseed, 0u, 93u, 0u, 0x6666u, g_rtc_ms / 1000u, 0u, 1u, AESFH_TSF_MASTER, 0u, 0u, 0);
+    (void)tsw_rx_ctl(AESFH_CT_TIMERESP, 0u, m, (unsigned)n);
+    run_for(5u * TS_TURN_MS + 3000u);
+    CK(g_ts_quieted == 1u && g_tx == 0u, "★ N radios: the master's reply heard first — this radio's is dropped, never keyed (quieted=%u tx=%u)",
+       g_ts_quieted, g_tx);
+    /* the asker waits for the last turn: in a net of five, TS_REPLY_WAIT_MS + 4 turns after its airing */
+    reset(); net_of(5u); g_my_idx = 3u;
+    (void)tsw_request(0); run_for(TS_REPLY_WAIT_MS + 4u * TS_TURN_MS + g_airtime + 2000u);
+    CK(g_tx >= 2u && g_air_start[1] - (g_air_start[0] + g_airtime) >= TS_REPLY_WAIT_MS + 4u * TS_TURN_MS,
+       "★ N radios: the asker waits for the last turn before it asks again (%u ms)", g_tx >= 2u ? g_air_start[1] - (g_air_start[0] + g_airtime) : 0u);
+    net_done();
+
+    /* THE RANGE TEST's one-byte target: a member with index 256 does not answer a request for radio 0 */
+    echo_reset(); echo_feed(20u, 0x40u, 1); g_my_idx = 256u;
+    { uint8_t st = echo_ask(0xABCD0099u, AESFH_ECHO_F_LAST, 0u, 0);
+      CK(st == 0xFFu && g_echo_notme == 1u, "★ N radios: index 256 does not answer a range test addressed to radio 0 (st=%u)", st); }
+    g_my_idx = 1;
+}
+
 int main(void)
 {
+    t_two_radio_wire(); t_n_radios();
     t_ping_ramp_and_answer(); t_ping_exhausts(); t_ping_responder();
     t_echo_record(); t_echo_answer(); t_echo_ask();
     t_time_ramp_and_giveup(); t_time_reply_stops_it(); t_time_responder(); t_trim(); t_wrong_clock(); t_net_authority(); t_scheduler(); t_rtt_hold(); t_autopower(); t_autopower_silent(); t_autopower_clock(); t_last_age(); t_stages(); t_arrival_stamp(); t_dmr_only(); t_identity();

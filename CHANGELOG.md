@@ -5,7 +5,58 @@ This file lists what each release of CICADA contains, newest first. Versions fol
 one of them was measured into dummy loads or attenuators, with the radios inside a shielded box, and says nothing about on-air behaviour (see the
 [disclaimer](DISCLAIMER.md)).
 
-## Unreleased
+## 1.1.0 — 2026-12-04 — nets of more than two radios
+
+A net is no longer limited to two radios: the master invites further radios with the same six-digit code exchange,
+every encrypted call is keyed for its sender, and the control channel, Radio Check and time sync take turns across
+the net. **Update every radio of a net to 1.1.0 at the same time**: 1.0.0 and 1.1.0 radios cannot open each other's
+encrypted calls.
+
+- **Voice key names its sender — every radio in a net must be updated together.** Each superframe's key now includes
+  the transmitting radio's DMR ID (`"AESFH/keys/v2"`), taken from the source ID of the call's own LC, so two radios
+  of one net that send on the same IV never share keystream. A receiver takes the talker from the call's LC and
+  decrypts nothing until it has it (the start of a late-joined call waits, at most 0.36 s, for the embedded LC that
+  repeats every superframe). Radios running v1.0.0 and radios running this cannot open each other's encrypted calls,
+  so update every radio of a net at the same time. Existing pairs keep their key: nothing is re-paired.
+- **The DMR ID is frozen while a radio holds a net key.** The menu's Radio ID and `dmrid` refuse another value ("ID
+  FROZEN: IN A NET"), and an encrypted over whose ID is not the frozen one is refused before keying ("DMR ID NOT THE
+  NET'S"). `cfg wipe` (or Wipe Keys) lifts it. The identity (member index + frozen DMR ID) is its own record in the
+  NAND store, set on the first boot from the role stored with the key and the ID in use; `cfg show` prints it on its
+  NET line. Going back to v1.0.0 keeps the stored key (that firmware ignores the new record).
+
+- **Control channel for nets of more than two radios.** Each radio is a sender by its **net index** (in a net of two,
+  its pairing role, so nothing on the air changes; a joining radio is granted one; `cfg idx` sets one by hand for the
+  bench). Encrypted control is sent only under the radio's own index.
+  - Replay protection keeps one window per sender (24 senders): a confirmed message's resend whose first ACK was lost
+    is acknowledged again and not processed twice (`ctl dup=`), and a late first copy of an earlier message is no
+    longer refused; a 25th sender is refused, never let in by dropping another.
+  - A sender's pseudonym is checked for the index its header names (3 HMACs per message, whatever the net's size,
+    instead of a search over every index); any index up to 65,533 is accepted (it was 31).
+  - Radio Check: answers take turns by net index (indices 0 and 4 answered at once before), the asker waits for the
+    last turn its roster knows, and up to 32 radios are credited and shown (it stopped after 4); `ctl ping show` maps
+    who answered.
+  - Time sync: replies take turns (the master first), a radio drops its reply when it hears a better one to the same
+    ask, an unsynced radio does not answer in a net of more than two, and the asker waits for the last turn.
+  - Range test: the one-byte target is kept — one radio is addressed by index 0–254; a radio with a higher index answers
+    only a request to every radio (it answered a request for the low byte of its index before).
+- **Busy Hold waits a random moment before it keys a held press** (up to 0.9 s), so two radios that were both waiting
+  for one call to end no longer key at the same instant. A press on a clear channel keys at once, as before.
+- **A radio can join an existing net.** The net's plan master invites (Pair Radios > *Invite to my net*, or `pair
+  invite`) and the new radio types the code as for pairing. It receives the net's existing root, wrapped under the key
+  that exchange agrees, with the next **member index**, its DMR ID frozen and the master's hop plan; the master and
+  every other member change nothing. The net's **member registry** (index -> DMR ID, `plan net`) is stored on the
+  master before an index is granted, travels with mastership (sent to the net after every join and in front of every
+  grant; a forced takeover skips 16 indices) and refuses a DMR ID already in the net, one whose low 16 bits are a
+  member's, and the reserved ones. Registries that disagree are reported, never merged. Pairing frames are version 3
+  (two more bytes, the same airtime; both radios' DMR IDs bound in the proofs); a radio of the previous version is
+  refused with "OLD VERSION". Existing pairs keep their key: the registry is built from each radio's role and the
+  peer's DMR ID from the roster.
+- **Handing over mastership cannot leave two masters.** A radio that hears a master with a higher term now stores
+  itself as a slave at once; before, the step-down was stored only when the new master's plan arrived, so a reboot in
+  between brought the old master back. Adopting another master's plan at a higher term demotes too. A radio with no hop
+  plan on its channel refuses a grant (`FH GRANT REFUSED (no plan)`; it could never announce itself, and an empty plan
+  must not be sent to the net), and a radio whose grant is not taken shows `FH GRANT NOT TAKEN` when it takes
+  mastership back.
 
 - **Supported radios corrected:** CICADA has also run on an AT-D868UVE (bench-tested against a D878UV during
   development, and in use as a hand radio). The v1.0.0 README said, wrongly, that the 868 had never run it. An 868 needs
@@ -13,8 +64,34 @@ one of them was measured into dummy loads or attenuators, with the radios inside
 - **Correction to the documentation:** the bench radios sat inside an RF-shielded box, as well as transmitting into
   dummy loads or attenuators. The v1.0.0 pages mentioned only the loads; the disclaimer, the legal and safety page, the
   bench pages and every page banner now say so.
+- Build: the console text is stored compressed. About 112 KB of `puts_()` literals become a dictionary-coded copy
+  (about 58 KB) and a 10 KB table, decoded as they print; the image is about 49 KB smaller and the console output is
+  unchanged, byte for byte (`ztextcheck` checks every call on each build). The source keeps its plain literals.
+  `tools/ztext.py has` / `dump` look for text in an image now that it is not stored as plain bytes.
+- Console: the manual X25519 public-key pairing commands (`pair pub`, `pair x`) are retired, for flash room. Pair over
+  the air (`pair auto` / `pair join`, or Pair Radios on the front panel), or by hand with `pair pw` / `pair fin`.
 - Build: the bench `vbert` recipe's selftest counts only live processes, so it passes in a CI job container whose PID 1
   never reaps zombies; a failing recipe selftest now prints its output in the build log.
+- Build: **`diffutils` is now a requirement** (`cmp`, `diff`), and CI installs it. A bare Arch Linux image has no `cmp`,
+  so in CI some build checks' guards ran without comparing anything, and one check failed on two identical images. The
+  build now refuses to start, naming the package, when a command its checks call is missing (`hostcmdcheck`).
+- Console: `plan push` sends the plan the way the Hop Plan page's **Send to Net** does — the advert, then the chunks,
+  keyed by the plan service. It sent the chunks alone, and a radio takes chunks only for a version an advert announced,
+  so a push on its own reached members whole and was applied by none. The console's `plan advert` is unchanged.
+- Console: `voice kcv <slot> [iv0] [sender]` prints a three-byte check value of the key an over would use (a fixed
+  label encrypted under it), derived by the transmit path's own function. It keys nothing and leaves the radio's
+  transmit state alone, so radios of a net can be compared without an over on the air.
+- Bench: `ivlease who=all` checks every member of a net at once — every (sender, IV) it draws over key-downs and
+  reboots is distinct, and each radio keys as its own DMR ID — and `ksprobe` checks that members given the same time
+  slot and IV derive different keys, with a control arm (every member deriving as one sender) that must read equal.
+
+### Known limitations
+
+- Sending the plan to the net (Send to Net, `plan push`) is one group transmission with no acknowledgement. A member
+  that missed it gets the plan from the master's next send; on the console, a member that already has it can send it on.
+- A member leaves a net only by wiping its key; removing a member means pairing the rest again.
+- Every radio of a net must be on the same channel settings for hopping, Burst FH included: a member set to slow
+  hopping cannot follow members set to burst hopping on the same plan, and loses the call at its first hop.
 
 ## 1.0.0 — 2026-12-01 — first public release
 

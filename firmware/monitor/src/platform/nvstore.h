@@ -36,7 +36,13 @@
 
 #define NV_PAGE        2048u
 #define NV_PPB         64u                       /* pages per block                                  */
-#define NV_NOBJ        36u                       /* object ids 0..35 (36 = with the channel plans) */
+/* object ids 0..38 (37 = with the net identity, 38 = with the member registry, 39 = with the roster's heard hours, #116).
+ * #ifndef only so nidhost can build an earlier release's store (36): an object id that store does not know is read past
+ * and dropped at its next compaction, and nidhost proves the seed survives that — so going back to an earlier firmware
+ * loses only the heard hours. The firmware never sets it. */
+#ifndef NV_NOBJ
+#define NV_NOBJ        39u
+#endif
 #define NV_MAX         264u                      /* largest payload: the 260-B channel group (RAM-bound)             */
 #define NV_ENT_BYTES   (8u + NV_MAX + 4u)        /* 276                                              */
 /* A compaction copies every live object into a fresh bank (page 0 = its header) and the put that triggered

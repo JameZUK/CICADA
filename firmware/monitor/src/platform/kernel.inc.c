@@ -196,9 +196,9 @@ static void k_schedule(void){
  * Frame layout below the exception frame is now:  [r4..r11][EXC_RETURN]  (k_thread_create builds it).
  *
  * Note: this is needed even without floating-point arithmetic in the source: GCC emits `vldr/vstr d7` as
- * an 8-byte block move (`make novfp` counts them, in sha512 / x25519 / scalarmult / wait_key). Those set
- * CONTROL.FPCA just as arithmetic does, and wait_key is on the console thread while x25519 is reachable
- * from `pair`. "No floats" is not a reason to drop the FP save. */
+ * an 8-byte block move (`make novfp` counts them; which functions get one depends on the compiler, e.g. ed25519's
+ * modL, which SPAKE2 pairing runs). Those set CONTROL.FPCA just as arithmetic does, on whichever thread runs the
+ * code. "No floats" is not a reason to drop the FP save. */
 __attribute__((naked, used)) void PendSV_Handler(void){
     __asm__ volatile(
         "cpsid i                 \n"

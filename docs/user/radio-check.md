@@ -96,9 +96,13 @@ nothing is highlighted. Each radio plays what it kept from your last over. A rad
 ## The silent check
 
 **#** runs a check with no voice: an authenticated ping that only paired radios can answer. It starts at a low power and
-steps up a level at a time until every radio in the roster has answered, or the highest level has been tried. Each row
+steps up a level at a time until every radio it expects has answered, or the highest level has been tried. It expects
+every radio of the net it has heard in the last 24 hours, even one it has not heard since it was switched on (it keeps
+the time it last heard each radio, by its clock); a radio not heard for over a day is no longer waited for, so a radio that has left
+the net does not push every check up to full power. A radio that answers without being expected is still listed. Each row
 then shows the **lowest power that reached it**, which tells you how much margin you have, not only whether you are in
-range.
+range. With more than two radios they answer one after another, about 2 seconds apart, so a check of a larger net takes
+a little longer at each level.
 
 On the bench, at a realistic link level, the silent check was answered at the first attempt 20 times out of 20.
 

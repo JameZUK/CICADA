@@ -37,7 +37,8 @@ memory channels, colour codes, talk groups, CTCSS and DCS, side-key functions.
    ([Installing](installing.md), step 6.)
 5. **Give each radio a name and a DMR ID**: **System > Radio Name** and **System > Radio ID**. A new radio names itself
    `R-` and four hexadecimal digits (for example `R-1A2B`) and takes a DMR ID from its chip's serial number, so this step is
-   optional, but readable names help. See [System](menus/system.md).
+   optional, but readable names help. Set the DMR ID before pairing: a paired radio's DMR ID is frozen (its encrypted
+   calls are keyed for it). See [System](menus/system.md).
 6. **Set the clock on the radio that will start the pairing.** While the clock reads earlier than the firmware's build
    date, the radio refuses to transmit encrypted, and a pairing cannot hand over a hop plan. See [Time sync](time-sync.md).
 7. **Make that radio the plan master**: **Hopping > Take Master** (it transmits nothing). The master is the net's time

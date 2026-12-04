@@ -6,7 +6,8 @@
  * in delivery order, with everything the air did to them: sub-frames that never arrived, non-voice records at the head of
  * a call, junk between bursts, bit errors in the voice bits and in the MI nibble. Each fixture is rebuilt from:
  *   - a DAMAGE PROFILE, testdata/v3_<name>.damage: what a real off-air capture did to the transmitter's sub-frames;
- *   - the published synthetic seed and known plaintext, V3_FIXTURE_SEED and V3_FIXTURE_TXPAT (v3_fixture_seed.h);
+ *   - the published synthetic seed, sender and known plaintext, V3_FIXTURE_SEED, V3_FIXTURE_SENDER and V3_FIXTURE_TXPAT
+ *     (v3_fixture_seed.h);
  *   - crypto-core's own transmitter (aesfh_voice_tx_start_v3 / aesfh_voice_tx_subframe), so the ciphertext and the MI
  *     nibbles are produced by the code the radio runs.
  *
@@ -165,7 +166,8 @@ static void put(buf_t *b, const char *fmt, ...)
 }
 
 /* Build one fixture's records. Every V record is also checked by an independent path: decrypting it with a session
- * keyed directly from (seed, slot, its IV) must give V3_FIXTURE_TXPAT ^ e, and its nibble must be aesfh_iv_encode's ^ m. */
+ * keyed directly from (seed, slot, its IV, the sender) must give V3_FIXTURE_TXPAT ^ e, and its nibble must be
+ * aesfh_iv_encode's ^ m. */
 static void build(const profile_t *p, uint8_t (*rec)[9])
 {
     int maxt[MAX_SEG] = {0};
@@ -174,7 +176,7 @@ static void build(const profile_t *p, uint8_t (*rec)[9])
     for (int s = 0; s < p->nseg; s++) {
         clean[s] = calloc((size_t)maxt[s] + 1, 9);
         if (!clean[s]) die("out of memory", p->name);
-        aesfh_voice_tx tx; aesfh_voice_tx_start_v3(&tx, V3_FIXTURE_SEED, V3_FIXTURE_SLOT, p->iv0[s]);
+        aesfh_voice_tx tx; aesfh_voice_tx_start_v3(&tx, V3_FIXTURE_SEED, V3_FIXTURE_SLOT, p->iv0[s], V3_FIXTURE_SENDER);
         for (int t = 0; t < maxt[s]; t++) { memcpy(clean[s][t], V3_FIXTURE_TXPAT, 9); aesfh_voice_tx_subframe(&tx, clean[s][t]); }
     }
     uint32_t x = 2166136261u;                                   /* filler: xorshift32 seeded by FNV-1a of the name */
@@ -193,7 +195,7 @@ static void build(const profile_t *p, uint8_t (*rec)[9])
         /* the independent check */
         const uint32_t iv = p->iv0[s] + (uint32_t)(t / AESFH_SUBFRAMES);
         aesfh_session ses; uint8_t zero[9] = {0}, ks[9], nib[AESFH_MI_NIBBLES];
-        aesfh_session_init(&ses, V3_FIXTURE_SEED, V3_FIXTURE_SLOT, iv);
+        if (aesfh_session_init_v2(&ses, V3_FIXTURE_SEED, V3_FIXTURE_SLOT, iv, V3_FIXTURE_SENDER) != 0) die("the fixture sender is refused", p->name);
         aesfh_frame_crypt(&ses, (uint32_t)(t % AESFH_SUBFRAMES), zero, ks, 9);
         aesfh_iv_encode(iv, nib);
         for (int j = 0; j < 5; j++)

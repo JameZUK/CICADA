@@ -207,6 +207,7 @@ static uint8_t  g_ptt_busy_ovr = BFH_OVR_NONE;      /* `ptt busy on|off|default`
 static volatile uint8_t g_ptt_down;
 static uint8_t  g_ptt_busy_held;                    /* this press is being held by the busy hold */
 static uint32_t g_fp_busy_held, g_fp_busy_keyed;    /* since boot: presses held, of them keyed once the channel cleared */
+static bb_t     g_ptt_bb;                           /* the held press's random backoff once the channel clears (busy_backoff.h) */
 static uint8_t  g_ptt_was_held;                     /* this press was held by the busy hold (cleared at release) */
 /* Voice > Talk Permit: 0 Off, 1 After Hold (default: a press the busy hold held), 2 Every Key (stock's Talk Permit
  * Digital) */

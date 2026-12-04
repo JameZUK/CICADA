@@ -60,7 +60,7 @@ ECHO_RPT  pseudonym (8) | echoed nonce (4) | status (1) | frames (1) | signal (1
 | Field | Values |
 |---|---|
 | flags | exactly one of: 0x01 play back my last over, 0x02 replay what you stored from my last range test |
-| target | a radio's net index, or 0xFF for every paired radio in turn |
+| target | a radio's net index (0–254), or 0xFF for every paired radio in turn. One byte, deliberately kept: a radio with an index of 255 or more is reached only by a request to every radio |
 | status | 0 OK (the echo follows), 1 NOVOICE (I hold no recording of you), 2 OFF (Range Replies is off here), 3 NOSTORE (nothing stored to replay), 4 BUSY (my operator is keying, or you asked again too soon) |
 | frames | sub-frames of the asker's over recorded, up to 255 |
 | signal | the asker's signal at the answerer, in dB above the answerer's own calibration anchor |
@@ -84,6 +84,7 @@ fresh nonce.
 |---|---|---|
 | turn length | 11 s per answering radio | two report copies (about 1.5 s each), the gap, the lead, a 5 s echo and margin |
 | turn order | rank among the present roster radios other than the asker, by net index | radios whose rosters agree get distinct turns |
+| the asker's wait | one turn per present radio, plus 4 s | every turn is waited for; the screen keeps the first 4 reports |
 | gap between report copies | 0.6 s | the asker is back in receive about 0.3 s after a transmission ends |
 | report to echo | 0.6 s | the same |
 | channel busy | the echo waits; given up after 20 s | an echo never keys over traffic, even with Busy Hold off |

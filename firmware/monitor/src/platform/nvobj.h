@@ -13,10 +13,13 @@ enum {
     NVO_CH    = 4,      /* channels.inc.c    the selected channel slot                   */
     NVO_CHAN0 = 5,      /* channels.inc.c    the 64 channels, 8 a group: CHAN0..CHAN7 = 5..12 */
     NVO_PB    = 13,     /* phonebook.inc.c   the roster's learned DMR IDs + names (not presence) */
-    NVO_PLAN0 = 14      /* bandplan_chan.inc.c each channel's own hop plan, 3 a group: PLAN0..+21 = 14..35 */
+    NVO_PLAN0 = 14,     /* bandplan_chan.inc.c each channel's own hop plan, 3 a group: PLAN0..+21 = 14..35 */
+    NVO_NID   = 36,     /* net_ident.inc.c   this radio's net identity: member index + frozen DMR ID */
+    NVO_REG   = 37,     /* net_reg.inc.c     the net's member registry (index -> DMR ID, the next index) */
+    NVO_PBH   = 38      /* phonebook.inc.c   the UTC hour each peer was last heard (#116: who a Radio Check expects) */
 };
 #define NVO_NCHAN 8u
 #define NVO_NPLAN 22u      /* 22 x 3 = 66 >= the 64 channel slots (bandplan_chan.inc.c asserts it) */
-_Static_assert(NVO_CHAN0 + NVO_NCHAN <= NVO_PB && NVO_PB < NVO_PLAN0 && NVO_PLAN0 + NVO_NPLAN <= NV_NOBJ,
-               "every settings object has an id, none shared");
+_Static_assert(NVO_CHAN0 + NVO_NCHAN <= NVO_PB && NVO_PB < NVO_PLAN0 && NVO_PLAN0 + NVO_NPLAN <= NVO_NID,
+               "every settings object has an id, none shared");   /* NVO_NID / NVO_REG < NV_NOBJ: their units assert it */
 #endif

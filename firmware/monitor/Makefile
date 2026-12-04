@@ -126,9 +126,12 @@ EXTRA  ?=
 # reference itself). check_build_stamp gates the wiring by asking make, and refuses a #define of a tested _FAULT_ macro in the image.
 BUILD_FAULTS = $(strip $(foreach f,$(CFLAGS) $(EXTRA),$(if $(findstring _FAULT_,$(f)),$(patsubst -D%,%,$(f)))))
 FAULTFLAG    = -DBUILD_FAULTS='"$(BUILD_FAULTS)"'
+# kex.c is in the image for the join wrap (aesfh_join_wrap / aesfh_join_unwrap, the SIV wrap under it) and registry.c
+# for the net's member registry. kex.c's X25519 pairing and group wrap are not called (the `pair pub` / `pair x`
+# commands were retired); curve25519.c is listed only so they link, and --gc-sections drops all three.
 CRYPTO_SRC = $(CRYPTO)/sha256.c $(CRYPTO)/aes256.c $(CRYPTO)/kdf.c $(CRYPTO)/derive.c \
-             $(CRYPTO)/curve25519.c $(CRYPTO)/sha512.c $(CRYPTO)/ed25519.c $(CRYPTO)/spake2.c $(CRYPTO)/kex.c \
-             $(CRYPTO)/control.c \
+             $(CRYPTO)/sha512.c $(CRYPTO)/ed25519.c $(CRYPTO)/spake2.c \
+             $(CRYPTO)/control.c $(CRYPTO)/replay_window.c $(CRYPTO)/kex.c $(CRYPTO)/curve25519.c $(CRYPTO)/registry.c \
              $(CRYPTO)/golay24.c $(CRYPTO)/mi.c $(CRYPTO)/voice_session.c $(CRYPTO)/iv_lease.c \
              $(CRYPTO)/ambe_fec.c   # AESFH in-band session channel + voice TX/RX + AMBE channel coding
 # usb_cdc BEFORE main.c: puts the USB CDC code LOW in .text (before main.o's amalgamated .text).
@@ -140,6 +143,18 @@ SRC = $(BLINK)/startup_gd32f303.c $(BLINK)/system_gd32f303.c src/platform/usb_cd
 # main.c is a single amalgamation unit that #includes every *.inc.c + local *.h — list them so a
 # change to any included fragment (src/platform/kernel.inc.c, src/radio/rf.inc.c, ...) correctly forces a rebuild.
 INCDEPS = $(wildcard src/*/*.inc.c src/*/*.c src/*/*.h tests/*.h) $(wildcard *.h)
+
+# THE CONSOLE TEXT IS STORED COMPRESSED (../../tools/ztext.py, src/platform/ztext.h). The image's main.c is compiled from
+# $(ZT_DIR)/main.z.i: main.c preprocessed with -DMON_ZTEXT, then every puts_("literal") (or a ?: choosing between
+# literals) rewritten to puts_z(<offset>) into a dictionary-coded copy of the text, with the tables prepended. The
+# source keeps its plain literals. ~112 KB of literals become ~58 KB of codes + a 10 KB table, and each call loads a
+# 4-byte constant instead of a pointer and its literal-pool word: ~49 KB of flash in all. Console output is byte for
+# byte what the literals say: ztextcheck (post-link) decodes every rewritten call against its literal on the host,
+# decodes the image's own tables, and proves the .i route itself changes nothing. The release build is laid out on the
+# bench build's table and offsets (ztext.py --like), so the two images differ only where their code does.
+ZT_DIR  := .ztext
+ZTEXT   := python3 ../../tools/ztext.py
+ZT_SRC   = $(patsubst main.c,$(ZT_DIR)/main.z.i,$(SRC))
 
 all: monitor.bin
 
@@ -169,20 +184,23 @@ src/radio/sct_blob.h: tools/gen_sct_blob.py $(wildcard $(STOCK))
 # invisible to `knobs`, and `knobs` is what enforces the standing bench rule "set EVERY relevant knob
 # in EVERY arm": a forgotten knob silently voids an arm. Order-only (|) so it gates the build without
 # making every object depend on the header's timestamp. Add a static, run `make knobs`, commit it.
-monitor.elf: $(SRC) $(INCDEPS) src/radio/sct_blob.h $(BLINK)/gd32f303_app.ld $(BLINK)/hot_path.ld Makefile .buildver | toolchaincheck provmapcheck privrefcheck benchguardcheck knobscheck rfinitcheck ackcheck panelcheck notationcheck faultcheck controlcheck usbcheck bootordercheck tonecheck localtonecheck sctlatchcheck pllwdcheck helpretiredcheck vocodertonecheck tbstcheck gpiormwcheck panelthreadcheck termrxcheck bandplancheck fhreportcheck wiretypecheck fieldlencheck scttypecheck rawwritecheck txprecheck waitcheck capturecheck rxaudiocheck bandcheck routeordercheck armedcheck elapsedcheck gatefldcheck wdtrawcheck hplcheck dmrentrycheck enhsoundcheck txkeydowncheck rxpostsynccheck rxarmcheck keydowncheck pa7check noncecheck uiparitycheck ackbudgetcheck stampcheck mutantloopcheck fhtimingcheck painterlockcheck sqlevelcheck codecroutecheck usbspincheck macrocheck schedhost dtmfhost hopschedhost lcpi parse ambelayout frames modcal shadow wirehost knobconsumercheck recipecheck undefcheck cpsdisc evttool toolmanifestcheck cmdmanifestcheck identresetcheck danglingcheck gpshost rtcfinehost rtcwiringcheck unitwiringcheck slotgatecheck panelownercheck radioidcheck retiredcmdcheck callopencheck usbstringscheck recipearitycheck drainmaskcheck screenscheck recipeparsecheck recipecmdcheck gateselftests hopslotcheck bthost fhbandhost hopbandshost bindiffselftest cttypecheck tshost pairhost callhost callfsmhost menuhost settingshost menurenderhost uistatushost splashhost bootscreencheck callactioncheck encshadowcheck readmecheck rulescheck txpllcheck menusettercheck counterreadercheck flashmapcheck settingsstorehost bandplanhost planmenuhost radiocfghost mastershiphost bandplanwirehost bandplanwirecheck databurstcheck settingsapplyhost ctlbursthost ctlbursttxhost ctlburstrxhost ctlmsghost pairwirehost burstroutecheck ctlkeyerscheck xchhost pingtshost uptimeclockcheck tgatehost relaystashhost bfhtxclkhost bfhrvhost vberthost keyfunchost v3slothost beephost rxctxcheck rxunderruncheck cryptofwtests varianthost variantcheck analogstockcheck calhost bpwrxhost ctlseqhost literalcommentcheck nvstorehost nandwritecheck subaudiohost fonthost fontcheck aahost
-	$(CC) $(CFLAGS) $(EXTRA) $(FAULTFLAG) $(LDFLAGS) $(SRC) -o $@ -lgcc   # -lgcc: __aeabi_uldivmod (64-bit mod in hop); FAULTFLAG: names a fault build
+monitor.elf: $(SRC) $(INCDEPS) src/radio/sct_blob.h $(BLINK)/gd32f303_app.ld $(BLINK)/hot_path.ld Makefile .buildver ../../tools/ztext.py | toolchaincheck hostcmdcheck provmapcheck privrefcheck benchguardcheck knobscheck rfinitcheck ackcheck panelcheck notationcheck faultcheck controlcheck usbcheck bootordercheck tonecheck localtonecheck sctlatchcheck pllwdcheck helpretiredcheck vocodertonecheck tbstcheck gpiormwcheck panelthreadcheck termrxcheck bandplancheck fhreportcheck wiretypecheck fieldlencheck scttypecheck rawwritecheck txprecheck waitcheck capturecheck rxaudiocheck bandcheck routeordercheck armedcheck elapsedcheck gatefldcheck wdtrawcheck hplcheck dmrentrycheck enhsoundcheck txkeydowncheck rxpostsynccheck rxarmcheck keydowncheck pa7check noncecheck uiparitycheck ackbudgetcheck stampcheck mutantloopcheck fhtimingcheck painterlockcheck sqlevelcheck codecroutecheck usbspincheck macrocheck schedhost dtmfhost hopschedhost lcpi parse ambelayout frames modcal shadow wirehost knobconsumercheck recipecheck undefcheck cpsdisc evttool toolmanifestcheck cmdmanifestcheck identresetcheck danglingcheck gpshost rtcfinehost rtcwiringcheck unitwiringcheck slotgatecheck panelownercheck radioidcheck retiredcmdcheck callopencheck usbstringscheck recipearitycheck drainmaskcheck screenscheck recipeparsecheck recipecmdcheck gateselftests hopslotcheck bthost fhbandhost hopbandshost bindiffselftest cttypecheck tshost pairhost callhost callfsmhost menuhost settingshost menurenderhost uistatushost splashhost bootscreencheck callactioncheck encshadowcheck readmecheck rulescheck txpllcheck menusettercheck counterreadercheck flashmapcheck settingsstorehost bandplanhost planmenuhost radiocfghost mastershiphost bandplanwirehost bandplanwirecheck databurstcheck settingsapplyhost ctlbursthost ctlbursttxhost ctlburstrxhost ctlmsghost pairwirehost burstroutecheck ctlkeyerscheck xchhost pingtshost uptimeclockcheck tgatehost relaystashhost bfhtxclkhost bfhrvhost vberthost keyfunchost v3slothost beephost rxctxcheck rxunderruncheck cryptofwtests varianthost variantcheck analogstockcheck calhost bpwrxhost ctlseqhost literalcommentcheck nvstorehost nandwritecheck subaudiohost fonthost fontcheck aahost nidhost busybackoffhost nreghost
+	mkdir -p $(ZT_DIR) && $(CC) $(CFLAGS) $(EXTRA) $(FAULTFLAG) -DMON_ZTEXT -E main.c -o $(ZT_DIR)/main.i   # FAULTFLAG: names a fault build
+	$(ZTEXT) build $(ZT_DIR)/main.i $(ZT_DIR)/main.z.i --manifest $(ZT_DIR)/main.zt.json
+	$(CC) $(CFLAGS) $(EXTRA) $(FAULTFLAG) $(LDFLAGS) $(ZT_SRC) -o $@ -lgcc   # -lgcc: __aeabi_uldivmod (64-bit mod in hop)
 
 # FLASH HEADROOM IS PRINTED ON EVERY BUILD. The app region is 476 KB (gd32f303_app.ld).
 # The linker DOES hard-error on overflow, so this cannot fail silently — but "how much is left"
 # should not require running `size` by hand, and one 10.4 KB regression already hid here: extracting
 # the parsers into a shared header let GCC inline them at ~500 call sites (fixed with noinline in
 # src/platform/io.inc.c). EXTRACTION IS NOT FREE — watch this line after any shared-header refactor.
-# Note: If headroom gets tight, the biggest wire-neutral lever is the ~105 KB of string literals (24% of
-#   the image), i.e. gating verbose help/diagnostic text — not the modcal maths, which is ~2 KB.
+# Note: the biggest lever, the ~112 KB of console literals, is already taken: they are stored compressed (ZT_DIR,
+#   tools/ztext.py), ~49 KB smaller with the output unchanged. Text printed through a pointer (tables of names) is not
+#   compressed; strings that are not printed (command words, UI labels) are plain too.
 FLASH_REGION := 487424
 # Note: novfp is a POST-LINK check (it objdumps monitor.elf), so it gates the .bin, not the .elf —
 # as an order-only prereq of monitor.elf it would be circular and silently never run.
-monitor.bin: monitor.elf | novfp paths ramfunccheck hotflashcheck
+monitor.bin: monitor.elf | novfp paths ramfunccheck hotflashcheck ztextcheck
 	$(OBJCOPY) -O binary $< $@
 	@echo "size:" && $(CROSS)size monitor.elf
 	@sz=$$(stat -c %s $@); free=$$(( $(FLASH_REGION) - sz )); \
@@ -222,17 +240,32 @@ include ../bench_guard.mk
 BENCH_SCAN = awk -v all=$(1) 'substr($$0,1,1) == "\t" && $$0 !~ /^\t@?\#/ && $$0 !~ /--selftest/ && \
   $$0 ~ /(^|[^A-Za-z0-9_.\/-])(openocd|ssh|scp|rsync|docker|podman|toolbox|st-flash)( |$$)|python3 [^ ]*(golden_wire|flash_serial|bootcheck|dfu_send|monitor_console|mon_client|nandtool|read_codeplug)\.py/ && \
   (all || index($$0, "$$(BENCH_ONLY)") == 0) { print FILENAME ":" FNR ": " $$0 }'
-# THE COMPILER MUST BE GCC 16 OR NEWER, and this says so before any gate runs. The image fills 99.6 % of the app region
-# and GCC 14 code is about 2.2 KB larger: built with Ubuntu 26.04's arm-none-eabi-gcc 14.2 it overflows flash by 212 bytes,
-# which would otherwise surface only as a bare linker error after every gate had run. First in monitor.elf's order-only
+# THE COMPILER MUST BE GCC 16 OR NEWER, and this says so before any gate runs: the release was built and bench-tested
+# with GCC 16.2, and a different compiler is a different image on timing-sensitive code. (GCC 14 code is about 2.2 KB
+# larger; since the console text is compressed, Ubuntu 26.04's arm-none-eabi-gcc 14.2 links with ~51 KB free, but its
+# image has not been qualified on hardware.) First in monitor.elf's order-only
 # list. Its proof: TOOLCHAIN_MIN=99 must make it refuse (the fault injection, below), and the real compiler must pass.
 TOOLCHAIN_MIN ?= 16
 toolchaincheck:
 	@v=$$($(CC) -dumpversion 2>/dev/null | cut -d. -f1); \
 	 if [ -z "$$v" ]; then echo "toolchaincheck: $(CC) not found — install arm-none-eabi-gcc $(TOOLCHAIN_MIN) or newer (docs/developer/building.md)"; exit 1; fi; \
-	 if [ "$$v" -lt $(TOOLCHAIN_MIN) ]; then echo "toolchaincheck: $(CC) is GCC $$v; CICADA needs $(TOOLCHAIN_MIN) or newer — the image fills 99.6 % of flash and GCC 14 code overflows it. See docs/developer/building.md (an Arch Linux container works)."; exit 1; fi; \
+	 if [ "$$v" -lt $(TOOLCHAIN_MIN) ]; then echo "toolchaincheck: $(CC) is GCC $$v; CICADA needs $(TOOLCHAIN_MIN) or newer — the release was built and bench-tested with GCC 16.2; an older compiler's image is not qualified on hardware. See docs/developer/building.md (an Arch Linux container works)."; exit 1; fi; \
 	 [ "$(TOOLCHAIN_MIN)" = 99 ] || { $(MAKE) -s --no-print-directory toolchaincheck TOOLCHAIN_MIN=99 >/dev/null 2>&1 && { echo "toolchaincheck BROKEN: it accepted GCC $$v against a minimum of 99"; exit 1; }; }; \
 	 [ "$(TOOLCHAIN_MIN)" = 99 ] || echo "toolchaincheck: PASS — $(CC) is GCC $$v (needs $(TOOLCHAIN_MIN)+); a minimum of 99 is refused"
+
+# THE HOST COMMANDS THE RECIPES CALL MUST EXIST, and this says so before any gate runs. A recipe that calls a missing
+# command does not stop: `cmp -s a b || FAIL` fails a check that holds, and `if cmp -s orig mut; then FAIL` or `! cmp -s`
+# passes a guard that never ran. archlinux:latest has no diffutils, so every CI run until 2026-12-04 ran without cmp
+# (~300 "cmp: command not found" a run): ztextcheck failed on two identical images, and the "mutant did not apply"
+# guards of 27 host tests never ran. Listed as command:package. Its proof: a planted missing command must be refused,
+# and the real list must pass. Beside toolchaincheck, first in monitor.elf's order-only list.
+HOST_CMDS ?= cmp:diffutils diff:diffutils python3:python git:git sha256sum:coreutils timeout:coreutils strings:binutils
+hostcmdcheck:
+	@miss=; for p in $(HOST_CMDS); do command -v "$${p%%:*}" >/dev/null 2>&1 || miss="$$miss $${p%%:*} (package $${p#*:})"; done; \
+	 [ -z "$$miss" ] || { echo "hostcmdcheck: missing host command(s):$$miss — the gates call them, and without them a check passes or fails without running (docs/developer/building.md)"; exit 1; }; \
+	 case "$(HOST_CMDS)" in *cicada-no-such-command*) exit 0;; esac; \
+	 $(MAKE) -s --no-print-directory hostcmdcheck HOST_CMDS="$(HOST_CMDS) cicada-no-such-command:none" >/dev/null 2>&1 && { echo "hostcmdcheck BROKEN: it accepted a missing command"; exit 1; }; \
+	 echo "hostcmdcheck: PASS — $(words $(HOST_CMDS)) host commands present; a planted missing command is refused"
 
 benchguardcheck:
 	@n=$$($(call BENCH_SCAN,1) Makefile ../blink/Makefile | wc -l); bad=$$($(call BENCH_SCAN,0) Makefile ../blink/Makefile); \
@@ -254,13 +287,15 @@ benchguardcheck:
 # Two checks hold the flag to its purpose: the release image lacks the seed print and the bench image has it (a flag
 # that did not take fails), and the two images define the same symbols, all the same size except RELEASE_CHANGES (a
 # second release-only difference must be listed here on purpose; GCC's switch tables are compared by size, because
-# their CSWTCH.<n> names carry a counter that any removed code renumbers). Everything is made in release.tmp/ and
+# their CSWTCH.<n> names carry a counter that any removed code renumbers). g_zt_txt is the compressed console text: it
+# loses the seed print's strings (zeroed in place) and gains the release header's, appended; it is laid out on the bench
+# image's offsets (ztext.py --like), so no other function's text constants move. Everything is made in release.tmp/ and
 # becomes release/ only when every check has passed, so a failed run leaves no image that looks finished. The ELF and
 # map stay beside monitor.elf (monitor-release.elf/.map): the ELF carries debug paths and is not a release file.
 # The .spi model strings are the stock packages' (firmware/tools/make_spi.py). Both models' bootloaders report
 # D878UV / V100; the UVII Plus package carries D878UV2, as the vendor's does.
 RELEASE_ELF     := monitor-release.elf
-RELEASE_CHANGES := cmd_dmr2
+RELEASE_CHANGES := cmd_dmr2 g_zt_txt
 RELEASE_PKGS    := CICADA_D878UV:D878UV CICADA_D878UVII_Plus:D878UV2
 comma := ,
 RELEASE_LDFLAGS  = $(patsubst -Wl$(comma)-Map=monitor.map,-Wl$(comma)-Map=monitor-release.map,$(LDFLAGS))
@@ -277,15 +312,19 @@ RELEASE_SYMS = $(CROSS)nm -S --defined-only $(1) | awk 'NF==4{n=$$4; sub(/^CSWTC
 release: monitor.bin
 	@[ -z "$(RELEASE_REFUSED)" ] || { echo "release: REFUSED — $(RELEASE_REFUSED)"; exit 1; }
 	rm -rf release release.tmp monitor-release.elf monitor-release.map && mkdir -p release.tmp
-	$(CC) $(CFLAGS) -DCICADA_RELEASE $(EXTRA) $(FAULTFLAG) $(RELEASE_LDFLAGS) $(SRC) -o $(RELEASE_ELF) -lgcc   # = monitor.elf's line + the flag
+	$(CC) $(CFLAGS) -DCICADA_RELEASE $(EXTRA) $(FAULTFLAG) -DMON_ZTEXT -E main.c -o $(ZT_DIR)/main-release.i   # = monitor.elf's lines + the flag
+	$(ZTEXT) build $(ZT_DIR)/main-release.i $(ZT_DIR)/main-release.z.i --manifest $(ZT_DIR)/main-release.zt.json --like $(ZT_DIR)/main.zt.json
+	$(CC) $(CFLAGS) -DCICADA_RELEASE $(EXTRA) $(FAULTFLAG) $(RELEASE_LDFLAGS) $(patsubst main.c,$(ZT_DIR)/main-release.z.i,$(SRC)) -o $(RELEASE_ELF) -lgcc
 	$(OBJCOPY) -O binary $(RELEASE_ELF) release.tmp/monitor.bin
 	@elf=$(RELEASE_ELF); $(NOVFP_SH)
 	@python3 ../../tools/txrx_census.py $(RELEASE_ELF)
 	@python3 ../../tools/check_ramfunc_calls.py $(RELEASE_ELF)
 	@python3 ../../tools/check_hot_flash.py $(RELEASE_ELF)
-	@grep -q -a -F 'RXCAP session seed=' monitor.bin || { echo "release: CHECK BROKEN — the bench image has no seed print to remove"; exit 1; }
-	@! grep -q -a -F 'RXCAP session seed=' release.tmp/monitor.bin || { echo "release: FAILED — the release image still prints the rxcap seed"; exit 1; }
-	@grep -q -a -F 'RXCAP session localslot=' release.tmp/monitor.bin || { echo "release: FAILED — the release image lost the rxcap header"; exit 1; }
+	@python3 ../../tools/check_ztext.py --release
+	@# the console text is compressed: `ztext.py has` looks in the image's plain bytes and in its decoded text
+	@$(ZTEXT) has monitor.elf monitor.bin 'RXCAP session seed=' || { echo "release: CHECK BROKEN — the bench image has no seed print to remove"; exit 1; }
+	@! $(ZTEXT) has $(RELEASE_ELF) release.tmp/monitor.bin 'RXCAP session seed=' || { echo "release: FAILED — the release image still prints the rxcap seed"; exit 1; }
+	@$(ZTEXT) has $(RELEASE_ELF) release.tmp/monitor.bin 'RXCAP session localslot=' || { echo "release: FAILED — the release image lost the rxcap header"; exit 1; }
 	@$(call RELEASE_SYMS,monitor.elf) > release.tmp/.sym-bench && $(call RELEASE_SYMS,$(RELEASE_ELF)) > release.tmp/.sym-release || exit 1; \
 	 b=$$(awk '{print $$1}' release.tmp/.sym-bench | sort -u); r=$$(awk '{print $$1}' release.tmp/.sym-release | sort -u); \
 	 ch=$$(diff release.tmp/.sym-bench release.tmp/.sym-release | awk '/^[<>]/{print $$2}' | sort -u | tr '\n' ' '); \
@@ -348,9 +387,41 @@ modcal: tests/modcal_tail_test.c src/radio/modcal_tail.h
 #       dadd/dsub/d2iz/ui2d, the very routines stock itself calls. Reintroducing float MATH here
 #       would silently change a modulator gain, so this half is a hard FAIL.
 #   (b) FP REGISTER USE — currently NON-ZERO and reported, not failed. GCC emits `vldr/vstr d7` as an
-#       8-byte block move in sha512 / x25519 / scalarmult / wait_key. Those set CONTROL.FPCA exactly
+#       8-byte block move (which functions get one depends on the compiler; ed25519's modL, for one). Those set CONTROL.FPCA exactly
 #       as arithmetic does, so the FP context is NEVER confined to the modulator maths — which is
 #       why PendSV_Handler now saves the FP context per thread rather than relying on "no floats".
+# THE COMPRESSED CONSOLE TEXT PRINTS WHAT THE SOURCE SAYS (see ZT_DIR above). POST-LINK: it reads monitor.elf.
+#   check_ztext.py: every rewritten call decoded on the host by the firmware's own decoder against its literal (read by
+#   the host compiler), and every string decoded out of the image's tables by an independent decoder. Its --selftest
+#   (run with the other gates' by gateselftests) plants a decoder fault, a flipped code, a wrong expected literal, a
+#   changed image byte and a rewrite that found too few calls, on a synthetic unit, and each must FAIL.
+#   Then the route itself: main.c compiled through its unmodified preprocessed text must be the same image, byte for
+#   byte, as main.c compiled directly (and must differ from monitor.bin, or the comparison proves nothing).
+#   The two identity images carry the console text UNCOMPRESSED, ~50 KB more than monitor.bin, so they link into an app
+#   region 64 KB longer (ZT_ID_LD: the app script with that one length raised, and the two asserts that bound the real
+#   region's length dropped). They are compared with each other and never flashed; monitor.elf links into the real
+#   region with every assert, so the image that ships is bounded as before. Without it the check failed whenever the
+#   plain image outgrew the flash, which says nothing about the rewrite.
+ZT_ID_LD      = $(ZT_DIR)/ident_app.ld
+ZT_ID_LDFLAGS = $(patsubst $(BLINK)/gd32f303_app.ld,$(ZT_ID_LD),$(patsubst -Wl$(comma)-Map=monitor.map,-Wl$(comma)-Map=$(ZT_DIR)/ident.map,$(LDFLAGS)))
+ztextcheck: monitor.elf
+	@python3 ../../tools/check_ztext.py
+	@sed -e 's/^\(  FLASH (rx)  : ORIGIN = 0x[0-9A-Fa-f]*, LENGTH = [0-9]*K\)/\1 + 64K/' \
+	     -e '/^ASSERT(ORIGIN(FLASH) + LENGTH(FLASH) <= _cfg_pages_base,/,+1d' -e '/^ASSERT(_dfu_stage_base + LENGTH(FLASH) <= _font_base,/,+1d' \
+	     $(BLINK)/gd32f303_app.ld > $(ZT_ID_LD)
+	@[ "$$(grep -c 'LENGTH = [0-9]*K + 64K' $(ZT_ID_LD))" = 1 ] && ! grep -q '^ASSERT(.*LENGTH(FLASH)' $(ZT_ID_LD) \
+	 || { echo "ztextcheck BROKEN: the identity link script was not made (the app script's FLASH line or its two length asserts moved)"; exit 1; }
+	@$(CC) $(CFLAGS) $(EXTRA) $(FAULTFLAG) -E main.c -o $(ZT_DIR)/ident.i \
+	 && $(CC) $(CFLAGS) $(EXTRA) $(FAULTFLAG) $(ZT_ID_LDFLAGS) $(SRC) -o $(ZT_DIR)/ident-c.elf -lgcc > $(ZT_DIR)/ident.log 2>&1 \
+	 && $(CC) $(CFLAGS) $(EXTRA) $(FAULTFLAG) $(ZT_ID_LDFLAGS) $(patsubst main.c,$(ZT_DIR)/ident.i,$(SRC)) -o $(ZT_DIR)/ident-i.elf -lgcc >> $(ZT_DIR)/ident.log 2>&1 \
+	 || { tail -20 $(ZT_DIR)/ident.log; echo "ztextcheck FAILED: the identity build does not compile"; exit 1; }
+	@$(OBJCOPY) -O binary $(ZT_DIR)/ident-c.elf $(ZT_DIR)/ident-c.bin && $(OBJCOPY) -O binary $(ZT_DIR)/ident-i.elf $(ZT_DIR)/ident-i.bin
+	@cmp -s $(ZT_DIR)/ident-c.bin $(ZT_DIR)/ident-i.bin || { echo "ztextcheck FAILED: main.c compiled through its preprocessed text is a different image — the rewrite would not be the only change"; exit 1; }
+	@$(OBJCOPY) -O binary monitor.elf $(ZT_DIR)/ident-z.bin && ! cmp -s $(ZT_DIR)/ident-c.bin $(ZT_DIR)/ident-z.bin \
+	 || { echo "ztextcheck BROKEN: the compressed image equals the plain one — the comparison above proves nothing"; exit 1; }
+	@rm -f $(ZT_DIR)/ident*.elf $(ZT_DIR)/ident*.bin $(ZT_DIR)/ident.map $(ZT_DIR)/ident.i $(ZT_ID_LD)
+	@echo "ztextcheck: PASS — main.c compiled through its preprocessed text is main.c compiled directly, byte for byte (so the rewrite is the only change)"
+
 # A RAM FUNCTION MUST NEVER BRANCH INTO FLASH. ramfunc_dfu_install rewrites the
 #   app while running; a `static inline` wdt_kick_now compiled as a veneer call into the page it had just
 #   overwritten, and bricked radios whenever old/new images differed there. POST-LINK (reads the .elf),
@@ -505,6 +576,7 @@ gateselftests: compilecheck
 	@python3 ../../tools/check_callopen.py --selftest
 	@python3 ../../tools/check_ramfunc_calls.py --selftest
 	@python3 ../../tools/check_retired_cmds.py --selftest
+	@python3 ../../tools/ztext.py --selftest >/dev/null || { echo "ztext --selftest FAILED (the console-text compressor: tokens, rewrite invariance, codec)"; exit 1; }
 	@python3 ../../tools/check_nand_write.py --selftest
 	@python3 ../tools/mon_client.py --selftest >/dev/null || { echo "mon_client --selftest FAILED (reply framing)"; exit 1; }
 	@# the NAND backup / arm / verify + font-load protocol (nandlib: CRC, chunk parser, image loader, arm control, fonts on
@@ -548,6 +620,8 @@ gateselftests: compilecheck
 	   out=$$(python3 $$r --selftest 2>&1) || { echo "$$out" | tail -40; echo "recipe selftest FAILED: $$r"; exit 1; }; done
 	@# the bench selftest's HOST suites (T16-T28, radios stubbed) guard every teardown restore: run here too
 	@python3 ../../bench/recipes/selftest.py --host >/dev/null || { echo "selftest.py --host FAILED (T16-T28 teardown restores + recipe arg checks, stubbed)"; exit 1; }
+	@# the site file's members (the bench's monitor radios), the tx/rx aliases and every site refusal, each proven by a mutant
+	@python3 ../../tools/benchlib.py --selftest >/dev/null || { echo "benchlib --selftest FAILED (site members, aliases, refusals)"; exit 1; }
 
 # NO ORPHANED UNITS. Six finished, host-tested subsystems were sitting outside the image because
 # nothing #included them; an orphan compiles clean, passes its host tests and shows no symptom.
@@ -846,6 +920,17 @@ BFHRV_MUTS = \
   's/    return waits_now || (deferred \&\& call_up);/    return waits_now || deferred;/' \
   's/    return waits_now || (deferred \&\& call_up);/    return waits_now;/' \
   's/    return waits_now || (deferred \&\& call_up);/    return deferred \&\& call_up;/'
+# THE BUSY HOLD'S RANDOM BACKOFF (src/ui/busy_backoff.h): two radios held by one call key together about 1 in BB_SLOTS
+# times when it ends, not every time. busybackoffhost simulates them; the fixed guard alone (BB_FAULT_FIXED_GUARD) must
+# FAIL it; and the front panel's busy hold must be the code that draws it (main.c ptt_busy_gate).
+busybackoffhost:
+	@gcc -O2 $(HOSTW) -std=c11 -DBB_SRC='"busy_backoff.h"' tests/busybackoffhost.c -o /tmp/mon_busybackoffhost && /tmp/mon_busybackoffhost > /dev/null
+	@gcc -O2 -w -std=c11 -DBB_FAULT_FIXED_GUARD -DBB_SRC='"busy_backoff.h"' tests/busybackoffhost.c -o /tmp/mon_busybackoffhost_mut || { echo "  FAULT-INJECT BROKEN: BB_FAULT_FIXED_GUARD does not compile"; exit 1; }; \
+	  if /tmp/mon_busybackoffhost_mut > /dev/null 2>&1; then echo "  FAULT-INJECT FAILED: the fixed guard alone passed busybackoffhost"; exit 1; fi
+	@grep -q 'if(!bb_clear(&g_ptt_bb, k_ticks, rid_dmr_id() ^ DWT_CYCCNT)) return 0;' main.c && grep -q '        bb_busy(&g_ptt_bb);' main.c \
+	  || { echo "busybackoffhost: main.c ptt_busy_gate no longer draws the backoff (bb_clear / bb_busy) — a held press keys the instant the channel clears"; exit 1; }
+	@echo "busybackoffhost: OK — two held radios no longer key together every time (the fixed guard alone FAILS); main.c's busy hold draws the backoff"
+
 bfhrvhost:
 	@gcc -O2 $(HOSTW) -std=c11 -I$(CRYPTO) -DBFH_RV_SRC='"bfh_rv.h"' tests/bfhrvhost.c -o /tmp/mon_bfhrvhost && /tmp/mon_bfhrvhost > /dev/null
 	@n=0; for m in $(BFHRV_MUTS); do n=$$((n+1)); sed "$$m" src/hopping/bfh_rv.h > /tmp/bfh_rv_mut.h; \
@@ -1196,7 +1281,7 @@ settingsstorehost:
 	  if /tmp/mon_settingsstorehost_mut3 > /dev/null 2>&1; then echo "  FAULT-INJECT FAILED: a row-less read counted out-of-range passed settingsstorehost"; exit 1; fi
 	@# the memory channels (src/ui/channels.inc.c, included REAL by settingsstorehost): each mutant is a way the channel model
 	@# could silently lose or misplace an operator's setting — every one must FAIL the test.
-	@for m in PREFS_FAULT_CHAN_FIELDS_IN_PREFS CHAN_FAULT_NO_LEAVE_WRITEBACK CHAN_FAULT_MIGRATE_ZERO CHAN_FAULT_NO_SAVE_WRITEBACK \
+	@for m in CHAN_FAULT_NET_PREFER_ONLY PREFS_FAULT_CHAN_FIELDS_IN_PREFS CHAN_FAULT_NO_LEAVE_WRITEBACK CHAN_FAULT_MIGRATE_ZERO CHAN_FAULT_NO_SAVE_WRITEBACK \
 	          CHAN_FAULT_BOOT_KEEPS_LOADS CHAN_FAULT_WRITEBACK_ALL SETAP_FAULT_CHAN_EDIT_UNMARKED \
           PREFS_FAULT_TONES_IN_PREFS CHAN_FAULT_TONES_NOT_WRITTEN CHAN_FAULT_TONES_NOT_APPLIED CHAN_FAULT_BOOT_NO_TONES \
 	          CHAN_FAULT_TXF_NOT_WRITTEN CHAN_FAULT_TXOFF_NOT_APPLIED CHAN_FAULT_BOOT_NO_TXOFF \
@@ -1207,7 +1292,7 @@ settingsstorehost:
 	          CHAN_FAULT_PLAN_NOT_SELECTED CHAN_FAULT_PLAN_EDIT_CARRIED CHAN_FAULT_BOOT_NO_PLAN CHAN_FAULT_NEW_NO_PLAN BPC_FAULT_V1_MS_ZERO BPC_FAULT_ON_DROPPED BPC_FAULT_FLAG_DROPPED \
 	          BPC_FAULT_BASE_UNFILTERED BPC_FAULT_WIPE_KEEPS CHAN_FAULT_FH_NOT_WRITTEN CHAN_FAULT_FH_NOT_APPLIED CHAN_FAULT_BOOT_NO_FH CHAN_FAULT_FH_NO_MIGRATE \
 	          CHAN_FAULT_GET_FH_IS_BFH \
-	          PB_FAULT_NO_LOAD PB_FAULT_DIRTY_ON_HEARD PB_FAULT_PAIR_KEEPS_ROSTER PB_FAULT_LABEL_NO_ID PB_FAULT_PAIR_SAME_TIME PB_FAULT_JOIN_IGNORES_HEARD \
+	          PB_FAULT_NO_LOAD PB_FAULT_HOURS_NO_LOAD PB_FAULT_HOURS_NOT_STORED PB_FAULT_DIRTY_ON_HEARD PB_FAULT_PAIR_KEEPS_ROSTER PB_FAULT_LABEL_NO_ID PB_FAULT_PAIR_SAME_TIME PB_FAULT_JOIN_IGNORES_HEARD \
 	          CHAN_FAULT_ENC_DIR_FLIPPED CHAN_FAULT_ENC_PC9_STEPS CHAN_FAULT_ENC_RISING_ONLY CHAN_FAULT_KNOB_IGNORES_MENU \
 	          PREFS_FAULT_CONCEAL_READS_LIVE PREFS_FAULT_CONCEAL_NOT_STORED CHAN_FAULT_CONSOLE_0BASED \
 	          PREFS_FAULT_SWITCH_READS_LIVE PREFS_FAULT_SWITCH_NOT_STORED \
@@ -1239,6 +1324,56 @@ planmenuhost:
 # shared seam tests/nvhost_seam.h): the settings save keeps the STORED seed; a record the store holds but cannot read is NOT rewritten
 # by the settings save or the partial rewrite (one NAND read error + a menu edit lost the pairing key); another version is
 # replaced. The mutant must FAIL it.
+# nidhost (R-C4): the net identity (net_ident.inc.c) and the DMR ID freeze on the chip model, with the REAL radio record
+# (radio_cfg.inc.c), the one DMR ID setter and the LC builder (radio_id.inc.c) and the receiver's LC parse
+# (call_accept.inc.c): migration (index = the stored role, frozen ID = the one in use), the freeze and its lifting by
+# `cfg wipe`, a new key / a new role, another key's record, the voice key's sender = the LC's SRC. Then the DOWNGRADE,
+# across two builds sharing one chip image: this build provisions; nidhost_old is the previous release's store (36
+# objects: NVO_NID unknown) running the radio record's load and saves — it must find the seed and keep it through its
+# saves and two compactions (which drop NVO_NID), or re-pair; this build boots again and must hold the identity of the
+# key it finds (a DMR ID changed meanwhile: the frozen one stays and encrypted TX is refused, never silent).
+# R-C3: each fault below must FAIL, in the check that guards it: fault|check text.
+NIDHOST_SRC  = -I$(CRYPTO) tests/nidhost.c $(CRYPTO)/sha256.c $(CRYPTO)/kdf.c $(CRYPTO)/aes256.c
+NIDHOST_CC   = gcc -O2 $(HOSTW) -Wno-unused-function -std=c11
+NIDHOST_MUTS = "NID_FAULT_IN_RC|the previous release finds the stored seed" "NID_FAULT_NO_KCV|an identity for THAT key" \
+               "NID_FAULT_FREEZE_BYPASSED|freeze:" "RID_FAULT_TX_SRC_IS_DST|txkey:" "NID_FAULT_GRANT_ANY_KEY|grant:"
+nidhost:
+	@$(NIDHOST_CC) $(NIDHOST_SRC) -o /tmp/mon_nidhost && $(NIDHOST_CC) -DNIDHOST_OLD -DNV_NOBJ=36 $(NIDHOST_SRC) -o /tmp/mon_nidhost_old
+	@/tmp/mon_nidhost unit > /tmp/mon_nidhost.out || { grep FAIL /tmp/mon_nidhost.out; echo "nidhost: FAILED"; exit 1; }
+	@for c in "compact 2310101" "repair 2310999" "none 2310101" "none 2310999"; do set -- $$c; \
+	  /tmp/mon_nidhost down1 /tmp/mon_nidhost.img > /tmp/mon_nidhost.out && /tmp/mon_nidhost_old down2 /tmp/mon_nidhost.img $$1 >> /tmp/mon_nidhost.out \
+	    && /tmp/mon_nidhost down3 /tmp/mon_nidhost.img $$1 $$2 >> /tmp/mon_nidhost.out \
+	    || { grep FAIL /tmp/mon_nidhost.out; echo "nidhost: the downgrade round trip ($$c) FAILED"; exit 1; }; done
+	@for f in $(NIDHOST_MUTS); do d=$${f%%|*}; want=$${f#*|}; \
+	  $(NIDHOST_CC) -w -D$$d $(NIDHOST_SRC) -o /tmp/mon_nidhost_fi || { echo "  FAULT-INJECT BROKEN: $$d does not compile"; exit 1; }; \
+	  { /tmp/mon_nidhost_fi unit; /tmp/mon_nidhost_fi down1 /tmp/mon_nidhost_fi.img; /tmp/mon_nidhost_old down2 /tmp/mon_nidhost_fi.img repair; \
+	    /tmp/mon_nidhost_fi down3 /tmp/mon_nidhost_fi.img repair 2310999; } > /tmp/mon_nidhost_fi.out 2>&1; \
+	  grep -q "FAIL .*$$want" /tmp/mon_nidhost_fi.out || { echo "  FAULT-INJECT FAILED: -D$$d did not fail '$$want'"; exit 1; }; \
+	done
+	@echo "nidhost: OK — migration, the freeze, key/role follow, a granted index (kept with its key, used only under it), the sender = the LC's SRC; the downgrade keeps the seed (saves, compaction, re-pair); 5 mutants FAIL"
+
+# nreghost (R-C4): the net's member registry (src/hopping/net_reg.inc.c) and a join's commit (net_ident.inc.c
+# nid_join_commit) on the chip model, with the REAL radio record, DMR ID setter and identity and crypto-core's registry:
+# a pair's migration (and the invite refused while a member's ID is unknown), admission rules, the write-ahead grant
+# across a power cut, a takeover's and a lost registry's skip, only the master invites, the roster's members (indices
+# given by hand) taken in before a grant, the commit's identity-before-key across a cut, the granted index in force for
+# a join's root before it is stored, a new net's registry, the wipe. R-C3: each fault below must FAIL, in the check that
+# guards it.
+NREGHOST_SRC  = -I$(CRYPTO) tests/nreghost.c $(CRYPTO)/sha256.c $(CRYPTO)/kdf.c $(CRYPTO)/aes256.c $(CRYPTO)/registry.c
+NREGHOST_CC   = gcc -O2 $(HOSTW) -Wno-unused-function -std=c11
+NREGHOST_MUTS = "NREG_FAULT_GRANT_UNSAVED|writeahead:" "NREG_FAULT_FORCE_NO_SKIP|a forced takeover skips" \
+                "NREG_FAULT_LOST_NO_SKIP|a LOST registry" "NREG_FAULT_INVITE_ANY|not the net's master" \
+                "NID_FAULT_JOIN_KEY_FIRST|a cut inside the commit" "NID_FAULT_GRANT_LOST|its GRANTED index" \
+                "NREG_FAULT_ROSTER_IGNORED|past every index the roster" "NID_FAULT_JOIN_ROLE_IDX|the joined root in use"
+nreghost:
+	@$(NREGHOST_CC) $(NREGHOST_SRC) -o /tmp/mon_nreghost && /tmp/mon_nreghost > /tmp/mon_nreghost.out || { grep FAIL /tmp/mon_nreghost.out; echo "nreghost: FAILED"; exit 1; }
+	@for f in $(NREGHOST_MUTS); do d=$${f%%|*}; want=$${f#*|}; \
+	  $(NREGHOST_CC) -w -D$$d $(NREGHOST_SRC) -o /tmp/mon_nreghost_fi || { echo "  FAULT-INJECT BROKEN: $$d does not compile"; exit 1; }; \
+	  /tmp/mon_nreghost_fi > /tmp/mon_nreghost_fi.out 2>&1; \
+	  grep -q "FAIL .*$$want" /tmp/mon_nreghost_fi.out || { echo "  FAULT-INJECT FAILED: -D$$d did not fail '$$want'"; exit 1; }; \
+	done
+	@echo "nreghost: OK — migration, admission, the write-ahead grant across a cut, takeover / lost skips, master-only invite, the roster's members, the join's commit across a cut, the joined root's index; 8 mutants FAIL"
+
 radiocfghost:
 	@gcc -O2 $(HOSTW) -Wno-unused-function -std=c11 -I$(CRYPTO) tests/radiocfghost.c $(CRYPTO)/sha256.c -o /tmp/mon_radiocfghost && /tmp/mon_radiocfghost > /dev/null
 	@for m in RC_FAULT_OVERWRITE_UNREADABLE; do \
@@ -1304,7 +1439,7 @@ SETAP_MUTS = 's/    if (!SETAP_MENU_OPEN()) { g_setap_view_dropped++; return 0; 
              's/                        g_voc_opt = (uint8_t)c->val;            return SETAP_OK;/                        return SETAP_OK;/' \
              's/    case SET_VOCODER:  if (c->val >= VOC_OPT_N) return SETAP_BAD;/    case SET_VOCODER:/' \
              's/                          settings_defer(SET_RX_TONE, c->val);//' \
-             's/                        call_identity_follow();                  return SETAP_OK;/                        return SETAP_OK;/' \
+             's/    case SET_RADIO_ID: { const int r = rid_set_dmr_id(c->val);/    case SET_RADIO_ID: { const int r = 1; g_dmr_id = c->val \& 0x00FFFFFFu;/' \
              's/            g_bp_save_pending = 1u;//' \
              's/g_sql_lvl       = (uint8_t)c->val; settings_defer(SET_SQUELCH, c->val);/g_sql_lvl       = (uint8_t)c->val;/' \
              's/        case SET_SQUELCH:  rf_squelch_live(); break;//' \
@@ -1357,8 +1492,8 @@ ctlburstrxhost:
 
 # bpwrxhost: the REAL bpw_rx_ctl (src/hopping/bandplan_wire.inc.c) + mastership + control crypto — the plan handover's
 # receive decisions in BOTH version orders. A refused pairing plan must not be ACKed whichever side is newer.
-BPWRX_MUTS = BPW_FAULT_FLAGS_DROPPED BPW_FAULT_UNDO_ROLLS_ID BPW_FAULT_ADOPT_KEEPS_HEARD BPW_FAULT_ADOPT_NO_RELAND BPW_FAULT_COMPLETE_STALE_VERSION BPW_FAULT_ADVERT_RAISES_TERM BPW_FAULT_PUSH_ONE_CHECK BPW_FAULT_HO_STARTS_OCCUPIED BPW_FAULT_ADOPT_PER_ADVERT BPW_FAULT_HO_NO_EXCL BPW_FAULT_ABORT_RUNNING_ONLY BPW_FAULT_UNDO_NO_RESTORE BPW_FAULT_PAIR_VERSION_GATED BPW_FAULT_REFUSAL_ACKED BPW_FAULT_REFUSAL_NOT_STICKY BPW_FAULT_REPLAY_ACKED BPW_FAULT_NET_UNCHECKED
-BPWRX_SRC = tests/bpwrxhost.c $(CRYPTO)/control.c $(CRYPTO)/aes256.c $(CRYPTO)/sha256.c $(CRYPTO)/kdf.c
+BPWRX_MUTS = BPW_FAULT_GRANT_WITHOUT_PLAN BPW_FAULT_STEPDOWN_UNSAVED BPW_FAULT_ADOPT_KEEPS_MASTER BPW_FAULT_NET_TAKE_CC BPW_FAULT_FILE_IN_USE BPW_FAULT_JOIN_SEIZES BPW_FAULT_GRANT_WITHOUT_REG NREG_FAULT_CONFLICT_SILENT BPW_FAULT_FLAGS_DROPPED BPW_FAULT_UNDO_ROLLS_ID BPW_FAULT_ADOPT_KEEPS_HEARD BPW_FAULT_ADOPT_NO_RELAND BPW_FAULT_COMPLETE_STALE_VERSION BPW_FAULT_ADVERT_RAISES_TERM BPW_FAULT_PUSH_ONE_CHECK BPW_FAULT_HO_STARTS_OCCUPIED BPW_FAULT_ADOPT_PER_ADVERT BPW_FAULT_HO_NO_EXCL BPW_FAULT_ABORT_RUNNING_ONLY BPW_FAULT_UNDO_NO_RESTORE BPW_FAULT_PAIR_VERSION_GATED BPW_FAULT_REFUSAL_ACKED BPW_FAULT_REFUSAL_NOT_STICKY BPW_FAULT_REPLAY_ACKED BPW_FAULT_NET_UNCHECKED
+BPWRX_SRC = tests/bpwrxhost.c $(CRYPTO)/control.c $(CRYPTO)/aes256.c $(CRYPTO)/sha256.c $(CRYPTO)/kdf.c $(CRYPTO)/registry.c
 bpwrxhost:
 	@gcc -O2 -w -std=c11 -I. -I$(CRYPTO) $(BPWRX_SRC) -o /tmp/mon_bpwrxhost && /tmp/mon_bpwrxhost > /dev/null
 	@for d in $(BPWRX_MUTS); do \
@@ -1380,15 +1515,21 @@ ctlseqhost:
 	  if /tmp/mon_ctlseqhost_mut > /dev/null 2>&1; then echo "  FAULT-INJECT FAILED: -D$$d passed ctlseqhost"; exit 1; fi; done
 
 # R-C3: accepting any proof, or saving before the plan is delivered, must FAIL pairwirehost
-PAIRW_MUTS = PAIRW_FAULT_ARMS_OUTSIDE_DMR PAIR_FAULT_KC_NO_FLAGS PAIR_FAULT_TAG_ANY PAIR_FAULT_COMMIT_EARLY PAIR_FAULT_NOPLAN_NO_QUIET PAIRW_FAULT_PARK_RESAVE PAIR_FAULT_NO_HO_ABORT PAIRW_FAULT_RUNG_RESTARTS PAIRW_FAULT_CONFIRM_RESTARTS PAIRW_FAULT_ANSWER_KEEPS_CLIMBING PAIRW_FAULT_LINGER_NOT_LOW PAIR_FAULT_REFUSAL_IGNORED PAIRW_FAULT_REFUSAL_OUTLIVES PAIR_FAULT_RESTORE_KEYED PAIR_FAULT_RESTORE_NO_BANDMAP PAIRW_FAULT_MANUAL_UNCANCELLABLE PAIRW_FAULT_CANCEL_KEEPS_PENDING PAIRW_FAULT_CANCEL_KEEPS_KEX PAIRW_FAULT_FINISH_KEEPS_KEX PAIR_FAULT_ARM_NO_BANDMAP PAIRW_FAULT_WIZ_SURVIVES_MODE PAIRW_FAULT_UNDECIDED_SILENT PAIRW_FAULT_UNDECIDED_SILENT_JOIN PAIRW_FAULT_MODE_UNDOES_DECIDED PAIRW_FAULT_OFFER_WAITS_QUIET PAIR_FAULT_PARK_RETUNES_OFF_DMR PAIRW_FAULT_REFUSE_ENDS_LINGER PAIRW_FAULT_LINGER_OFF_DMR PAIRW_FAULT_HO_FAIL_AS_MODE PAIRW_FAULT_NOCLOCK_AS_PLAN PAIRW_FAULT_MODE_CHANGE_ALLOWED PAIRW_FAULT_RETUNE_ALLOWED \
+PAIRW_MUTS = PAIRW_FAULT_ARMS_OUTSIDE_DMR PAIR_FAULT_KC_NO_FLAGS PAIR_FAULT_TAG_ANY PAIR_FAULT_COMMIT_EARLY PAIR_FAULT_NOPLAN_NO_QUIET PAIRW_FAULT_PARK_RESAVE PAIR_FAULT_NO_HO_ABORT PAIRW_FAULT_RUNG_RESTARTS PAIRW_FAULT_CONFIRM_RESTARTS PAIRW_FAULT_ANSWER_KEEPS_CLIMBING PAIRW_FAULT_LINGER_NOT_LOW PAIR_FAULT_REFUSAL_IGNORED PAIRW_FAULT_REFUSAL_OUTLIVES PAIR_FAULT_RESTORE_KEYED PAIR_FAULT_RESTORE_NO_BANDMAP PAIRW_FAULT_MANUAL_UNCANCELLABLE PAIRW_FAULT_CANCEL_KEEPS_PENDING PAIR_FAULT_ARM_NO_BANDMAP PAIRW_FAULT_WIZ_SURVIVES_MODE PAIRW_FAULT_UNDECIDED_SILENT PAIRW_FAULT_UNDECIDED_SILENT_JOIN PAIRW_FAULT_MODE_UNDOES_DECIDED PAIRW_FAULT_OFFER_WAITS_QUIET PAIR_FAULT_PARK_RETUNES_OFF_DMR PAIRW_FAULT_REFUSE_ENDS_LINGER PAIRW_FAULT_LINGER_OFF_DMR PAIRW_FAULT_HO_FAIL_AS_MODE PAIRW_FAULT_NOCLOCK_AS_PLAN PAIRW_FAULT_MODE_CHANGE_ALLOWED PAIRW_FAULT_RETUNE_ALLOWED \
   PAIR_FAULT_TAKE_KEEPS_CC PAIR_FAULT_TAKE_KEEPS_TS PAIR_FAULT_GIVEBACK_KEEPS_TAKE PAIR_FAULT_GIVEBACK_STAYS_DMR PAIR_FAULT_TAKE_NO_REARM \
   PAIR_FAULT_PARK_NO_GIVEBACK PAIR_FAULT_SWITCH_NEVER_FAILS PAIR_FAULT_CANCEL_MISSES_SWITCH PAIR_FAULT_CHAN_ANY_BAND
 # the take-over (Cc 1 / Slot 1, the receive follows it, the give-back on every exit, the FM->DMR start and its
-# failure/cancel) and the operator-set pairing channel: each guard above must FAIL pairwirehost when removed
+# failure/cancel) and the operator-set pairing channel: each guard above must FAIL pairwirehost when removed.
+# The join (PAIR_VER 3): both DMR IDs bound in the proofs, a v2 radio said, the inviter re-rooting, a registry refusal
+# ignored, the invite's checks skipped, the registry not sent to the net after a join, the joined root used under the
+# role's index, the inviter "proved" by a message under the joiner's previous key — each must FAIL pairwirehost.
+PAIRW_MUTS += PAIR_FAULT_KC_NO_IDS PAIRW_FAULT_OLDVER_SILENT PAIR_FAULT_JOIN_REROOTS PAIRW_FAULT_REFUSAL_IGNORED \
+  PAIRW_FAULT_INVITE_UNCHECKED PAIRW_FAULT_JOIN_NO_BCAST PAIRW_FAULT_JOIN_IDX_NOT_LIVE PAIRW_FAULT_JOIN_PROVED_BY_MSG
+PAIRW_SRC = tests/pairwirehost.c $(CRYPTO)/sha256.c $(CRYPTO)/kdf.c $(CRYPTO)/aes256.c $(CRYPTO)/kex.c $(CRYPTO)/curve25519.c
 pairwirehost:
-	@gcc -O2 $(HOSTW) -std=c11 -I$(CRYPTO) tests/pairwirehost.c $(CRYPTO)/sha256.c $(CRYPTO)/kdf.c $(CRYPTO)/aes256.c -o /tmp/mon_pairwirehost && /tmp/mon_pairwirehost > /dev/null
+	@gcc -O2 $(HOSTW) -std=c11 -I$(CRYPTO) $(PAIRW_SRC) -o /tmp/mon_pairwirehost && /tmp/mon_pairwirehost > /dev/null
 	@for d in $(PAIRW_MUTS); do \
-	  gcc -O2 -w -std=c11 -D$$d -I$(CRYPTO) tests/pairwirehost.c $(CRYPTO)/sha256.c $(CRYPTO)/kdf.c $(CRYPTO)/aes256.c -o /tmp/mon_pairwirehost_mut \
+	  gcc -O2 -w -std=c11 -D$$d -I$(CRYPTO) $(PAIRW_SRC) -o /tmp/mon_pairwirehost_mut \
 	    || { echo "  FAULT-INJECT BROKEN: -D$$d does not COMPILE"; exit 1; }; \
 	  if /tmp/mon_pairwirehost_mut > /dev/null 2>&1; then echo "  FAULT-INJECT FAILED: -D$$d passed pairwirehost"; exit 1; fi; done
 	@# the ASKERS (pairwirehost proves the predicate; these are the doors it guards — R-C6, a check armed on one path)
@@ -1410,7 +1551,10 @@ CTLM_MUTS = \
   's/g_ctlm_reject++; g_ctlm_rej_stale++; ctlm_note_skew();/g_ctlm_reject++; g_ctlm_rej_stale++;/' \
   's/g_ctlm_last_oow = 1; ctlm_note_skew();/g_ctlm_last_oow = 1;/' \
   's/(uint32_t)(xch_now() - g_ctlm_skew_tk) < within_ms/1/' \
-  's/^\#define CTLM_SLOTS 16 /\#define CTLM_SLOTS 8 /;s/^_Static_assert(CTLM_SLOTS/\/\/ _Static_assert(CTLM_SLOTS/' \
+  's/      if (v == AESFH_RW_DUP) { g_ctlm_dup++; g_ctlm_rej_type = t; return 0; }/      if (v == AESFH_RW_DUP) { g_ctlm_dup++; g_ctlm_rej_type = t; g_ctlm_last_authentic = 0; return 0; }/' \
+  's/      if (v == AESFH_RW_DUP) { g_ctlm_dup++; g_ctlm_rej_type = t; return 0; }/      if (v == AESFH_RW_DUP) { g_ctlm_dup++; return 0; }/' \
+  's/          g_ctlm_last_authentic = 0;                           \/\* no ACK \*\//          (void)0;/' \
+  's/if (idx != nid_my_idx(v3lease_role())) return CTLM_ENC_IDX;/if (idx != (uint16_t)v3lease_role()) return CTLM_ENC_IDX;/' \
   's/if (ctlm_last_block_flagged()) g_ctlm_rej_air++; else g_ctlm_rej_auth++;/g_ctlm_rej_auth++;/' \
   's/(1u << (g_ctlb_rx.want - 1u))/(1u << 0)/' \
   's/^    g_ctlm_last_authentic = 0;$$/    (void)0;/' \
@@ -1419,16 +1563,20 @@ CTLM_MUTS = \
   's/if (g_ctlm_last_authentic \&\& bpw_pair_withholds(g_ctlm_rej_type)) ctlb_resp_refuse();/(void)0;/' \
   's/    if (!v3lease_assigned())  return CTLM_ENC_NOROLE;/    (void)v3lease_assigned;/' \
   's/    if (ctl_seq_exhausted())  return CTLM_ENC_CTR_OUT;/    (void)ctl_seq_exhausted;/' \
-  's/    else if (w == CTLM_ENC_NOROLE) g_ctlm_enc_norole++;/    else if (w == CTLM_ENC_NOROLE) g_ctlm_enc_norole += 2;/'
+  's/    else if (w == CTLM_ENC_NOROLE) g_ctlm_enc_norole++;/    else if (w == CTLM_ENC_NOROLE) g_ctlm_enc_norole += 2;/' \
+  's/if (xch_busy(XCH_PAIR_REPLY) \&\& pair_msg_proves())/if (xch_busy(XCH_PAIR_REPLY))/'
 ctlmsghost:
-	@gcc -O2 $(HOSTW) -std=c11 -I$(CRYPTO) tests/ctlmsghost.c $(CRYPTO)/control.c $(CRYPTO)/sha256.c $(CRYPTO)/aes256.c $(CRYPTO)/kdf.c -o /tmp/mon_ctlmsghost && /tmp/mon_ctlmsghost > /dev/null
+	@gcc -O2 $(HOSTW) -std=c11 -I$(CRYPTO) tests/ctlmsghost.c $(CRYPTO)/control.c $(CRYPTO)/sha256.c $(CRYPTO)/aes256.c $(CRYPTO)/kdf.c $(CRYPTO)/replay_window.c -o /tmp/mon_ctlmsghost && /tmp/mon_ctlmsghost > /dev/null
 	@n=0; for m in $(CTLM_MUTS); do n=$$((n+1)); sed "$$m" src/network/ctl_msg.inc.c > /tmp/ctlm_mut.inc.c; \
 	  if cmp -s src/network/ctl_msg.inc.c /tmp/ctlm_mut.inc.c; then echo "  FAULT-INJECT FAILED: ctl_msg mutant $$n did not apply"; exit 1; fi; \
-	  gcc -O2 -w -std=c11 -I. -I$(CRYPTO) -DCTLM_SRC='"/tmp/ctlm_mut.inc.c"' tests/ctlmsghost.c $(CRYPTO)/control.c $(CRYPTO)/sha256.c $(CRYPTO)/aes256.c $(CRYPTO)/kdf.c -o /tmp/mon_ctlmsghost_mut || { echo "  FAULT-INJECT BROKEN: mutant $$n does not compile"; exit 1; }; \
+	  gcc -O2 -w -std=c11 -I. -I$(CRYPTO) -DCTLM_SRC='"/tmp/ctlm_mut.inc.c"' tests/ctlmsghost.c $(CRYPTO)/control.c $(CRYPTO)/sha256.c $(CRYPTO)/aes256.c $(CRYPTO)/kdf.c $(CRYPTO)/replay_window.c -o /tmp/mon_ctlmsghost_mut || { echo "  FAULT-INJECT BROKEN: mutant $$n does not compile"; exit 1; }; \
 	  if /tmp/mon_ctlmsghost_mut > /dev/null 2>&1; then echo "  FAULT-INJECT FAILED: ctl_msg mutant $$n passed ctlmsghost"; exit 1; fi; done; \
-	  gcc -O2 -w -std=c11 -I. -I$(CRYPTO) -DCTLB_FAULT_REFUSE_NOOP tests/ctlmsghost.c $(CRYPTO)/control.c $(CRYPTO)/sha256.c $(CRYPTO)/aes256.c $(CRYPTO)/kdf.c -o /tmp/mon_ctlmsghost_mut || { echo "  FAULT-INJECT BROKEN: mutant $$n does not compile"; exit 1; }; \
+	  gcc -O2 -w -std=c11 -I. -I$(CRYPTO) -DCTLB_FAULT_REFUSE_NOOP tests/ctlmsghost.c $(CRYPTO)/control.c $(CRYPTO)/sha256.c $(CRYPTO)/aes256.c $(CRYPTO)/kdf.c $(CRYPTO)/replay_window.c -o /tmp/mon_ctlmsghost_mut || { echo "  FAULT-INJECT BROKEN: mutant $$n does not compile"; exit 1; }; \
 	  if /tmp/mon_ctlmsghost_mut > /dev/null 2>&1; then echo "  FAULT-INJECT FAILED: CTLB_FAULT_REFUSE_NOOP passed ctlmsghost"; exit 1; fi; n=$$((n+1)); \
-	  echo "ctlmsghost: OK — $$n mutants (a refused handover chunk still ACKed; exemption for every type, no exemption, stale/oow not marked as clock skew, mark never ages; replay table back to 8 slots; air damage counted as auth, wrong block judged; a length reject in no category, the reject snapshot cut to the derived length; stale authentic verdict, nospace ACKed; stale ACKed, C4 refused resend ACKed, K2-3 encrypted send with no v3 role, K17-2 own index accepted (supersedes K16-4), K17-1 replay table keyless, C18-5 a peer sharing our index unsaid) all FAIL"
+	  for d in AESFH_RW_FAULT_NO_WINDOW AESFH_RW_FAULT_EVICT AESFH_RW_FAULT_DUP_NEW; do \
+	    gcc -O2 -w -std=c11 -I. -I$(CRYPTO) -D$$d tests/ctlmsghost.c $(CRYPTO)/control.c $(CRYPTO)/sha256.c $(CRYPTO)/aes256.c $(CRYPTO)/kdf.c $(CRYPTO)/replay_window.c -o /tmp/mon_ctlmsghost_mut || { echo "  FAULT-INJECT BROKEN: $$d does not compile"; exit 1; }; \
+	    if /tmp/mon_ctlmsghost_mut > /dev/null 2>&1; then echo "  FAULT-INJECT FAILED: -D$$d (the replay window) passed ctlmsghost"; exit 1; fi; n=$$((n+1)); done; \
+	  echo "ctlmsghost: OK — $$n mutants (the per-sender replay window: no window, a current sender evicted, a duplicate processed; a duplicate not ACKed, a duplicate's type not kept for the withhold, a below-window counter ACKed; encrypted control gated on the role, not the granted index; a refused handover chunk still ACKed; exemption for every type, no exemption, stale/oow not marked as clock skew, mark never ages; air damage counted as auth, wrong block judged; a length reject in no category, the reject snapshot cut to the derived length; stale authentic verdict, nospace ACKed; stale ACKed, C4 refused resend ACKed, K2-3 encrypted send with no v3 role, K17-2 own index accepted (supersedes K16-4), K17-1 replay table keyless, C18-5 a peer sharing our index unsaid; a join's reply beacon ended by another net's message) all FAIL"
 
 burstroutecheck:
 	@python3 ../../tools/check_burst_route.py
@@ -1547,11 +1695,12 @@ pingtshost:
 	  gcc -O2 -w -std=c11 -I. -I$(CRYPTO) -DPW_SRC='"/tmp/pw_mut.inc.c"' tests/pingtshost.c $(CRYPTO)/control.c $(CRYPTO)/sha256.c $(CRYPTO)/aes256.c $(CRYPTO)/kdf.c -o /tmp/mon_pingtshost_pwmut || { echo "  FAULT-INJECT BROKEN: mutant $$n does not compile"; exit 1; }; \
 	  if /tmp/mon_pingtshost_pwmut > /dev/null 2>&1; then echo "  FAULT-INJECT FAILED: ping_wire mutant $$n passed pingtshost"; exit 1; fi; done; \
 	  echo "pingtshost: OK — $$n Auto Power mutants (no skew hold, no own-clock gate, real reply held, held without evidence, closed-check stall; no fast settle, no no-reply backoff, heard ignored) all FAIL"
-	@for d in TSW_FAULT_QUEUES_OUTSIDE_DMR PNG_FAULT_QUEUES_OUTSIDE_DMR TSW_FAULT_NO_LEARN TSW_FAULT_IDENT_UNREADY AP_FAULT_STARTS_AT_CURRENT; do \
+	@for d in TSW_FAULT_QUEUES_OUTSIDE_DMR PNG_FAULT_QUEUES_OUTSIDE_DMR TSW_FAULT_NO_LEARN TSW_FAULT_IDENT_UNREADY AP_FAULT_STARTS_AT_CURRENT \
+	          PNG_FAULT_TURN_MOD4 PNG_FAULT_STEP_FIXED PNG_FAULT_FOUR_ROWS PNG_FAULT_CLOSE_AT_TARGET PNG_FAULT_COUNT_TARGET TSW_FAULT_FIXED_WAIT TSW_FAULT_NOAUTH_ANSWERS TSW_FAULT_ONE_TURN TSW_FAULT_NO_QUIET; do \
 	  gcc -O2 -w -std=c11 -I. -I$(CRYPTO) -D$$d tests/pingtshost.c $(CRYPTO)/control.c $(CRYPTO)/sha256.c $(CRYPTO)/aes256.c $(CRYPTO)/kdf.c -o /tmp/mon_pingtshost_dmut \
 	    || { echo "  FAULT-INJECT BROKEN: -D$$d does not COMPILE"; exit 1; }; \
 	  if /tmp/mon_pingtshost_dmut > /dev/null 2>&1; then echo "  FAULT-INJECT FAILED: -D$$d passed pingtshost"; exit 1; fi; done; \
-	  echo "pingtshost: OK — 2 mutants (a time ask / a Radio Check + Auto Power probe queued outside DMR) + 2 (an identity not learned / sent while encryption is not ready) + 1 (Auto inherits the fixed level) FAIL"
+	  echo "pingtshost: OK — 2 mutants (a time ask / a Radio Check + Auto Power probe queued outside DMR) + 2 (an identity not learned / sent while encryption is not ready) + 1 (Auto inherits the fixed level) + 9 N-radio (Radio Check: four turns, a fixed window, four rows, closed before the last turn, #116 replies counted instead of the members it waits for; time sync: a fixed wait, an unsynced radio answers, one turn for all, no quieting) FAIL"
 # the range test (src/network/echo_rec.h, src/network/echo_wire.inc.c): EVERY ECHO_FAULT_ macro in the two sources is planted in turn (-D) and
 # must fail pingtshost — the list is READ FROM THE SOURCES, so a fault added there cannot be left unproven; fewer than 16 fails.
 	@n=0; for m in $$(grep -ohE 'ECHO_FAULT_[A-Z_]+' src/network/echo_rec.h src/network/echo_wire.inc.c | sort -u); do n=$$((n+1)); \
@@ -1960,7 +2109,7 @@ wirerecord:
 
 clean:
 	rm -f *.elf *.bin *.map
-	rm -rf release release.tmp
+	rm -rf release release.tmp $(ZT_DIR)
 
 # Every settable knob must actually DO something. A knob whose implementation was deleted still
 # echoes success from the console — the lying-knob class the TX/RX retirement left behind (49 of
@@ -2005,7 +2154,7 @@ cmdmanifest:
 cmdmanifestcheck:
 	python3 ../../tools/gen_cmd_manifest.py --check
 
-.PHONY: toolchaincheck privrefcheck benchguardcheck doclinkcheck hotflashcheck hotpath-update planmenuhost radiocfghost mutantloopcheck aahost fonthost fontcheck hopbandshost bfhtxclkhost bfhrvhost nandwritecheck nvstorehost subaudiohost literalcommentcheck relaystashhost compilecheck ctlseqhost bpwrxhost varianthost variantcheck analogstockcheck tbstcheck gpiormwcheck panelthreadcheck fhbandhost v3slothost beephost rxunderruncheck rxctxcheck tgatehost uptimeclockcheck pingtshost xchhost ctlkeyerscheck txkeydowncheck callopencheck retiredcmdcheck all flash spi flash-serial release clean frames provmapcheck cmdmanifest cmdmanifestcheck toolmanifest toolmanifestcheck undefcheck cpsdisc evttool recipecheck bootcheck knobconsumercheck hplcheck dmrentrycheck enhsoundcheck txkeydowncheck pa7check schedhost dtmfhost hopschedhost gpshost rtcfinehost rtcwiringcheck unitwiringcheck slotgatecheck panelownercheck radioidcheck usbstringscheck recipearitycheck drainmaskcheck screens screenscheck gateselftests recipeparsecheck recipecmdcheck bthost tshost pairhost callhost callfsmhost menuhost settingshost menurenderhost splashhost bootscreencheck callactioncheck encshadowcheck readmecheck rulescheck txpllcheck menusettercheck flashmapcheck settingsstorehost bandplanhost mastershiphost bandplanwirehost bandplanwirecheck databurstcheck settingsapplyhost ctlbursthost ctlbursttxhost ctlburstrxhost ctlmsghost pairwirehost burstroutecheck stampcheck fhtimingcheck painterlockcheck sqlevelcheck codecroutecheck usbspincheck macrocheck ackbudgetcheck noncecheck uiparitycheck keydowncheck rxarmcheck rxpostsynccheck gatefldcheck wdtrawcheck waitcheck capturecheck rxaudiocheck bandcheck routeordercheck armedcheck elapsedcheck usbcheck bootordercheck tonecheck localtonecheck sctlatchcheck pllwdcheck helpretiredcheck vocodertonecheck termrxcheck bandplancheck fhreportcheck wiretypecheck fieldlencheck scttypecheck rawwritecheck txprecheck rfinitcheck ackcheck panelcheck notationcheck faultcheck controlcheck ambelayout lcpi parse modcal novfp paths paths-update shadow knobs knobscheck wirehost wirehost-record wirecheck wirerecord
+.PHONY: busybackoffhost nidhost nreghost ztextcheck toolchaincheck hostcmdcheck privrefcheck benchguardcheck doclinkcheck hotflashcheck hotpath-update planmenuhost radiocfghost mutantloopcheck aahost fonthost fontcheck hopbandshost bfhtxclkhost bfhrvhost nandwritecheck nvstorehost subaudiohost literalcommentcheck relaystashhost compilecheck ctlseqhost bpwrxhost varianthost variantcheck analogstockcheck tbstcheck gpiormwcheck panelthreadcheck fhbandhost v3slothost beephost rxunderruncheck rxctxcheck tgatehost uptimeclockcheck pingtshost xchhost ctlkeyerscheck txkeydowncheck callopencheck retiredcmdcheck all flash spi flash-serial release clean frames provmapcheck cmdmanifest cmdmanifestcheck toolmanifest toolmanifestcheck undefcheck cpsdisc evttool recipecheck bootcheck knobconsumercheck hplcheck dmrentrycheck enhsoundcheck txkeydowncheck pa7check schedhost dtmfhost hopschedhost gpshost rtcfinehost rtcwiringcheck unitwiringcheck slotgatecheck panelownercheck radioidcheck usbstringscheck recipearitycheck drainmaskcheck screens screenscheck gateselftests recipeparsecheck recipecmdcheck bthost tshost pairhost callhost callfsmhost menuhost settingshost menurenderhost splashhost bootscreencheck callactioncheck encshadowcheck readmecheck rulescheck txpllcheck menusettercheck flashmapcheck settingsstorehost bandplanhost mastershiphost bandplanwirehost bandplanwirecheck databurstcheck settingsapplyhost ctlbursthost ctlbursttxhost ctlburstrxhost ctlmsghost pairwirehost burstroutecheck stampcheck fhtimingcheck painterlockcheck sqlevelcheck codecroutecheck usbspincheck macrocheck ackbudgetcheck noncecheck uiparitycheck keydowncheck rxarmcheck rxpostsynccheck gatefldcheck wdtrawcheck waitcheck capturecheck rxaudiocheck bandcheck routeordercheck armedcheck elapsedcheck usbcheck bootordercheck tonecheck localtonecheck sctlatchcheck pllwdcheck helpretiredcheck vocodertonecheck termrxcheck bandplancheck fhreportcheck wiretypecheck fieldlencheck scttypecheck rawwritecheck txprecheck rfinitcheck ackcheck panelcheck notationcheck faultcheck controlcheck ambelayout lcpi parse modcal novfp paths paths-update shadow knobs knobscheck wirehost wirehost-record wirecheck wirerecord
 
 # cryptofwtests (R-C4): the crypto-core tests that exercise code THIS IMAGE ships — control.c
 # (auto-power law + its 3 fault-injection mutants), and the firmware units crypto-core #includes
@@ -2016,8 +2165,13 @@ cmdmanifestcheck:
 # runs. Added: the primitive KATs (test_prims), the KDF (test_kdf), the v3 end-to-end session, multi-candidate lock,
 # re-acquire, PI anchor, slot adoption, SFC wrap and the IV lease — plus the three v3 fault-inject proofs (R-C3), so a v3
 # change that breaks the gate's discrimination fails HERE. ~0.3 s of tests + ~2 s of mutant builds.
+# The voice key v2 (the sender's DMR ID): test_kdf_v2 (derive.c) and test_voice_talker (the session), each with its fault
+# injections. The control plane's per-sender replay window (replay_window.c) and the header-bound pseudonym check
+# (control.c, test_ping); the SIV wrap with associated data (test_siv: the join wrap, kex.c) and the member registry
+# (test_registry, registry.c), shipped with the join: each with its fault injections.
 CRYPTOFW_TESTS = test_control test_timesync test_ambe49 test_prims test_kdf test_voice_v3_e2e test_v3_multicand \
-                 test_v3_reacq test_v3_pianchor test_voice_slot test_sfc_wrap test_iv_lease
+                 test_v3_reacq test_v3_pianchor test_voice_slot test_sfc_wrap test_iv_lease test_kdf_v2 test_voice_talker \
+                 test_replay_window test_ping test_siv test_registry
 .PHONY: cryptofwtests
 cryptofwtests:
 	@$(MAKE) -s -C $(CRYPTO) $(CRYPTOFW_TESTS) >/dev/null
@@ -2027,7 +2181,15 @@ cryptofwtests:
 	@cd $(CRYPTO) && for t in $(CRYPTOFW_TESTS); do ./$$t >/dev/null || { echo "cryptofwtests: $$t FAILED"; exit 1; }; done
 	@$(MAKE) -s --no-print-directory -C $(CRYPTO) test_v3_multicand_faultinject test_v3_reacq_faultinject test_voice_slot_faultinject >/dev/null \
 	  || { echo "cryptofwtests: a v3 fault-inject proof FAILED"; exit 1; }
+	@$(MAKE) -s --no-print-directory -C $(CRYPTO) test_kdf_v2_faultinject test_voice_talker_faultinject >/dev/null \
+	  || { echo "cryptofwtests: a voice key v2 fault-inject proof FAILED"; exit 1; }
+	@# the join wrap and the member registry ship in this image (kex.c, registry.c): their fault injections FAIL
+	@$(MAKE) -s --no-print-directory -C $(CRYPTO) test_siv_faultinject test_registry_faultinject >/dev/null \
+	  || { echo "cryptofwtests: a join wrap / member registry fault-inject proof FAILED"; exit 1; }
 	@# the time-sync identity tail ships in this image (control.c): its 3 mutants (plain tail / tail ignored / any mix) FAIL
 	@$(MAKE) -s --no-print-directory -C $(CRYPTO) test_timesync_faultinject >/dev/null \
 	  || { echo "cryptofwtests: the time-sync identity fault-inject proof FAILED"; exit 1; }
-	@echo "cryptofwtests: v3 fixtures = their profiles; $(CRYPTOFW_TESTS) + 3 v3 + 3 time-sync fault-inject proofs PASS"
+	@# the control plane's per-sender replay window and the header-bound pseudonym ship in this image: their faults FAIL
+	@$(MAKE) -s --no-print-directory -C $(CRYPTO) test_replay_window_faultinject test_ping_faultinject >/dev/null \
+	  || { echo "cryptofwtests: a replay-window or pseudonym fault-inject proof FAILED"; exit 1; }
+	@echo "cryptofwtests: v3 fixtures = their profiles; $(CRYPTOFW_TESTS) + 3 v3 + 7 voice key v2 + the join wrap / registry + 3 time-sync + 3 replay-window + 1 pseudonym fault-inject proofs PASS"

@@ -87,50 +87,75 @@ int main(void)
       uint32_t n = pair_frame_build(f, PAIR_KIND_REPLY, SES, 1u, elem, tag);
       ck(n == PAIR_FRAME_LEN, "frame is the declared length");
       uint8_t kind = 9, role = 9; uint32_t ses = 0;
-      ck(pair_frame_parse(f, n, &kind, &ses, &role, e2, t2) == 1, "a good frame parses");
+      ck(pair_frame_parse(f, n, &kind, &ses, &role, e2, t2, NULL) == 1, "a good frame parses");
       ck(kind == PAIR_KIND_REPLY && ses == SES && role == 1u && memcmp(e2, elem, PAIR_ELEM_LEN) == 0,
          "kind / session / role / element survive exactly");
       ck(memcmp(t2, tag, PAIR_TAG_LEN) == 0, "★ #305 the key-confirmation tag survives exactly");
       /* the OFFER carries no proof (nothing is derived yet): its tag field is zeros, not stale bytes */
       { uint8_t o[PAIR_FRAME_LEN], ot[PAIR_TAG_LEN]; unsigned z = 0;
         pair_frame_build(o, PAIR_KIND_OFFER, SES, 0u, elem, 0);
-        ck(pair_frame_parse(o, PAIR_FRAME_LEN, NULL,NULL,NULL,NULL, ot) == 1, "an OFFER parses");
+        ck(pair_frame_parse(o, PAIR_FRAME_LEN, NULL,NULL,NULL,NULL, ot, NULL) == 1, "an OFFER parses");
         for (unsigned i = 0; i < PAIR_TAG_LEN; i++) z |= ot[i];
         ck(z == 0u, "an OFFER's tag field is zero"); }
       /* the CONFIRM kind is recognised (a parser that refused it would make every pairing time out) */
       { uint8_t c[PAIR_FRAME_LEN], k = 0;
         pair_frame_build(c, PAIR_KIND_CONFIRM, SES, 1u, elem, tag);
-        ck(pair_frame_parse(c, PAIR_FRAME_LEN, &k, NULL,NULL,NULL,NULL) == 1 && k == PAIR_KIND_CONFIRM,
+        ck(pair_frame_parse(c, PAIR_FRAME_LEN, &k, NULL,NULL,NULL,NULL, NULL) == 1 && k == PAIR_KIND_CONFIRM,
            "a CONFIRM parses as a CONFIRM"); }
 
       int slipped = 0;
       for (uint32_t i = 0; i < n; i++)
           for (unsigned b = 0; b < 8; b++) {
               uint8_t t[PAIR_FRAME_LEN]; memcpy(t, f, n); t[i] ^= (uint8_t)(1u << b);
-              if (pair_frame_parse(t, n, NULL,NULL,NULL,NULL,NULL)) slipped++;
+              if (pair_frame_parse(t, n, NULL,NULL,NULL,NULL,NULL, NULL)) slipped++;
           }
       ck(slipped == 0, "★ every single-bit corruption is caught — a burst of interference cannot "
                        "burn the 5-attempt budget");
 
-      ck(pair_frame_parse(f, n - 1u, NULL,NULL,NULL,NULL,NULL) == 0, "a truncated frame is refused");
+      ck(pair_frame_parse(f, n - 1u, NULL,NULL,NULL,NULL,NULL, NULL) == 0, "a truncated frame is refused");
       /* Note: corrupting version/kind also breaks the checksum, so a naive test here exercises the checksum and not the
        * field check. These frames are intact but wrong: the checksum is recomputed over the modified bytes. */
       { uint8_t t[PAIR_FRAME_LEN]; memcpy(t, f, n); t[2] = PAIR_VER + 1u;
         pair_sum(t + PAIR_FRAME_LEN - PAIR_SUM_LEN, t, PAIR_FRAME_LEN - PAIR_SUM_LEN);
-        ck(pair_frame_parse(t, n, NULL,NULL,NULL,NULL,NULL) == 0,
+        ck(pair_frame_parse(t, n, NULL,NULL,NULL,NULL,NULL, NULL) == 0,
            "★ a future VERSION with a VALID checksum is still refused, not guessed at"); }
       { uint8_t t[PAIR_FRAME_LEN]; memcpy(t, f, n); t[3] = 0x7Fu;
         pair_sum(t + PAIR_FRAME_LEN - PAIR_SUM_LEN, t, PAIR_FRAME_LEN - PAIR_SUM_LEN);
-        ck(pair_frame_parse(t, n, NULL,NULL,NULL,NULL,NULL) == 0,
+        ck(pair_frame_parse(t, n, NULL,NULL,NULL,NULL,NULL, NULL) == 0,
            "★ an unknown KIND with a VALID checksum is still refused"); }
       { uint8_t t[PAIR_FRAME_LEN]; memcpy(t, f, n); t[10] ^= 0x01u;   /* corrupt the element */
         uint8_t k2 = 0xAAu, r2 = 0xAAu; uint32_t s2 = 0xAAAAAAAAu; uint8_t x2[PAIR_ELEM_LEN], g2[PAIR_TAG_LEN];
         memset(x2, 0xAA, sizeof x2); memset(g2, 0xAA, sizeof g2);
-        ck(pair_frame_parse(t, n, &k2, &s2, &r2, x2, g2) == 0, "a corrupted element is refused");
+        ck(pair_frame_parse(t, n, &k2, &s2, &r2, x2, g2, NULL) == 0, "a corrupted element is refused");
         ck(k2 == 0xAAu && r2 == 0xAAu && s2 == 0xAAAAAAAAu && x2[0] == 0xAAu && g2[0] == 0xAAu,
            "★ and NOTHING was written to the caller on failure"); }
       { uint8_t t[PAIR_FRAME_LEN]; memcpy(t, f, n); t[9 + PAIR_ELEM_LEN] ^= 0x01u;   /* corrupt the TAG */
-        ck(pair_frame_parse(t, n, NULL,NULL,NULL,NULL,NULL) == 0, "★ #305 a corrupted tag is refused by the checksum"); } }
+        ck(pair_frame_parse(t, n, NULL,NULL,NULL,NULL,NULL, NULL) == 0, "★ #305 a corrupted tag is refused by the checksum"); }
+      /* v3: the two ext bytes (the join wrap's last ciphertext bytes, or a refusal's reason) survive and are covered */
+      { uint8_t x[PAIR_FRAME_LEN], ex[PAIR_EXT_LEN] = { 0x5Au, 0xC3u }, eo[PAIR_EXT_LEN] = { 0, 0 };
+        pair_frame_build_x(x, PAIR_KIND_CONFIRM, SES, PAIR_CF_JOIN, elem, tag, ex);
+        ck(pair_frame_parse(x, PAIR_FRAME_LEN, NULL,NULL,NULL,NULL,NULL, eo) == 1 && eo[0] == 0x5Au && eo[1] == 0xC3u,
+           "v3: the ext bytes survive exactly");
+        x[9 + PAIR_ELEM_LEN + PAIR_TAG_LEN] ^= 0x01u;
+        ck(pair_frame_parse(x, PAIR_FRAME_LEN, NULL,NULL,NULL,NULL,NULL, NULL) == 0, "v3: a corrupted ext byte is refused by the checksum"); } }
+
+    printf("\n★ A v2 RADIO's FRAME — recognised as one, never parsed as v3:\n");
+    { uint8_t elem[PAIR_ELEM_LEN], v2[PAIR_FRAME_LEN + 9u], f3[PAIR_FRAME_LEN + 9u];
+      unsigned i;
+      for (i = 0; i < PAIR_ELEM_LEN; i++) elem[i] = (uint8_t)(i * 5u + 3u);
+      /* a v2 frame as a v2 radio builds it: no ext, version 2, its sum over 57 bytes; delivered padded to whole blocks */
+      memset(v2, 0, sizeof v2);
+      v2[0] = PAIR_MAGIC0; v2[1] = PAIR_MAGIC1; v2[2] = 2u; v2[3] = PAIR_KIND_OFFER;
+      v2[4] = 0xA5u; v2[8] = 0u; memcpy(v2 + 9, elem, PAIR_ELEM_LEN);
+      pair_sum(v2 + PAIR_V2_FRAME_LEN - PAIR_SUM_LEN, v2, PAIR_V2_FRAME_LEN - PAIR_SUM_LEN);
+      ck(pair_frame_old(v2, 70u) == 1, "★ a v2 OFFER (61 B, delivered as 70) is recognised as an older radio's");
+      ck(pair_frame_parse(v2, PAIR_FRAME_LEN, NULL,NULL,NULL,NULL,NULL, NULL) == 0, "★ ...and never parses as a v3 frame");
+      v2[20] ^= 0x10u;
+      ck(pair_frame_old(v2, 70u) == 0, "a corrupted v2 frame is not one (its checksum)");
+      v2[20] ^= 0x10u;
+      ck(pair_frame_old(v2, 60u) == 0, "a buffer shorter than a v2 frame is not one");
+      pair_frame_build(f3, PAIR_KIND_OFFER, SES, PAIR_F_JOIN, elem, 0);
+      ck(pair_frame_old(f3, 70u) == 0, "a v3 frame is not an old one"); }
 
     printf("\nCODE GENERATION — uniform, because a predictable code weakens the one control:\n");
     { uint32_t c = 0xFFFFFFFFu;

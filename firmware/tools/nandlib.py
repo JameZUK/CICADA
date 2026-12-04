@@ -60,6 +60,9 @@ FP_FIRST, FP_END = 376, 384
 FP_BLOCKS = [0] + list(range(FP_FIRST, FP_END))
 _NV = re.compile(r"^nv: jedec=([0-9a-f]{2})/([0-9a-f]{2}) blocks=(\d+) first=(\d+) n=(\d+) armed=([01]) lock=0x([0-9a-f]{2})"
                  r" progs=(\d+) erases=(\d+) refused=(\d+) pfail=(\d+) efail=(\d+) tmo=(\d+) relockfail=(\d+)$", re.M)
+# `nv`'s second line (flash.inc.c cmd_nv): the store's put failures and the puts refused because the radio was not armed,
+# both DECIMAL and SINCE BOOT — the evidence finish_setup() reads (#113)
+_NVS = re.compile(r"^nv store: .*?\bputfail=(\d+) unarmed=(\d+) ", re.M)
 _ARMED = re.compile(r"^nv arm: ARMED fp=0x([0-9a-f]{8})$", re.M)
 _REFUSED = re.compile(r"^nv arm: REFUSED fp=0x([0-9a-f]{8}) backup=0x([0-9a-f]{8})$", re.M)
 _FLASH_ID = re.compile(r"mfr=([0-9a-f]{2}) dev=([0-9a-f]{2})")
@@ -123,6 +126,12 @@ def parse_nv(text):
     if not (0 < d["n"] and d["first"] + d["n"] <= d["blocks"]):
         return None
     return d
+
+
+def parse_store(text):
+    """The `nv` reply's store line -> {"putfail": n, "unarmed": n} (DECIMAL, since boot), or None if absent or garbled."""
+    m = _NVS.search(text.replace("\r", ""))
+    return {"putfail": int(m.group(1)), "unarmed": int(m.group(2))} if m else None
 
 
 def identify(radio):
@@ -358,7 +367,8 @@ def arm(radio, img, log, sid, name="nandbackup"):
     """`nv arm` with the WRONG fingerprint (must be refused, armed state unchanged), then the right one (must arm). Writes
     nothing but the radio's arm record. Returns (rc, record): record = the run record's fields (verified, note[, fp]), or
     None when the radio could not be asked."""
-    nv0 = parse_nv(radio.cmd("nv", read_secs=12, idle_gap=4) or "")
+    t0 = radio.cmd("nv", read_secs=12, idle_gap=4) or ""
+    nv0, st0 = parse_nv(t0), parse_store(t0)
     if not nv0:
         log("%s arm: `nv` did not answer with a status line — VOID (a firmware without the NAND store writer?)" % name)
         return 1, None
@@ -382,8 +392,36 @@ def arm(radio, img, log, sid, name="nandbackup"):
     ok = bool(ma and int(ma.group(1), 16) == fp and nv2 and nv2["armed"])
     log("  %s" % ("ARMED: fingerprint 0x%08x matches; `nv` armed=1" % fp if ok else
                   "⛔ arm FAILED: %s" % " ".join(rep.split())[-160:]))
-    return (0 if ok else 1), {"verified": ok, "fp": "%08x" % fp,
+    return (0 if ok else 1), {"verified": ok, "fp": "%08x" % fp, "unarmed": st0["unarmed"] if st0 else None,
                               "note": "control (wrong fp) refused first; armed only on the radio's own fingerprint match"}
+
+
+def finish_setup(radio, reboot, log, sid, unarmed, name="nandbackup"):
+    """#113 — after a successful arm, finish what the radio could not save before it. Until the arm the store refuses every
+    write, and the radio retries none of them: a first boot's channel list (channels.inc.c chan_migrate, run only at boot
+    when the store holds no channel) and its saved config stay unsaved until the next boot. `unarmed` is arm()'s count of
+    writes the store refused before the arm (`nv store: ... unarmed=`, since boot; None = the line was not there):
+      0     nothing was refused — nothing to finish, no reboot;
+      else  reboot once (reboot() -> the radio's console again, or None when it did not come back), then require `nv` to
+            say armed=1 AND that no write has been refused since that boot (unarmed=0, putfail=0) — the first-boot
+            setup ran again on an armed store and every write it made was taken.
+    Returns (rc, radio): radio = the console to use afterwards (reboot()'s, when it rebooted)."""
+    if unarmed == 0:
+        log("  store: no write was refused before the arm — nothing to finish, no reboot")
+        return 0, radio
+    log("  store: %s write(s) were refused before the arm (the radio retries none) — rebooting once so its first-boot setup "
+        "runs again on the armed store" % ("an unknown number of" if unarmed is None else unarmed))
+    radio = reboot()
+    if radio is None:
+        log("  ⛔ the radio did not come back from the reboot — its first-boot setup is NOT known to be saved")
+        return 1, None
+    t = radio.cmd("nv", read_secs=12, idle_gap=4) or ""
+    nv, st = parse_nv(t), parse_store(t)
+    ok = bool(nv and nv["armed"] and st and st["unarmed"] == 0 and st["putfail"] == 0)
+    log("  %s" % ("after the reboot: armed=1, no write refused (unarmed=0 putfail=0, %d page programs) — setup saved" % nv["progs"]
+                  if ok else "⛔ after the reboot the store is not taking every write: %s"
+                  % (" ".join(t.split())[-200:] or "no `nv` answer")))
+    return (0 if ok else 1), radio
 
 
 def verify(radio, img, chunk, log, sid, name="nandbackup"):
@@ -510,7 +548,11 @@ class SimRadio:
       font_w_fails=<offset>   `font w` at that offset reports a read-back failure
       commit_crc=1            `font commit` reports OK with another CRC
       font_lost=1             the reset erases the font window
-      reset_ignored=1         `reset` prints but the radio does not reboot (uptime keeps counting)"""
+      reset_ignored=1         `reset` prints but the radio does not reboot (uptime keeps counting)
+      pre_arm_writes=<n>      the store refused n writes before the arm (`unarmed=n`); a reboot of an ARMED radio clears it
+                              (its first-boot setup saved), of an unarmed one restores it (#113)
+      store_refuses=<n>       even armed, every boot ends with n refused writes (the setup did not save: finish_setup must
+                              catch it)"""
     BLOCKS = 1024
 
     def __init__(self, faults=None, tag="a1b2c3d4", uid="0123456789abcdef01234567"):
@@ -537,6 +579,7 @@ class SimRadio:
         self.status[5 * PPB + 9] = 0x10                       # an ERASED page whose load corrected bits: it must be sent
         self.status[100 * PPB + 63] = 0x20                    # a data page whose ECC failed
         self.armed = False
+        self.unarmed = int(self.faults.get("pre_arm_writes", 0))   # `nv store` unarmed=, since boot
         self.font = bytearray(b"\xff") * 0x8000
         self.font_st = None                                   # None = not checked yet; "loading" after a write
         self.t_boot = time.time() - 1000                      # up for a while already
@@ -647,6 +690,8 @@ class SimRadio:
         if command == "reset":
             if not self.faults.get("reset_ignored"):
                 self.t_boot, self.epoch, self.font_st = time.time(), self.epoch + 1, None
+                self.unarmed = (int(self.faults.get("store_refuses", 0)) if self.armed
+                                else int(self.faults.get("pre_arm_writes", 0)))
                 if self.faults.get("font_lost"):
                     self.font = bytearray(b"\xff") * 0x8000
             return ["", "resetting (soft system reset — .noinit + saved config survive; saved mode re-arms)..."]
@@ -658,7 +703,7 @@ class SimRadio:
             return ["nv: jedec=98/c2 blocks=%d first=1020 n=4 armed=%d lock=0x38 progs=0 erases=0 refused=0 pfail=0 efail=0"
                     " tmo=0 relockfail=0" % (self.BLOCKS, self.armed),
                     "nv store: bank=- gen=0 next=0 objects=0x0000000000 dead=0x00 torn=0 invalid=0 compactions=0 putfail=0"
-                    " unarmed=0 sealfail=0 retired-erased=0/0/0"]
+                    " unarmed=%d sealfail=0 retired-erased=0/0/0" % self.unarmed]
         if p[:2] == ["nv", "arm"]:
             if len(p) != 3:
                 return ["usage: nv arm <crc, HEX>"]

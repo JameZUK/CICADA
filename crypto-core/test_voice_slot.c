@@ -28,6 +28,7 @@ static uint32_t xr(void){ uint32_t x=rng; x^=x<<13; x^=x>>17; x^=x<<5; return rn
 static const uint8_t SEED[32] = {
     0x11,0x22,0x33,0x44,0x55,0x66,0x77,0x88,0x99,0xaa,0xbb,0xcc,0xdd,0xee,0xff,0x01,
     0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f,0x10,0x20 };
+#define TALKER 0x2345ABu   /* the transmitter's DMR ID: the voice key's sender (synthetic) */
 #define SFN  12
 #define SUBN (SFN * AESFH_SUBFRAMES)
 #define S    ((uint64_t)59375133u)          /* a realistic slot: RTC seconds / 30 */
@@ -43,7 +44,7 @@ static int info49_eq(const uint8_t *a, const uint8_t *b)
 static void build_over(uint64_t tx_slot, uint32_t iv0)
 {
     aesfh_voice_tx tx;
-    aesfh_voice_tx_start_v3(&tx, SEED, tx_slot, iv0);
+    aesfh_voice_tx_start_v3(&tx, SEED, tx_slot, iv0, TALKER);
     for (int i=0;i<SUBN;i++){
         uint8_t f[9];
         for (int j=0;j<9;j++) f[j]=(uint8_t)xr();
@@ -57,7 +58,7 @@ static void build_over(uint64_t tx_slot, uint32_t iv0)
  * key-ID is adopted (-1 = never). Returns correct frames; *emitted / *first_ok_at for reporting. */
 static int run_rx(uint64_t local, uint32_t iv0, int adopt_at, int *emitted, int *first_ok_at)
 {
-    aesfh_voice_rx rx; aesfh_voice_rx_start(&rx, SEED, local);
+    aesfh_voice_rx rx; aesfh_voice_rx_start(&rx, SEED, local); aesfh_voice_rx_set_sender(&rx, TALKER);
     aesfh_voice_rx_pi_anchor(&rx, iv0);
     int ok = 0, em = 0, first = -1;
     for (int i=0;i<SUBN;i++){

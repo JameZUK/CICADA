@@ -137,6 +137,19 @@ int aesfh_pseudonym_resolve(const uint8_t id[AESFH_ID_LEN], const uint8_t root[3
     }
     return -1;
 }
+int aesfh_pseudonym_of(const uint8_t id[AESFH_ID_LEN], const uint8_t root[32], uint16_t idx,
+                       uint16_t nmax, uint32_t epoch, int guard){
+#ifdef AESFH_PS_FAULT_SCAN                                 /* fault injection (R-C3): the header ignored, the index space searched */
+    (void)idx; return aesfh_pseudonym_resolve(id, root, nmax, epoch, guard);
+#else
+    if (idx >= nmax) return -1;
+    for (int d = -guard; d <= guard; d++) {                /* tolerate ±guard epoch skew */
+        uint8_t cand[AESFH_ID_LEN]; aesfh_pseudonym(cand, root, idx, epoch + (uint32_t)d);
+        if (memcmp(cand, id, AESFH_ID_LEN) == 0) return (int)idx;
+    }
+    return -1;
+#endif
+}
 
 size_t aesfh_presence_beacon(uint8_t *out, const uint8_t root[32], uint16_t radio_index,
                              uint32_t counter, uint32_t epoch, uint32_t nonce){
@@ -159,7 +172,7 @@ int aesfh_presence_ack_check(const uint8_t *msg, size_t mlen, const uint8_t root
     if (type != AESFH_CT_PRESENCE_ACK || plen != AESFH_ID_LEN + 8) return -1;
     if (get32(pl+AESFH_ID_LEN) != sent_nonce) return -1;   /* liveness: echoes our nonce */
     if (peer_nonce_out) *peer_nonce_out = get32(pl+AESFH_ID_LEN+4);
-    return aesfh_pseudonym_resolve(pl, root, nmax, epoch, guard);
+    return aesfh_pseudonym_of(pl, root, idx, nmax, epoch, guard);
 }
 
 /* THE identity encoding (control.h aesfh_ident): id(3, big-endian) | name(len). put: returns the bytes written (0 for
@@ -223,7 +236,7 @@ int aesfh_time_req_check(const uint8_t *msg, size_t mlen, const uint8_t root[32]
     if (!id_tail_get(pl + AESFH_ID_LEN + 5, (uint8_t)(plen - AESFH_ID_LEN - 5), 0)) return -1;   /* the tail's length */
     if (!ts_enc_ok(msg, (uint8_t)(plen - AESFH_ID_LEN - 5))) return -1;                       /* encrypted */
     if (pl[AESFH_ID_LEN+4] >= AESFH_PING_LEVELS) return -1;   /* never key at a level that does not exist */
-    int peer = aesfh_pseudonym_resolve(pl, root, nmax, epoch, guard);
+    int peer = aesfh_pseudonym_of(pl, root, idx, nmax, epoch, guard);
     if (peer < 0) return -1;
     if (nonce_out) *nonce_out = get32(pl+AESFH_ID_LEN);    /* from the VERIFIED payload, never the frame tail */
     if (level_out) *level_out = pl[AESFH_ID_LEN+4];
@@ -260,7 +273,7 @@ int aesfh_time_resp_check(const uint8_t *msg, size_t mlen, const uint8_t root[32
     if (!ts_enc_ok(msg, (uint8_t)(plen - AESFH_ID_LEN - 16))) return -1;
     /* the echo is what makes this OUR reply and not one addressed to another radio */
     if (get32(pl+AESFH_ID_LEN) != sent_nonce) return -1;
-    int peer = aesfh_pseudonym_resolve(pl, root, nmax, epoch, guard);
+    int peer = aesfh_pseudonym_of(pl, root, idx, nmax, epoch, guard);
     if (peer < 0) return -1;                      /* only fill outputs once fully verified */
     if (epoch_s_out)  *epoch_s_out  = get32(pl+AESFH_ID_LEN+4);
     if (frac_ms_out)  *frac_ms_out  = get16(pl+AESFH_ID_LEN+8);
@@ -287,7 +300,7 @@ int aesfh_ping_check(const uint8_t *msg, size_t mlen, const uint8_t root[32], ui
     if (!aesfh_ctrl_open(msg, mlen, root, &type, &idx, NULL, pl, &plen, high_water)) return -1;
     if (type != AESFH_CT_PING || plen != AESFH_ID_LEN + 5) return -1;
     if (pl[AESFH_ID_LEN+4] >= AESFH_PING_LEVELS) return -1;   /* never key at a level that does not exist */
-    int peer = aesfh_pseudonym_resolve(pl, root, nmax, epoch, guard);
+    int peer = aesfh_pseudonym_of(pl, root, idx, nmax, epoch, guard);
     if (peer < 0) return -1;
     if (nonce_out) *nonce_out = get32(pl+AESFH_ID_LEN);    /* from the VERIFIED payload, never the frame tail */
     if (level_out) *level_out = pl[AESFH_ID_LEN+4];
@@ -310,7 +323,7 @@ int aesfh_pong_check(const uint8_t *msg, size_t mlen, const uint8_t root[32], ui
     if (type != AESFH_CT_PONG || plen != AESFH_ID_LEN + 6) return -1;
     if (get32(pl+AESFH_ID_LEN) != sent_nonce) return -1;    /* answers OUR ping, not someone else's */
     if (pl[AESFH_ID_LEN+5] >= AESFH_PING_LEVELS) return -1;
-    int peer = aesfh_pseudonym_resolve(pl, root, nmax, epoch, guard);
+    int peer = aesfh_pseudonym_of(pl, root, idx, nmax, epoch, guard);
     if (peer < 0) return -1;
     if (rssi_rel_out) *rssi_rel_out = (int8_t)pl[AESFH_ID_LEN+4];
     if (level_out)    *level_out    = pl[AESFH_ID_LEN+5];
@@ -338,7 +351,7 @@ int aesfh_echo_req_check(const uint8_t *msg, size_t mlen, const uint8_t root[32]
 #ifndef ECHO_FAULT_TARGET_UNCHECKED       /* fault injection (R-C3): target unchecked */
     if (t != AESFH_ECHO_ALL && t >= nmax) return -1;                     /* a target that is nobody */
 #endif
-    int peer = aesfh_pseudonym_resolve(pl, root, nmax, epoch, guard);
+    int peer = aesfh_pseudonym_of(pl, root, idx, nmax, epoch, guard);
     if (peer < 0) return -1;
     if (nonce_out)  *nonce_out  = get32(pl+AESFH_ID_LEN);    /* from the VERIFIED payload */
     if (flags_out)  *flags_out  = f;
@@ -363,7 +376,7 @@ int aesfh_echo_rpt_check(const uint8_t *msg, size_t mlen, const uint8_t root[32]
     if (get32(pl+AESFH_ID_LEN) != sent_nonce) return -1;    /* answers OUR request, not an older one */
 #endif
     if (pl[AESFH_ID_LEN+4] >= AESFH_ECHO_ST_N) return -1;   /* a status we cannot show is not a result */
-    int peer = aesfh_pseudonym_resolve(pl, root, nmax, epoch, guard);
+    int peer = aesfh_pseudonym_of(pl, root, idx, nmax, epoch, guard);
     if (peer < 0) return -1;
     if (status_out)   *status_out   = pl[AESFH_ID_LEN+4];
     if (frames_out)   *frames_out   = pl[AESFH_ID_LEN+5];
@@ -495,6 +508,25 @@ int aesfh_pb_set_name(aesfh_pb_t *pb, uint16_t idx, uint32_t dmr_id,
 }
 void aesfh_pb_age(aesfh_pb_t *pb, uint32_t now, uint32_t ttl){
     for (uint16_t i=0;i<pb->n;i++) if (now - pb->e[i].last_heard > ttl) pb->e[i].present = 0;
+}
+_Static_assert(sizeof(aesfh_pb_entry) == 32u, "heard_h lives in the padding: a roster entry stays 32 B");
+uint16_t aesfh_pb_hour(uint32_t utc_s){
+    uint16_t h;
+    if (utc_s < AESFH_PB_HOUR_EPOCH) return 0u;
+    h = (uint16_t)((utc_s - AESFH_PB_HOUR_EPOCH) / 3600u);
+    return h ? h : 1u;                                  /* 0 means "none": the epoch's own hour, and each wrap, read as 1 */
+}
+int aesfh_pb_expected(const aesfh_pb_entry *e, uint16_t now_h, uint16_t recent_h){
+    if (e->present) return 1;
+#ifdef AESFH_PB_FAULT_PRESENT_ONLY                    /* R-C3: the stored hour is never consulted -> test_control FAILS */
+    return 0;
+#endif
+    if (!now_h || !e->heard_h) return 0;
+#ifndef AESFH_PB_FAULT_NO_BOUND                       /* R-C3: heard once = expected for ever -> test_control FAILS */
+    return (uint16_t)(now_h - e->heard_h) <= recent_h;
+#else
+    (void)recent_h; return 1;
+#endif
 }
 
 /* ---- (1) auto TX power --------------------------------------------------- */

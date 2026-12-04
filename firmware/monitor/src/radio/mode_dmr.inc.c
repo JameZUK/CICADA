@@ -2518,6 +2518,7 @@ static uint32_t g_pi_seed_sf = 0xFFFFFFFFu, g_rx_crypto_arms = 0;
 static uint8_t  g_ctl_dlv_armed = 0;   /* timeline: record the first delivery after each crypto arm */
 static uint8_t  g_pi_seed_lk = 0xFF, g_pi_seed_pend = 0xFF;
 
+static uint32_t g_rx_talker_named, g_rx_talker_changes;   /* dmr_rx_talker (below): since boot */
 /* One PI/MI reporter, readable from `dmr2 stat` as well as from the listen loop (one function, both sites: a
  * boot-armed radio runs only the background service). By ear, a wrong key and no decrypt attempted are the same
  * noise; only these counters separate them. How to read it (the counters are since boot, like everything in
@@ -2563,6 +2564,17 @@ static void dmr_pi_report(void)
     puts_("  rx-crypt="); puts_(g_arm_ctx.enc ? "AES (decrypting)" : "PLAIN (NO decrypt attempted)");
     puts_(" enc-cfg="); puts_(g_enc_on ? "on" : "off");
     putc_('\n');
+    puts_("  talker-at-lock: arms="); putdec(g_tal.arms); puts_(" locks="); putdec(g_tal.locks);
+    puts_(" known="); putdec(g_tal.known); puts_(" unknown="); putdec(g_tal.unknown);
+    puts_(" late="); putdec(g_tal.late); puts_(" late-sum-ms="); putdec(g_tal.late_sum_ms);
+    puts_(" late-max-ms="); putdec(g_tal.late_max_ms); puts_(" never="); putdec(g_tal.never);
+    puts_(" first-by hdr="); putdec(g_tal.hdr); puts_(" emb="); putdec(g_tal.emb); puts_(" term="); putdec(g_tal.term);
+    putc_('\n');
+    /* the voice key's sender: this radio's (its LC's SRC) and the receiver's talker; counts since boot */
+    puts_("  voice-key: tx-sender="); putdec(g_vtx.sender);
+    puts_(" rx-talker="); putdec(g_vrx.sender);
+    puts_(" talkers-named="); putdec(g_rx_talker_named); puts_(" talker-changes="); putdec(g_rx_talker_changes);
+    putc_('\n');
 }
 
 /* The decrypt report: one reporter, reachable from both RX paths (R-U1). A boot-armed / front-panel radio is driven
@@ -2595,6 +2607,12 @@ static void dmr_rx_decrypt_report(void)
         puts_(" first_sync="); putdec(g_vrx.dbg_first_sync==0xFFFFu?9999u:(uint32_t)g_vrx.dbg_first_sync);
         puts_(" last_desync="); putdec(g_vrx.dbg_last_desync==0xFFFFu?9999u:(uint32_t)g_vrx.dbg_last_desync);
         puts_(" sf_tot="); putdec(g_vrx.sf_total);   /* loss decomposition: head=first_sync, tail=sf_tot-last_desync */
+        /* the talker this arm keys for (0 = not named yet: nothing decrypts) and what waited for it */
+        putc_('\n'); puts_("    talker: id="); putdec(g_vrx.sender);
+        puts_(" waited_rel="); putdec(g_vrx.talker_held);
+        puts_(" waited_lost="); putdec(g_vrx.talker_lost);
+        puts_(" changes="); putdec(g_vrx.talker_changes);
+        puts_(" voided="); putdec(g_vrx.talker_voided);
         /* the nibble guard, this arm: trips, sub-frames it flagged / muted, the longest disagreeing run, tripped now */
         putc_('\n'); puts_("    nibguard: "); puts_(bfh_flag_of(g_rx_nibguard, g_rx_nibguard_ovr) ? "on" : "off");
         puts_(" trips="); putdec(g_vrx.v3_nib_trips); puts_(" flagged="); putdec(g_vrx.v3_nib_flagged);
@@ -2912,9 +2930,22 @@ static void dmr_rx_v3_slot_follow(void)
     if(dmr_rx_v3_slot_want(0, g_vrx.v3_iv, &sl))
         aesfh_voice_rx_set_tx_slot(&g_vrx, sl);     /* re-keys on the next sub-frame (v3_have_key cleared) */
 }
+/* THE TALKER: an LC burst named the call's talker (call_rx_lc, from lc77_note: inside a frame read, so by the thread
+ * holding g_bus, as the delivery feed). The receive key is derived for it (voice_session.h); the first one of an arm
+ * releases what waited for it, another one is a new call's key. Our own key's bursts are not a received call. Counted
+ * since boot (deltas, R-M1): talkers named, and changes of talker inside an arm. */
+static void dmr_rx_talker(uint32_t src)
+{
+    if(g_tx_active) return;
+    const uint32_t was = g_vrx.sender;
+    const int r = aesfh_voice_rx_set_sender(&g_vrx, src);
+    if(r == 1) g_rx_talker_changes++;
+    else if(r == 0 && !was) g_rx_talker_named++;
+}
 static void dmr_rx_crypto_arm(void)
 {
     g_rx_crypto_arms++;          /* counted: every RX crypto reset */
+    tal_arm();                   /* talker-at-lock: a new arm has not named its talker yet */
     g_rx_call_torn = 0u;         /* the owed per-call crypto arm is paid */
 #ifndef RXT_FAULT_TERM_DEBT_KEPT     /* R-C3 */
     g_rx_call_termed = 0u;       /* ...whichever debt it was (a teardown's or a terminator's) */
@@ -3556,6 +3587,7 @@ __attribute__((noinline)) static void dmr_rx_tick(void){
                 dmr_rx_pi_seed();   /* a PI THIS receive parsed anchors BEFORE its frame is fed */
                 g_vrx.nib_guard_on = bfh_flag_of(g_rx_nibguard, g_rx_nibguard_ovr);   /* setting or override */
                 aesfh_voice_rx_feed(&g_vrx, fr, n);
+                tal_lock(g_vrx.v3_locked, g_boot_ms);   /* talker-at-lock: was the talker known at this arm's first lock */
                 dmr_rx_v3_slot_follow();   /* a re-armed / late-joined receiver keys with the sender's slot */
                 svcprof_add(SVP_DEC, _spd);
                 while(want > 0 && aesfh_voice_rx_queued(&g_vrx) >= want){
@@ -4483,6 +4515,8 @@ static uint32_t g_v3_key_refused = 0;   /* encrypted overs refused before keying
 static uint32_t g_rtc_bad_refused = 0;  /* of which: refused because the RTC reads before the build (clock not set) */
 static int ctlm_seed_present(void);   /* ctl_msg.inc.c (later in the amalgamation): ANY of the 32 seed bytes set */
 static void call_own_over(void);   /* call_wire.inc.c (later in the amalgamation) */
+static int  nid_tx_why(uint32_t src);   /* net_ident.inc.c (later): the voice key's sender against the frozen DMR ID */
+static uint32_t nid_frozen_id(void);
 static void dmr_over(engine_ctx *c, const over_policy *p){
     const uint32_t pr_over = g_pair_park_restored;   /* a park restored during THIS over (see the re-arm) */
     /* The release witness belongs to this over: reset only after the refusals below, a refused press would return
@@ -4500,7 +4534,9 @@ static void dmr_over(engine_ctx *c, const over_policy *p){
      *   - no encrypted over without a root seed: a never-paired radio would key "AES" with HKDF(seed = 32 zero bytes,
      *     slot from the RTC, IV in the clear), a key anyone can compute, while the panel says encrypted;
      *   - a private call that owns AES is AES: the call forces g_enc_on / g_pttp_enc for its life, and `dmr2 tx plain`
-     *     / `dmr2 walkone` build their own context, so the refusal lives here, in every caller's one over (R-U1). */
+     *     / `dmr2 walkone` build their own context, so the refusal lives here, in every caller's one over (R-U1);
+     *   - no encrypted over keyed for a DMR ID the net does not know this radio by: the key's sender is the SRC of the
+     *     over's LC (dmr_lc_src), and while a net key is held that must be the frozen ID (net_ident.inc.c). */
     if(!c->enc && call_enc_owned()){
         g_v3_key_refused++;
         ui_notify(UI_WARN, "CALL IS ENCRYPTED");
@@ -4526,6 +4562,16 @@ static void dmr_over(engine_ctx *c, const over_policy *p){
             ui_notify(UI_WARN, why == 1 ? "NO KEY: PAIR FIRST" : "NO KEY: IV LEASE");
             puts_(why == 1 ? "dmr over REFUSED: v3 role never assigned (pair, or `dmr2 role 0|1`)\n"
                            : "dmr over REFUSED: v3 IV lease did not persist (E-0602)\n");
+            return;
+        }
+        const uint32_t src = dmr_lc_src();
+        why = nid_tx_why(src);
+        if(why){
+            g_v3_key_refused++;
+            ui_notify(UI_WARN, why == 1 ? "NO KEY: NO DMR ID" : "DMR ID NOT THE NET'S");
+            if(why == 1) puts_("dmr over REFUSED: the LC carries no DMR ID to key the voice for (`dmrid`)\n");
+            else { puts_("dmr over REFUSED: this radio's DMR ID "); putdec(src); puts_(" is not the one frozen with its net key (");
+                   putdec(nid_frozen_id()); puts_(") — `dmrid "); putdec(nid_frozen_id()); puts_("`, or `cfg wipe` and pair again\n"); }
             return;
         }
     }

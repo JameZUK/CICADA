@@ -1,3 +1,4 @@
 .buildver
 release/
 release.tmp/
+.ztext/

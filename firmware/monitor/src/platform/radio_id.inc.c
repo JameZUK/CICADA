@@ -134,8 +134,25 @@ static int rid_save(const char *name){      /* persist a new name (keeps DMR ide
     return rid_write_cfg(name);
 }
 static void call_identity_follow(void);   /* call_wire.inc.c: the RX accept list follows the identity */
-static int rid_save_dmr(uint32_t id, uint32_t tg, int grp){   /* persist DMR call identity (keeps name) */
-    g_dmr_id = id & 0x00FFFFFFu; if(!g_dmr_id) g_dmr_id = rid_default_dmr_id();
+static int  nid_id_change_ok(uint32_t id);   /* net_ident.inc.c (later): the DMR ID is frozen while a net key is held */
+/* THE ONE DMR ID SETTER. The menu's Radio ID (settings_apply.inc.c SET_RADIO_ID, which also replays the stored menu
+ * prefs at boot) and the console's `dmrid` (rid_save_dmr) set this radio's DMR ID here and nowhere else (R-U1). 0 (or
+ * above 24 bits, masked to 0) is the UID-derived default. Refused while a call is up (an over's LCs and its voice key
+ * must name one ID) and while this radio holds a net key and the value is not the frozen ID (net_ident.inc.c: the net
+ * knows it by that ID). 1 = set (or unchanged), 0 = refused: frozen, -1 = refused: a call is up. RAM: the callers save. */
+static int rid_set_dmr_id(uint32_t id){
+    id &= 0x00FFFFFFu; if(!id) id = rid_default_dmr_id();
+    if(id == g_dmr_id) return 1;
+    if(!nid_id_change_ok(id)) return 0;
+    if(rid_busy()) return -1;
+    g_dmr_id = id;
+    call_identity_follow();
+    return 1;
+}
+/* persist the DMR call identity (keeps the name). 1 = saved, 0 = the write did not verify, -1 = the ID was refused by
+ * the setter (nothing changed, nothing written). */
+static int rid_save_dmr(uint32_t id, uint32_t tg, int grp){
+    if(rid_set_dmr_id(id) <= 0) return -1;
     g_dmr_tg = tg & 0x00FFFFFFu; g_dmr_grp = (uint8_t)(grp?1:0);
     call_identity_follow();
     return rid_write_cfg((const char*)0);
@@ -160,6 +177,18 @@ static void dmr_build_lc(uint8_t *lc){
     lc[2] = g_dmr_lc_priv ? 0x40u : 0x00u;          /* ServiceOptions bit6 = PRIVACY (stock) */
     lc[3] = (uint8_t)(g_dmr_tg >> 16); lc[4] = (uint8_t)(g_dmr_tg >> 8); lc[5] = (uint8_t)g_dmr_tg;  /* DEST 24-bit */
     lc[6] = (uint8_t)(g_dmr_id >> 16); lc[7] = (uint8_t)(g_dmr_id >> 8); lc[8] = (uint8_t)g_dmr_id;  /* SRC 24-bit */
+}
+/* The SRC of the LC this radio airs (bytes 6..8 of dmr_get_lc's body, voice.inc.c): the one DMR ID its voice key is
+ * derived for (voice_keyup) and checked against the frozen one (dmr_over). Read back from the LC builder itself, so the
+ * sender in the key and the talker every receiver reads off the air are one value from one place, whichever body the
+ * LC has. nidhost checks it against the receiver's own parse of the burst (call_lc_talker). */
+static uint32_t dmr_lc_src(void){
+    uint8_t lc[9]; dmr_get_lc(lc);
+#ifndef RID_FAULT_TX_SRC_IS_DST     /* fault injection (R-C3): the key's sender read from the DEST field (nidhost) */
+    return ((uint32_t)lc[6] << 16) | ((uint32_t)lc[7] << 8) | (uint32_t)lc[8];
+#else
+    return ((uint32_t)lc[3] << 16) | ((uint32_t)lc[4] << 8) | (uint32_t)lc[5];
+#endif
 }
 /* There is no whole-record clear: `name default` and `dmrid default` each reset one field, writing the computed
  * UID default into it and keeping the rest (rid_save / rid_save_dmr, through the single writer rid_write_cfg).
@@ -220,8 +249,12 @@ static int  prefs_save(void);   /* settings_store.inc.c (later in the amalgamati
  * SET_TALKGROUP / SET_CALL_TYPE are persistable) are both replayed at boot, prefs last (main.c: a value set in the menu
  * wins), so writing only RID_CFG would make `dmrid 1234` revert at the next reboot to whatever the menu last saved.
  * prefs_save() re-reads the live g_dmr_* first, so both agree. */
+static uint32_t nid_frozen_id(void);   /* net_ident.inc.c (later): the frozen DMR ID */
+/* 1 = set and saved, 0 = set but not saved (said), -1 = refused by the setter: nothing changed (said) */
 static int dmrid_persist(uint32_t id, uint32_t tg, int grp){
     int ok = rid_save_dmr(id, tg, grp);
+    if(ok < 0){ puts_("dmrid: REFUSED — this radio holds a net key, so its DMR ID stays "); putdec(nid_frozen_id());
+                puts_(" (`cfg wipe` lifts the freeze; then pair again) — unchanged\n"); return -1; }
     /* a failed ID write does not touch the prefs copy: that copy (replayed last at boot) brings the previous ID back,
      * so "NOT persisted" is true. */
     int pok = ok ? prefs_save() : 0;
@@ -248,7 +281,7 @@ static void cmd_dmrid(int argc, char *argv[]){
         /* Selective: reset only the DMR identity, keep the name. See the note on
          * `name default`. rid_save_dmr() -> rid_write_cfg(NULL) keeps g_radio_name. The values are
          * rid_load()'s own no-record defaults: UID-derived id, TG 9, group call. */
-        dmrid_persist(rid_default_dmr_id(), 9u, 1);
+        if(dmrid_persist(rid_default_dmr_id(), 9u, 1) < 0) return;
         puts_("DMR id reset to default (radio name kept):\n"); rid_print_id(); return;
     }
     int o=1; uint32_t id=parse_dmrid(argv[1],&o);
@@ -258,7 +291,7 @@ static void cmd_dmrid(int argc, char *argv[]){
     if(argc>3){ char x=argv[3][0];   /* only g/p (or 1/0): any other token is refused */
         if(argv[3][1] || !(x=='g'||x=='G'||x=='1'||x=='p'||x=='P'||x=='0')){ puts_("bad call type (g = group, p = private) — unchanged\n"); return; }
         grp=(x=='g'||x=='G'||x=='1'); }
-    dmrid_persist(id,tg,grp);
+    if(dmrid_persist(id,tg,grp) < 0) return;
     puts_("DMR id set: src="); putdec(g_dmr_id); puts_(" dest="); putdec(g_dmr_tg);
     puts_(grp?" (group)\n":" (private)\n");
 }

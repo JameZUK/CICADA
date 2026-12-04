@@ -8,8 +8,8 @@ the conditions it was taken under and how many runs it rests on.
 
 ## Conditions
 
-- Two radios a short distance apart **inside an RF-shielded box**, each transmitting into a dummy load or an
-  attenuator.
+- Two radios (four, for nets) a short distance apart **inside an RF-shielded box**, each transmitting into a dummy
+  load or an attenuator.
 - The figures say nothing about range or about behaviour on air.
 - *n* is the number of runs, overs or exchanges behind a figure.
 
@@ -23,6 +23,7 @@ the conditions it was taken under and how many runs it rests on.
 | **Burst hopping** (a new channel every 60 ms) | Sustained 240 s overs at a realistic signal level, hopping on every burst: VHF 98.7–99.3 % and UHF 95.4–99.3 % (n = 2 per direction), against 99.6–99.8 % for an encrypted fixed channel run first and last. Hop sets have spanned the whole of 400–480 MHz (2,000 channels). |
 | **Cross-band hopping** (VHF and UHF in one call) | Slow hopping: 95.8–98.5 % delivered in 60 s overs with 2–4 band changes each (n = 4). Burst hopping: 88.0–95.1 % in 240 s overs (n = 5, both directions), against 87.9–91.3 % for one-band controls. |
 | **Pairing over the air** | The Pair Radios wizard finished on both radios 8 of 8 times. A wrong code was refused by key confirmation, and a cancel left both radios unchanged (n = 1 each). |
+| **Nets of more than two radios** | Two radios joined a running net, each invited by its master. With four radios on one key, every radio sent to every other (12 directions, 3 overs of 15 s each): on a fixed channel encrypted voice delivered a median 96.8 % (81.5–98.1 %, n = 36 overs, no over lost), against 97.0 % for clear calls run first and last; the encryption added nothing measurable in any direction. The low figures are the same in clear and encrypted calls: into the radio furthest away, and out of one radio with a weaker transmitter. Hopping on every burst over the two-band plan, encrypted voice delivered a median 97.5 % (96.2–97.7 %, n = 35 overs in all 12 directions, no over lost; one more over voided because its sender failed to key). An earlier run of the same test was set aside as disturbed: one radio's reception failed for about an hour, in clear calls as well, and the same run repeated did not show it. Every key-down of the four radios drew its own IV, across 12 key-downs and 12 restarts (18 IVs, n = 3 per radio). Given one time slot and one IV, the four radios derived four different keys, and the same four as one sender derived one key (n = 3 slots). A plan sent from the master reached every member (3 of 3), some through a member that already had it. |
 | **Range test** (Radio Check) | On a two-band burst-hopping channel, 10 of 10 exchanges completed (request, report, echo of your voice). Asked without anyone talking, the other radio keyed no echo, 4 of 4. |
 | **Time sync** | A correction lands within 7–31 ms of its target (n = 3). A synced pair stays within about ±10–20 ms (4 of 4 corrections). A radio re-syncs to its net on its own after a reboot (4 of 4). |
 | **Authenticated control messages** | A message to one radio is resent until acknowledged, as DMR confirmed data is: 9 of 9 acknowledged at the first attempt. The silent Radio Check ping answered 20 of 20 at the first attempt. |

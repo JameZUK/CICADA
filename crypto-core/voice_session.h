@@ -8,13 +8,21 @@
  *  start counting at the same instant — false for any receiver that joins late,
  *  misses a burst, or simply powers on mid-over. Here the keystream position is
  *  instead DERIVED from what is on the air: every superframe is keyed from its
- *  own IV,
+ *  own IV and the talker's DMR ID,
  *
- *      K_sf = aesfh_session_init(seed, time_slot, IV_sf),   frame_index = sub
+ *      K_sf = aesfh_session_init_v2(seed, time_slot, IV_sf, sender),   frame_index = sub
  *
  *  and the IV rides, FEC'd, one MI nibble per sub-frame. IV_0 is fresh per
  *  key-down and advances +1 per superframe. A receiver is therefore
  *  self-synchronising and cannot silently drift out of keystream alignment.
+ *
+ *  THE SENDER. Each radio draws its IVs from its own space, so in a net of more
+ *  than two radios two members can send on the same IV; the sender's DMR ID in
+ *  the derivation keeps their keystreams unrelated (derive.h). The transmitter
+ *  names itself (the SRC of the over's own LC); the receiver learns the talker
+ *  from the call's LC (aesfh_voice_rx_set_sender). The phase lock needs only the
+ *  MI, so a receiver can lock before it knows the talker; until it does, nothing
+ *  is decrypted: voice carries no MAC, so a guessed talker would play noise.
  *
  *  FRAME GEOMETRY
  *  One superframe = 18 AMBE sub-frames x 9 bytes = 360 ms. Per sub-frame:
@@ -66,18 +74,22 @@ typedef struct {
     const uint8_t *seed;                 /* borrowed; v3 re-keys from it at every superframe                 */
     uint32_t nonce;                      /* IV_0 of this over (the PI carries it; diag/interop echo)          */
     uint64_t slot;                       /* the time slot this over is keyed in                               */
+    uint32_t sender;                     /* this radio's DMR ID, the SRC of the over's LC: the key's sender    */
     uint8_t  sub;                        /* 0..17 within the current superframe                               */
     uint8_t  nib[AESFH_MI_NIBBLES];      /* the 18 IV nibbles of the superframe in flight                     */
     uint32_t v3_iv;                      /* IV of the superframe in flight (advances +1 each superframe)       */
-    uint8_t  exhausted;                  /* the over used all 4096 superframe IVs: no more keystream          */
+    uint8_t  exhausted;                  /* no keystream: all 4096 superframe IVs used, or no valid sender     */
 } aesfh_voice_tx;
 
 /* ── v3 transmit (advancing in-band IV) — THE codec (v1/v2 are retired) ──────────────────────────────
  * Begin a transmission at key-up with a fresh base IV `iv0` (its own phase — no separate SFC). Each
- * superframe is keyed directly from its IV: K_sf = aesfh_session_init(seed, time_slot, IV_sf), and within
- * the superframe crypt uses frame_index = sub. The IV advances +1 per superframe. */
-void aesfh_voice_tx_start_v3(aesfh_voice_tx *tx, const uint8_t seed[32],
-                             uint64_t time_slot, uint32_t iv0);
+ * superframe is keyed directly from its IV and this radio's DMR ID:
+ * K_sf = aesfh_session_init_v2(seed, time_slot, IV_sf, sender_id), and within the superframe crypt uses
+ * frame_index = sub. The IV advances +1 per superframe. `sender_id` must be the SRC of the LC this over airs:
+ * receivers key with what the LC says. Returns 0, or -1 when sender_id is 0 or above 24 bits: the transmitter is then
+ * exhausted from the start and every sub-frame goes out as zeros (no keystream, nothing a receiver could open). */
+int  aesfh_voice_tx_start_v3(aesfh_voice_tx *tx, const uint8_t seed[32],
+                             uint64_t time_slot, uint32_t iv0, uint32_t sender_id);
 
 /* Encrypt one 9-byte AMBE sub-frame in place and stamp its MI nibble.
  * Call for every sub-frame, in order, for the life of the transmission. */
@@ -90,7 +102,8 @@ typedef enum {
     AESFH_RX_OK        = 1,   /* decrypted in place */
     AESFH_RX_HELD      = 2,   /* held (hold_head): emit NOTHING now — it is released, decrypted, through the
                                * output queue once the v3 PI anchor finds the phase (aesfh_voice_rx_feed/_pop),
-                               * or once the blind acquire of a PI-lost call locks */
+                               * or once the blind acquire of a PI-lost call locks, or — its phase known — once
+                               * the talker is (aesfh_voice_rx_set_sender) */
     AESFH_RX_CONCEAL   = 3,   /* pop() only: decrypted, but the burst-FH at-risk check found it damaged —
                                * the caller should replace it (repeat its previous frame). Only with conceal_on. */
 } aesfh_rx_state;
@@ -131,6 +144,13 @@ typedef enum {
 #define AESFH_V3_HOLD_MAX 18
 #endif
 #define AESFH_V3_OQ_N     (AESFH_V3_HOLD_MAX + 6)
+/* An output-queue entry whose phase is known but whose talker is not yet: AESFH_OQ_KEYWAIT | its sub-frame index (bits
+ * 0..4), | AESFH_OQ_KW_CONCEAL to release it as AESFH_RX_CONCEAL, | AESFH_OQ_KW_HEAD when it was held from the call head.
+ * Its superframe IV is in oq_iv. pop() stops at it, as at a held (2) entry. */
+#define AESFH_OQ_KEYWAIT    0x80u
+#define AESFH_OQ_KW_CONCEAL 0x40u
+#define AESFH_OQ_KW_HEAD    0x20u
+#define AESFH_OQ_KW_SUB     0x1Fu
 
 /* At-risk bursts that may wait at once: the receive arm leads its burst by 2 (bfh_rx_on_delivery: past the delivery +
  * BFH_RXLEAD), so a hop every burst keeps up to 3 waiting; 4 is that plus one. */
@@ -139,6 +159,11 @@ typedef struct {
     aesfh_session ses;                   /* keyed for the superframe in flight (v3_rekey)                   */
     const uint8_t *seed;                 /* borrowed; not copied                                            */
     uint64_t local_slot;                 /* our clock (v3_slot's initial value)                             */
+    /* THE TALKER: the DMR ID every key is derived for (aesfh_voice_rx_set_sender, from the call's LC). 0 until the call
+     * names it: the lock runs on the MI alone, but nothing decrypts. A sub-frame placed while it is 0 waits in the
+     * output queue (AESFH_OQ_KEYWAIT) and is decrypted when the talker arrives, or released muted once the wait passes
+     * AESFH_V3_HOLD_MAX. */
+    uint32_t sender;
     uint8_t  hist[AESFH_HIST_N];         /* rolling MI nibble history (circular)                            */
     uint8_t  hpos;                       /* index of the OLDEST entry                                       */
     uint8_t  filled;
@@ -201,11 +226,21 @@ typedef struct {
     /* ONE ring: held sub-frames are queued as PENDING (oq_st 2) and pop() stops at them; the PI lock decrypts them
      * IN PLACE (-> 1) or a give-up mutes them (-> 0). No second copy of the head (RAM: the monitor's .bss). */
     uint8_t  oq[AESFH_V3_OQ_N][AESFH_SUBFRAME_BYTES];    /* ordered output queue (feed/pop)                  */
-    uint8_t  oq_st[AESFH_V3_OQ_N];                       /* 0 = mute, 1 = decrypted, 2 = held (pending)      */
+    uint8_t  oq_st[AESFH_V3_OQ_N];                       /* 0 = mute, 1 = decrypted, 2 = held (pending),
+                                                          * 3 = conceal, AESFH_OQ_KEYWAIT|... = waiting for the talker */
+    uint32_t oq_iv[AESFH_V3_OQ_N];                       /* AESFH_OQ_KEYWAIT: the superframe IV it decrypts under */
     uint8_t  oq_head, oq_n;
     uint8_t  held_n;                                     /* pending (held) entries at the queue's tail        */
     uint16_t held_base;                                  /* call-relative feed index of the first held entry  */
     uint8_t  hold_req;                                   /* subframe() -> feed(): queue this one as held      */
+    uint8_t  key_req;                                    /* subframe() -> feed(): queue this one to wait for the
+                                                          * talker, as key_st with IV key_iv                  */
+    uint8_t  key_st;
+    uint32_t key_iv;
+    uint32_t talker_held;      /* diag: sub-frames that waited for the talker and were released decrypted          */
+    uint32_t talker_lost;      /* diag: ...released muted (the wait passed AESFH_V3_HOLD_MAX, or the call ended)   */
+    uint32_t talker_changes;   /* diag: an LC named another talker after one was known (a new call's key)          */
+    uint32_t talker_voided;    /* diag: sub-frames decrypted under the previous talker, still queued, muted        */
     /* BURST-FH CONCEALMENT. A receive hop damages the PRE-SYNC half of the first burst heard on the new channel
      * (measured: its first sub-frame garbled in ~half the hops). The SCT flags nothing per frame, but a LOCKED v3
      * receiver knows the MI nibble every sub-frame must carry, so the at-risk sub-frame's own nibble says whether it
@@ -283,9 +318,17 @@ typedef struct {
 #define AESFH_ACQ_SPAN 8
 #endif
 
-/* `seed` must outlive the session. `local_slot` is this radio's own clock. */
+/* `seed` must outlive the session. `local_slot` is this radio's own clock. The talker starts unknown. */
 void aesfh_voice_rx_start(aesfh_voice_rx *rx, const uint8_t seed[32],
                           uint64_t local_slot);
+
+/* THE TALKER, from the call's LC (its SRC): the DMR ID the receiver keys with. The first one known releases every
+ * sub-frame waiting for it, decrypted. A different one after that is a new call's key: the cached key is dropped, and
+ * everything not yet released that was decrypted under the previous talker, or held before its phase was known, is
+ * muted, so nothing plays under the wrong key. The phase lock is kept (it is the MI's, not the key's); a new over on
+ * another IV is found by the re-acquire as before. Returns 0 (adopted, or the same talker), 1 (another talker), -1 (0
+ * or above 24 bits: refused, nothing changes). There is no cache across arms: aesfh_voice_rx_start forgets it. */
+int  aesfh_voice_rx_set_sender(aesfh_voice_rx *rx, uint32_t sender_id);
 
 /* TIME-ROTATING KEY: adopt the sender's key slot (the full slot, already reconstructed from the
  * 8-bit slot_lo the TX puts in the PI key-ID byte — aesfh_slot_reconstruct). A change drops the cached
@@ -317,12 +360,13 @@ int  aesfh_voice_rx_frame(aesfh_voice_rx *rx, uint8_t *buf, int len);
 /* The ORDERED path (use with hold_head): feed `len` bytes of sub-frames; results go to the output queue in
  * transmission order — held head sub-frames are released (decrypted, or muted) BEFORE anything fed after them.
  * Returns the number of sub-frames queued by this call. pop returns 1 = decrypted, 0 = mute (caller silences the
- * AMBE bytes), 3 = AESFH_RX_CONCEAL (decrypted but damaged: replace it — only with conceal_on), -1 = empty. */
+ * AMBE bytes), 3 = AESFH_RX_CONCEAL (decrypted but damaged: replace it — only with conceal_on), -1 = empty, or the
+ * oldest is still pending (held for its phase, or waiting for the talker). */
 int  aesfh_voice_rx_feed(aesfh_voice_rx *rx, const uint8_t *buf, int len);
 int  aesfh_voice_rx_pop(aesfh_voice_rx *rx, uint8_t out[AESFH_SUBFRAME_BYTES]);
 int  aesfh_voice_rx_queued(const aesfh_voice_rx *rx);
-/* The call ENDED: drop everything still queued (as stock's teardown re-inits its decrypt ring). A held head is released
- * muted first so its counters stay honest. The session and the per-call counters are untouched — the next call's crypto
+/* The call ENDED: drop everything still queued (as stock's teardown re-inits its decrypt ring). A held head, and anything
+ * still waiting for the talker, is released muted first so its counters stay honest. The session and the per-call counters are untouched — the next call's crypto
  * arm (aesfh_voice_rx_start) resets those. */
 void aesfh_voice_rx_drop_queue(aesfh_voice_rx *rx);
 

@@ -26,6 +26,29 @@ void aesfh_session_init(aesfh_session *s, const uint8_t seed[32],
     aesfh_wipe(okm, sizeof okm);      /* wipe derived key material from stack (un-elidable) */
 }
 
+/* v2: the same derivation with the sender named in the info (derive.h). Its own function, so a build that calls only
+ * one version links only that one. */
+#define LBL_KEYS2 "AESFH/keys/v2"
+int aesfh_session_init_v2(aesfh_session *s, const uint8_t key[32], uint64_t time_slot, uint32_t iv,
+                          uint32_t sender_id)
+{
+    uint8_t salt[12], info[sizeof(LBL_KEYS2) - 1 + 3], okm[64];
+    size_t n = sizeof(LBL_KEYS2) - 1;
+    if (sender_id == 0u || sender_id > 0xFFFFFFu) { aesfh_wipe(s, sizeof *s); return -1; }
+    be64(salt, time_slot); be32(salt + 8, iv);
+    memcpy(info, LBL_KEYS2, n);
+#ifndef KDF2_FAULT_NO_SENDER            /* fault injection (R-C3): the sender left out -> test_kdf_v2 FAILS */
+    info[n++] = (uint8_t)(sender_id >> 16); info[n++] = (uint8_t)(sender_id >> 8); info[n++] = (uint8_t)sender_id;
+#endif
+    hkdf_sha256(salt, sizeof salt, key, 32, info, n, okm, 64);
+    aes256_init(&s->enc, okm);
+    aes256_init(&s->mac, okm + 32);
+    s->tx_nonce  = iv;
+    s->time_slot = time_slot;
+    aesfh_wipe(okm, sizeof okm);
+    return 0;
+}
+
 /* counter block = tx_nonce(32) | frame_index(32) | block_ctr(64=0). The low 64 bits
  * increment per 16-byte block inside aes256_ctr; the high 64 are fixed per frame, so
  * distinct frames (and transmissions) never share keystream. */

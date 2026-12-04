@@ -18,15 +18,15 @@ HOME = B.HOME                # the bench directory (the site's lab.dir): the dep
 def run(ctx, args):
     fails = []
 
-    ctx.log("T1 resolver returns a real port for both radios")
-    for sid in (B.TX_ID, B.RX_ID):
+    ctx.log("T1 resolver returns a real port for every bench radio (each member)")
+    for sid in B.bench_serials():
         port = B.resolve(sid)
         ctx.log("   %s -> %s" % (sid, port))
         if not port:
             fails.append("resolver failed for %s" % sid)
 
-    ctx.log("T2 PA state is readable and reported as a value, not an assumption")
-    for sid in (B.TX_ID, B.RX_ID):
+    ctx.log("T2 PA state is readable and reported as a value, not an assumption (every bench radio)")
+    for sid in B.bench_serials():
         keyed, raw = B.pa_state(sid)
         ctx.log("   %s keyed=%s raw=%s" % (sid, keyed, raw))
         if keyed is None:
@@ -347,6 +347,12 @@ def run(ctx, args):
     ctx.log("   predicate token-exact, read-once, rf pwr <saved> / txpwr auto, 4 failure cases, 3 mutants — OK"
             if not any(f.startswith("T26") for f in fails) else "   T26 FAILED (below)")
 
+    # T38: A BENCH OF THREE OR MORE. Every loop reaches every member (the pair's tests above pin the bench to the pair).
+    ctx.log("T38 members: every teardown / restore / preflight loop reaches the third member; spare vs ALL_MEMBERS; DMR IDs")
+    fails += _iso(B, t38_members)
+    ctx.log("   make_safe/journal/clock reach m2 (pair-only mutants caught), preflight spare/all/remote/DMR-ID cases — OK"
+            if not any(f.startswith("T38") for f in fails) else "   T38 FAILED (below)")
+
     ctx.log("SELFTEST %s" % ("PASSED" if not fails else "FAILED"))
     for f in fails:
         ctx.log("   FAIL: %s" % f)
@@ -361,8 +367,8 @@ def t13_remote(bc):
     and this FAILS. Returns a list of failure strings; restores every global it touched."""
     import tempfile, benchlib as bl
     out = []
-    sid = bc.RX_ID
-    saved = (bl._ids_file, bc.TX_ID, bc.RX_ID)
+    tx, rx = "t13-tx", "t13-rx"
+    saved = (bl._ids_file, bc.TX_ID, bc.RX_ID, bc.MORE_IDS)
     td = tempfile.mkdtemp(prefix="t13-")
     class _Run:
         def __init__(self): self.lines = []
@@ -371,8 +377,8 @@ def t13_remote(bc):
     class _Procs:
         def kill_all(self): pass
     try:
-        bl._ids_file = lambda: {"remote": {sid: {"host": "t13-unreachable.invalid"}}}
-        bc.TX_ID = bc.RX_ID = sid
+        bl._ids_file = lambda: {"remote": {s_: {"host": "t13-unreachable.invalid"} for s_ in (tx, rx)}}
+        bc.TX_ID, bc.RX_ID, bc.MORE_IDS = tx, rx, ()
         r = _Run()
         ok, info = bc.preflight(r, rx_required=False)
         refused = [l for l in r.lines if "REMOTE radio" in l and "REFUSED" in l]
@@ -390,7 +396,7 @@ def t13_remote(bc):
     except Exception as e:
         out.append("T13 raised %r" % (e,))
     finally:
-        bl._ids_file, bc.TX_ID, bc.RX_ID = saved
+        bl._ids_file, bc.TX_ID, bc.RX_ID, bc.MORE_IDS = saved
         import shutil
         shutil.rmtree(td, ignore_errors=True)
     return out
@@ -455,7 +461,7 @@ def t15_fh_home(bc, ctx):
     en = " ".join((bc.mon(bc.RX_ID, "hop on", read_secs=8) or "").split())
     if "FH ON" not in en:
         return ["T15 could not enable FH for its precondition (`hop on` -> %r)" % en[:60]]
-    m = Mon(bc.resolve(bc.RX_ID))
+    m = Mon(bc.port_wait(bc.RX_ID))
     def khz():
         k = _re.search(r"\bkhz=(\d+)", m.cmd("dmr2 stat", read_secs=30, idle_gap=4.0) or "")
         return int(k.group(1)) if k else None
@@ -706,14 +712,15 @@ def t17_diag(bc):
         # console stubbed, the command ORDER recorded. Mutant: no first pass.
         def _order(first=None):
             sent, keys = [], ("mon", "pa_state", "resolve", "kill_hackrf_all", "restore_utc", "restore_chan", "restore_fh",
-                              "restore_ts", "restore_pwr", "restore_cc", "restore_diag", "save_fault_ring", "_pa_first", "TX_ID", "RX_ID")
+                              "restore_ts", "restore_pwr", "restore_cc", "restore_diag", "save_fault_ring", "_pa_first", "TX_ID", "RX_ID",
+                              "MORE_IDS")
             saved = {k: getattr(bc, k) for k in keys}
             rep = {"ptt sim 0": "ptt sim: held for 0 ms (front-panel path)\n", "pa safe": "PA forced OFF (PE5 low, DAC0=0)\n",
                    "dmr2 stop": "dmr2 stop: DMR torn down (un-keyed + idle)\n"}
             class _P:
                 def kill_all(self): pass
             try:
-                bc.TX_ID, bc.RX_ID = "t17-tx", "t17-rx"
+                bc.TX_ID, bc.RX_ID, bc.MORE_IDS = "t17-tx", "t17-rx", ()
                 bc.mon = lambda serial, command, read_secs=12, idle_gap=None: (sent.append((serial, command)), rep.get(command, ""))[1]
                 bc.pa_state = lambda sid: (False, "4026")
                 bc.resolve = lambda sid: None
@@ -824,6 +831,8 @@ def _iso(bc, fn):
     # VALUE records _PWR0 and _CC0.
     saved = (set(bc._RTC_TOUCHED), set(bc._FH_TOUCHED), set(bc._TS_QUIET)); en0 = dict(bc._FH_EN0); path = bc.RESTORE_JOURNAL
     pwr0, cc0 = dict(bc._PWR0), dict(bc._CC0)
+    more = bc.MORE_IDS
+    bc.MORE_IDS = ()           # the pair's tests run on the pair: a bench's other members are T38's (and never commanded here)
     for live in (bc._RTC_TOUCHED, bc._FH_TOUCHED, bc._TS_QUIET, bc._FH_EN0, bc._PWR0, bc._CC0):
         live.clear()
     fd, bc.RESTORE_JOURNAL = tempfile.mkstemp(suffix=".json"); os.close(fd); os.remove(bc.RESTORE_JOURNAL)
@@ -837,6 +846,7 @@ def _iso(bc, fn):
             live.clear(); live.update(old)
         bc._FH_EN0.clear(); bc._FH_EN0.update(en0)
         bc._PWR0.clear(); bc._PWR0.update(pwr0); bc._CC0.clear(); bc._CC0.update(cc0)
+        bc.MORE_IDS = more
 
 
 def _t23_once(bc):
@@ -1890,6 +1900,291 @@ def t31_provision_chans(bc):
     return out
 
 
+def _t38_site(remote=False):
+    """benchlib's own synthetic three-member site (its --selftest's), the third member local unless remote=True."""
+    import copy, benchlib as bl
+    d = copy.deepcopy(bl._ST_SITE)
+    if not remote:
+        d["members"][2].pop("remote", None)
+    return d
+
+
+def _t38_static(src):
+    """benchctl's loops walk bench_ids() / bench_serials(), never the pair alone -> [line: code] for each tuple, set or list
+    of the two roles ((TX_ID, RX_ID), {TX_ID, RX_ID}, ("tx", TX_ID), ...) outside the one line that builds MORE_IDS. AST,
+    not text: a comment naming the pair is not a loop, and a reformatted loop is still one (R-C5)."""
+    import ast
+    tree = ast.parse(src)
+    skip = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "MORE_IDS" for t in node.targets):
+            skip |= {id(n) for n in ast.walk(node)}
+    bad = []
+    for node in ast.walk(tree):
+        if id(node) in skip or not isinstance(node, (ast.Tuple, ast.Set, ast.List)) or isinstance(getattr(node, "ctx", None), ast.Store):
+            continue
+        names = {e.id for e in node.elts if isinstance(e, ast.Name)}
+        roles = {e.elts[1].id for e in node.elts if isinstance(e, ast.Tuple) and len(e.elts) == 2
+                 and isinstance(e.elts[1], ast.Name)}
+        if (len(node.elts) == 2 and names == {"TX_ID", "RX_ID"}) or roles & {"TX_ID", "RX_ID"}:
+            bad.append("%d: %s" % (node.lineno, src.splitlines()[node.lineno - 1].strip()[:90]))
+    return bad
+
+
+def _t38_mutant(bc, name, old, new):
+    """benchctl's function `name` with `old` replaced by `new`, defined IN benchctl's own namespace (so it sees the test's
+    stubs) as _t38_<name> -> the function, or None when the anchor is gone (the selftest then says it is broken)."""
+    import inspect
+    src = inspect.getsource(getattr(bc, name))
+    if src.count(old) != 1:
+        return None
+    exec(src.replace(old, new).replace("def %s(" % name, "def _t38_%s(" % name, 1), vars(bc))
+    return getattr(bc, "_t38_" + name)
+
+
+def t38_members(bc):
+    """A THREE-MEMBER BENCH (benchlib's synthetic site: no radio, no real value). The other member is in every loop:
+    bench_ids() tags it; make_safe proves its PA off (`ptt sim 0` + `pa safe` first, then `dmr2 stop`, the PA read) as
+    it does tx's and rx's; the restore journal keeps its restores; a clock restore reaches it. The preflight prepares it
+    like the pair, tolerates it absent from USB or with a silent baseband when the run does not use it (and refuses both
+    when the recipe declares ALL_MEMBERS), refuses it remote and unreachable, and refuses two radios answering to one
+    DMR ID or one that is not the site's. Each loop is also proven by a mutant that walks the pair only (it must FAIL)."""
+    import inspect, tempfile, types, json, benchlib as bl
+    out = []
+    src = inspect.getsource(bc)
+    bad = _t38_static(src)
+    if bad:
+        out.append("T38 a benchctl loop walks the tx/rx pair only: %s" % "; ".join(bad))
+    for name, old, new in (("make_safe", "for sid in bench_serials():", "for sid in (TX_ID, RX_ID):"),
+                           ("journal_load", "ours = set(bench_serials())", "ours = {TX_ID, RX_ID}"),
+                           ("preflight", "for role, sid in bench_ids():", 'for role, sid in (("tx", TX_ID), ("rx", RX_ID)):')):
+        body = inspect.getsource(getattr(bc, name))
+        if body.count(old) != 1:
+            out.append("T38 SELFTEST BROKEN: mutant anchor absent in %s (%s)" % (name, old)); continue
+        if not _t38_static(src.replace(body, body.replace(old, new), 1)):
+            out.append("T38 the pair-only loop gate MISSED a mutant %s (%s)" % (name, new))
+    tx, rx, m2 = "t38-tx", "t38-rx", "t38-m2"
+    keys = ("mon", "pa_state", "resolve", "kill_hackrf_all", "restore_utc", "restore_chan", "restore_fh", "restore_ts",
+            "restore_pwr", "restore_cc", "restore_diag", "save_fault_ring", "_pa_first", "TX_ID", "RX_ID", "MORE_IDS")
+    saved = {k: getattr(bc, k) for k in keys}
+    rep = {"ptt sim 0": "ptt sim: held for 0 ms (front-panel path)\n", "pa safe": "PA forced OFF (PE5 low, DAC0=0)\n",
+           "dmr2 stop": "dmr2 stop: DMR torn down (un-keyed + idle)\n", "fault": "faults this session: 0\n"}
+
+    def teardown(fn=None, pa_first=None):
+        sent, pa = [], []
+
+        class _P:
+            def kill_all(self): pass
+        try:
+            bc.TX_ID, bc.RX_ID, bc.MORE_IDS = tx, rx, (m2,)
+            bc.mon = lambda serial, command, read_secs=12, idle_gap=None: (sent.append((serial, command)), rep.get(command, ""))[1]
+            bc.pa_state = lambda sid: (pa.append(sid), (False, "4026"))[1]
+            bc.resolve = lambda sid: None
+            bc.kill_hackrf_all = lambda: None
+            for k in ("restore_utc", "restore_chan", "restore_fh", "restore_ts", "restore_pwr", "restore_cc", "restore_diag"):
+                setattr(bc, k, lambda *a, **kw: True)
+            bc.save_fault_ring = lambda *a, **kw: None
+            if pa_first is not None:
+                bc._pa_first = pa_first
+            ok = (fn or bc.make_safe)(_P(), lambda m: None, journal=False)
+        finally:
+            for k, v in saved.items():
+                setattr(bc, k, v)
+        return ok, sent, pa
+
+    def visits_all(res):
+        ok, sent, pa = res
+        return ok and all((sid, c) in sent for sid in (tx, rx, m2) for c in ("ptt sim 0", "pa safe", "dmr2 stop")) \
+            and sorted(pa) == sorted([tx, rx, m2])
+    try:
+        if [t for t, _ in bc._BL.tagged(tx, rx, [m2])] != ["tx", "rx", "m?"]:
+            out.append("T38 tagged() does not list the third radio after tx and rx")
+        if not visits_all(teardown()):
+            out.append("T38 make_safe did not prove EVERY member's PA off (sent %r)" % (teardown()[1][:12],))
+        for name, old, new in (("make_safe", "for sid in bench_serials():", "for sid in (TX_ID, RX_ID):"),
+                               ("_pa_first", "for sid in bench_serials():", "for sid in (TX_ID, RX_ID):")):
+            mut = _t38_mutant(bc, name, old, new)
+            if mut is None:
+                out.append("T38 SELFTEST BROKEN: %s has no `%s`" % (name, old)); continue
+            caught = not visits_all(teardown(pa_first=mut) if name == "_pa_first" else teardown(mut))
+            delattr(bc, "_t38_" + name)
+            if not caught:
+                out.append("T38 MISSED the mutant: %s walks the tx/rx pair only" % name)
+        # the restore journal: an interrupted run's restore on the third member is kept; a non-radio is not
+        def journal(fn):
+            for st in (bc._RTC_TOUCHED, bc._FH_TOUCHED, bc._TS_QUIET):
+                st.clear()
+            with open(bc.RESTORE_JOURNAL, "w") as f:
+                json.dump({"rtc": [], "fh": [m2], "ts": [m2, "NOT-A-RADIO"]}, f)
+            keep = (bc.TX_ID, bc.RX_ID, bc.MORE_IDS)
+            try:
+                bc.TX_ID, bc.RX_ID, bc.MORE_IDS = tx, rx, (m2,)
+                fn(lambda m: None)
+            finally:
+                bc.TX_ID, bc.RX_ID, bc.MORE_IDS = keep
+            got = m2 in bc._TS_QUIET and m2 in bc._FH_TOUCHED and "NOT-A-RADIO" not in bc._TS_QUIET
+            for st in (bc._RTC_TOUCHED, bc._FH_TOUCHED, bc._TS_QUIET):
+                st.clear()
+            return got
+        if not journal(bc.journal_load):
+            out.append("T38 journal_load dropped the third member's journalled restores (or kept a non-radio)")
+        mut = _t38_mutant(bc, "journal_load", "ours = set(bench_serials())", "ours = {TX_ID, RX_ID}")
+        if mut is None or journal(mut):
+            out.append("T38 MISSED the mutant: journal_load keeps the tx/rx pair's restores only")
+        if mut is not None:
+            delattr(bc, "_t38_journal_load")
+        # one moved clock puts EVERY member back on UTC
+        calls = []
+        try:
+            bc.TX_ID, bc.RX_ID, bc.MORE_IDS = tx, rx, (m2,)
+            bc._RTC_TOUCHED.add(tx)
+            okc = bc.restore_utc(lambda m: None, _set=lambda sid: (calls.append(sid), (1791117544, "rtc set"))[1])
+        finally:
+            bc.TX_ID, bc.RX_ID, bc.MORE_IDS = saved["TX_ID"], saved["RX_ID"], saved["MORE_IDS"]
+            bc._RTC_TOUCHED.clear()
+        if not okc or sorted(calls) != sorted([tx, rx, m2]):
+            out.append("T38 one moved clock must restore every member to UTC (set %r)" % calls)
+        out += _t38_preflight(bc)
+        out += _t38_common(bc)
+    except Exception as e:
+        out.append("T38 raised %r" % (e,))
+    finally:
+        for k, v in saved.items():
+            setattr(bc, k, v)
+    return out
+
+
+def _t38_common(bc):
+    """_common's helpers for N members, on the synthetic three-member site: members()/member(i) are benchctl's list,
+    pairs() is every ordered pair (six for three), dir_label() names each one uniquely and keeps tx2rx / rx2tx for the
+    pair. Each checked against a wrong implementation that must be flagged."""
+    import benchlib as bl
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import _common as C_
+    out = []
+    keep = (bc.TX_ID, bc.RX_ID, bc.MORE_IDS)
+    try:
+        with bl.use_site(_t38_site()):
+            m = bl.members()
+            bc.TX_ID, bc.RX_ID, bc.MORE_IDS = m[0], m[1], tuple(m[2:])
+            if C_.members() != m or C_.member(2) != m[2]:
+                out.append("T38 _common.members()/member(2) are not the bench's members in order (%r)" % (C_.members(),))
+            try:
+                C_.member(3); out.append("T38 _common.member(3) on a three-member bench must raise")
+            except bc.BenchError:
+                pass
+            want = [(m[0], m[1]), (m[0], m[2]), (m[1], m[0]), (m[1], m[2]), (m[2], m[0]), (m[2], m[1])]
+
+            def pairs_ok(got):
+                return sorted(got) == sorted(want) and len(got) == 6
+            if not pairs_ok(C_.pairs()):
+                out.append("T38 _common.pairs() is not every ordered pair of three members (%r)" % (C_.pairs(),))
+            if pairs_ok([(a, b) for i, a in enumerate(m) for b in m[i + 1:]]):
+                out.append("T38 the pairs check passes one direction per pair — it proves nothing")
+
+            def labels_ok(fn):
+                ls = [fn(a, b) for a, b in want]
+                return len(set(ls)) == 6 and fn(m[0], m[1]) == "tx2rx" and fn(m[1], m[0]) == "rx2tx" and fn(m[2], m[0]) == "m2-tx"
+            if not labels_ok(C_.dir_label):
+                out.append("T38 _common.dir_label() names are not unique / not tx2rx, rx2tx, m2-tx (%r)"
+                           % ([C_.dir_label(a, b) for a, b in want],))
+            if labels_ok(lambda a, b: "%s2%s" % (C_.member_tag(a), "rx" if C_.member_tag(a) == "tx" else "tx")):
+                out.append("T38 the label check passes a name that ignores the receiver — it proves nothing")
+    finally:
+        bc.TX_ID, bc.RX_ID, bc.MORE_IDS = keep
+    return out
+
+
+def _t38_preflight(bc):
+    """benchctl.preflight on three stub radios of benchlib's synthetic site: each case is a fault, with the outcome that
+    must follow (and its control)."""
+    import tempfile, types, shutil, benchlib as bl
+    out = []
+    ver = "[32 0a %s]" % " ".join("%02x" % b for b in bl.SCT_REQUIRED.encode())
+
+    class _Run:
+        def __init__(self, d): self.dir, self.lines = d, []
+        def log(self, m): self.lines.append(m)
+        def artifact(self, n): return os.path.join(self.dir, n)
+
+    def drive(site, absent=(), silent=(), ids=None, all_members=False):
+        """-> (ok, run log lines, {serial: commands its console got}, info)."""
+        sent = {}
+        ids = ids or {}
+
+        class _Mon:
+            def __init__(self, port): self.sid = port.rsplit("/", 1)[-1]; self.last_prompt = True; self.last_raw = b""
+            def close(self): pass
+            def cmd(self, c, read_secs=10, idle_gap=None):
+                sent.setdefault(self.sid, []).append(c)
+                for kc, exp, _f, _r in bc.RF_KNOB_DEFAULTS:
+                    if kc == c:
+                        return exp
+                return {"id": "CICADA monitor\nbuild abc1234 (stub)\n", "fault": "faults this session: 0\n",
+                        "dmrid": "DMR call identity:\n  src ID  %d\n" % ids.get(self.sid, bl.member_dmr_id(self.sid) or 0),
+                        "sct send 0x23 0x32": "" if self.sid in silent else ver,
+                        "hop": "hop RANGE N=0 slot=0 ctr=0  fh=off", "plan": "plan v1.0 MASTER digest=0123456789abcdef",
+                        "rtc sync": "time sync: on", "rtc sync pause": "time sync PAUSED (RAM only, never saved)"}.get(c, "")
+        d = tempfile.mkdtemp(prefix="t38_")
+        keep = {k: getattr(bc, k) for k in ("resolve", "_await_reenumeration", "mon", "HOME", "TX_ID", "RX_ID", "MORE_IDS",
+                                            "save_sct_tape", "disk_free_check")}
+        keep_mc = sys.modules.get("mon_client")
+        try:
+            with bl.use_site(site):
+                m = bl.members()
+                bc.TX_ID, bc.RX_ID, bc.MORE_IDS = m[0], m[1], tuple(m[2:])
+                bc.resolve = lambda sid: None if sid in absent or bl.remote_of(sid) else "/stub/" + sid
+                bc._await_reenumeration = lambda sid: None
+                bc.mon = lambda sid, c, read_secs=12, idle_gap=None: "rtc = %d.500 s   slot(/30)=1" % int(time.time()) if c == "rtc" else ""
+                bc.save_sct_tape = lambda *a, **k: None
+                bc.disk_free_check = lambda run, info: True     # the host's own disk is not what this test is about
+                bc.HOME = d
+                sys.modules["mon_client"] = types.SimpleNamespace(Mon=_Mon)
+                r = _Run(d)
+                ok, info = bc.preflight(r, all_members=all_members)
+        finally:
+            for k, v in keep.items():
+                setattr(bc, k, v)
+            if keep_mc is not None:
+                sys.modules["mon_client"] = keep_mc
+            else:
+                sys.modules.pop("mon_client", None)
+            shutil.rmtree(d, ignore_errors=True)
+        return ok, r.lines, sent, info
+
+    site = _t38_site()
+    third = site["members"][2]["radio"]
+    ok, lines, sent, info = drive(site)
+    m2 = [c for c in sent.get(third, [])]
+    if not ok or "m2" not in info or not all(c in m2 for c in ("id", "fault", "hop", "rtc sync pause", "dmrid")):
+        out.append("T38 a healthy third member must be preflighted like the pair (ok=%r, its commands %r; refusals: %s)"
+                   % (ok, m2, [l.strip() for l in lines if "REFUS" in l or "less than" in l or "failed" in l][:4]))
+    if not any("PREFLIGHT DMR IDs:" in l and "distinct" in l for l in lines):
+        out.append("T38 the preflight did not report the members' DMR IDs as distinct")
+    ok, lines, _, _ = drive(site, absent=(third,))
+    if not ok or not any("NOT ENUMERATED — a member this run does not use" in l for l in lines):
+        out.append("T38 an absent third member must be SAID and the run continue when it is not used (ok=%r)" % ok)
+    ok, lines, _, _ = drive(site, absent=(third,), all_members=True)
+    if ok:
+        out.append("T38 an absent member must REFUSE a recipe that declares ALL_MEMBERS")
+    ok, lines, _, _ = drive(site, silent=(third,))
+    if not ok or not any("a member this run does not use, so the run continues" in l for l in lines):
+        out.append("T38 a silent baseband on an unused member must be said and the run continue (ok=%r)" % ok)
+    ok, lines, _, _ = drive(site, silent=(third,), all_members=True)
+    if ok:
+        out.append("T38 a silent baseband on a member must REFUSE a recipe that declares ALL_MEMBERS")
+    ok, lines, _, _ = drive(site, ids={third: site["members"][0]["dmr_id"]})
+    if ok or not any("the same DMR ID" in l for l in lines):
+        out.append("T38 two members answering to one DMR ID must be REFUSED (ok=%r)" % ok)
+    ok, lines, _, _ = drive(site, ids={third: site["members"][2]["dmr_id"] + 7})
+    if ok or not any("the site file says" in l for l in lines):
+        out.append("T38 a member whose DMR ID is not the site's must be REFUSED (ok=%r)" % ok)
+    ok, lines, _, _ = drive(_t38_site(remote=True))
+    if ok or not any("REMOTE radio" in l and "REFUSED" in l for l in lines):
+        out.append("T38 an unreachable REMOTE member must be REFUSED even when the run does not use it (ok=%r)" % ok)
+    return out
+
+
 def t28_fhrejoin_txoff():
     """fhrejoin txoff=1 promises the TX is never keyed. (a) keys=/late=/reply= key a radio, so each must be refused
     before ANY command (driven through _run with `mon` stubbed); (b) the AIR-ONLY verdict is VOID when either radio's
@@ -1945,6 +2240,71 @@ def t28_fhrejoin_txoff():
     return out
 
 
+def _t39_bare_resolve(src):
+    """[line, ...] where a console client is built on a bare resolve(): Mon(resolve(..)) / Mon(B.resolve(..))."""
+    import ast
+    out = []
+    for n in ast.walk(ast.parse(src)):
+        if isinstance(n, ast.Call) and getattr(n.func, "id", getattr(n.func, "attr", None)) == "Mon" and n.args:
+            a = n.args[0]
+            if isinstance(a, ast.Call) and getattr(a.func, "id", getattr(a.func, "attr", None)) == "resolve":
+                out.append(n.lineno)
+    return out
+
+
+def t39_port_wait(bc):
+    """A console client is built on benchctl.port_wait — resolve, the bounded re-enumeration wait mon() uses, and a
+    BenchError — never on a bare resolve() that hands the client None (2026-12-02 21:40Z: con's keying preparation
+    crashed the run with an AttributeError on a third member's transient USB drop). Static over benchctl and every
+    recipe (code only: docstrings may name the old form), proven by a mutant; then the behaviour, stubbed."""
+    import glob, inspect
+    out = []
+    here = os.path.dirname(os.path.abspath(__file__))
+    files = sorted(glob.glob(os.path.join(here, "*.py"))) + [inspect.getsourcefile(bc)]
+    for f in files:
+        for ln in _t39_bare_resolve(open(f, errors="replace").read()):
+            out.append("T39 %s:%d builds a console client on a bare resolve() — use B.port_wait()" % (os.path.basename(f), ln))
+    con_src = open(os.path.join(here, "con.py"), errors="replace").read()
+    if "Mon(B.port_wait(" not in con_src:
+        out.append("T39 SELFTEST BROKEN: the mutant anchor (con.py's Mon(B.port_wait( ) is absent")
+    elif not _t39_bare_resolve(con_src.replace("Mon(B.port_wait(", "Mon(B.resolve(", 1)):
+        out.append("T39 the bare-resolve scan MISSED a mutant (con.py back on Mon(B.resolve( )")
+    # preflight opens a client per check: each must re-resolve (port_wait), or a radio re-enumerating mid-preflight fails
+    # every later check on its old node (2026-12-02 22:11Z: "could not open port /dev/ttyACM1", the qualify refused)
+    import ast
+    def _pf_stored(src):
+        for fn in ast.parse(src).body:
+            if isinstance(fn, ast.FunctionDef) and fn.name == "preflight":
+                return [n.lineno for n in ast.walk(fn) if isinstance(n, ast.Call) and getattr(n.func, "id", None) == "Mon"
+                        and not (n.args and isinstance(n.args[0], ast.Call) and getattr(n.args[0].func, "id", None) == "port_wait")]
+        return None
+    bsrc = open(inspect.getsourcefile(bc), errors="replace").read()
+    pf = _pf_stored(bsrc)
+    if pf is None:
+        out.append("T39 SELFTEST BROKEN: benchctl has no preflight()")
+    elif pf:
+        out.append("T39 preflight opens a console client on a stored port at line(s) %s — use Mon(port_wait(sid))" % pf)
+    if "Mon(port_wait(sid))" not in bsrc:
+        out.append("T39 SELFTEST BROKEN: the preflight mutant anchor Mon(port_wait(sid)) is absent")
+    elif not _pf_stored(bsrc.replace("Mon(port_wait(sid))", "Mon(port)", 1)):
+        out.append("T39 the preflight scan MISSED a mutant (a check back on Mon(port))")
+    saved = (bc.resolve, bc.REENUM_WAIT_S)
+    try:
+        seq = [None, "/dev/ttyT39"]
+        bc.resolve = lambda s: seq.pop(0) if seq else "/dev/ttyT39"
+        if bc.port_wait("t39") != "/dev/ttyT39":
+            out.append("T39 port_wait did not return the port that came back after a drop")
+        bc.resolve = lambda s: None; bc.REENUM_WAIT_S = 0.0
+        try:
+            r = bc.port_wait("t39")
+            out.append("T39 port_wait returned %r for a radio that never came back — want BenchError" % (r,))
+        except bc.BenchError:
+            pass
+    finally:
+        bc.resolve, bc.REENUM_WAIT_S = saved
+    return out
+
+
 def host_suites():
     """The HOST suites (T16-T25: `mon`, clocks and journal stubbed, no radio) run in the BUILD too: they guard
     teardown restores, and run only inside the bench `selftest` recipe a regression would surface at the next bench run
@@ -1995,10 +2355,10 @@ def host_suites():
     fails += t24_safe_journal(B); fails += t25_chan(B); fails += t26_keying_preflight(); fails += t27_pairota_skip(B); fails += t28_fhrejoin_txoff()
     fails += t29_bench_rev(B); fails += t30_iso_restores(B); fails += t31_provision_chans(B); fails += t32_client_gone(B)
     fails += t33_listen_window(B); fails += t34_clear_rx(B); fails += t35_tape_frames(B); fails += t36_tape_paged(B)
-    fails += _iso(B, t37_cc)
+    fails += _iso(B, t37_cc); fails += _iso(B, t38_members); fails += t39_port_wait(B)
     for f in fails:
         print("  " + f)
-    print("selftest host suites T16-T37: %s" % ("PASS" if not fails else "%d FAILED" % len(fails)))
+    print("selftest host suites T16-T39: %s" % ("PASS" if not fails else "%d FAILED" % len(fails)))
     return 1 if fails else 0
 
 

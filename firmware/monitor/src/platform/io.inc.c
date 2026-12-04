@@ -406,6 +406,9 @@ static void power_poll(void){
     }
 }
 static void puts_(const char *s) { while (*s) putc_(*s++); }
+#ifdef MON_ZTEXT      /* the image build stores puts_'s literals compressed (tools/ztext.py): puts_z prints them back */
+#include "ztext.h"
+#endif
 static void puthex(uint32_t v, int digits)
 { for (int i = digits-1; i >= 0; i--) { uint32_t n=(v>>(i*4))&0xF; putc_(n<10?'0'+n:'a'+n-10); } }
 static void puthex32(uint32_t v){ puts_("0x"); puthex(v,8); }

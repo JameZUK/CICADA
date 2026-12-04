@@ -5,8 +5,8 @@
  * the primitive's copies (prk, T(i), the HMAC key schedule) are gone too. It is a residue scan, so it can only show a
  * leak, never prove absence in general — which is why the fault injection matters: built with -DKDF_FAULT_NO_WIPE the
  * same scan MUST find the PRK (the Makefile requires it), so a pass here is not a scan that never looks (R-C3). The
- * same holds for the SHA-256 schedule, the SPAKE2 refusal, the group unwrap and the control subkeys below, each with
- * its own fault injection. */
+ * same holds for the SHA-256 schedule, the SPAKE2 refusal, the group unwrap, the join unwrap's plaintext and the control
+ * subkeys below, each with its own fault injection. */
 #include <stdio.h>
 #include <stdint.h>
 #include <string.h>
@@ -36,6 +36,10 @@ __attribute__((noinline)) static void run_pake(void) { uint8_t sk[32]; g_pk_rc =
 /* the group unwrap's expanded AES schedules */
 static uint8_t g_wrapped[AESFH_WRAP_LEN], g_mpriv[32], g_cpub[32], g_root_out[32]; static int g_unw_rc;
 __attribute__((noinline)) static void run_unwrap(void) { g_unw_rc = aesfh_group_unwrap(g_root_out, g_wrapped, g_mpriv, g_cpub); }
+/* the join unwrap: its plaintext copy (the net root) */
+static uint8_t g_jwrap[AESFH_JOIN_LEN], g_jkp[32], g_jroot_out[32]; static uint16_t g_jidx; static int g_junw_rc;
+__attribute__((noinline)) static void run_join_unwrap(void)
+{ g_junw_rc = aesfh_join_unwrap(g_jroot_out, &g_jidx, g_jwrap, g_jkp, 0x5E551014u, 1u, 0x2A3B4Cu); }
 /* aesfh_ctrl_build/open: the per-type mac/enc subkeys and the CMAC schedule (CTRL_WIPE) */
 static uint8_t g_croot[32], g_cmsg[AESFH_CTRL_MAX], g_cpl[AESFH_CTRL_MAXPL]; static size_t g_cmlen; static int g_copen;
 __attribute__((noinline)) static void run_ctrl_build(void)
@@ -95,18 +99,30 @@ int main(void)
       printf("SPAKE2 refused element: %s; w*N in dead stack: %s\n", got ? "refused" : "NOT REFUSED (test broken)",
              lw ? "FOUND (refusal path not wiped)" : "absent");
       leak |= lw | !got; }
-    /* the group unwrap: its KEK's expanded schedule (rk[32..47] — past the key bytes the caller wipes) */
-    { uint8_t cpriv[32], mpub[32], root[32], shared[32], okm[64]; aes256_ctx ek;
+    /* the group unwrap: its KEK's expanded schedules (rk[32..47] — past the key bytes the caller wipes). The CTR and
+     * CMAC schedules are built one after the other and may share stack, so either may be the one left: look for both. */
+    { uint8_t cpriv[32], mpub[32], root[32], shared[32], okm[64]; aes256_ctx ek, mk;
       for (int i = 0; i < 32; i++) { cpriv[i] = (uint8_t)(0x40 + i); g_mpriv[i] = (uint8_t)(0x90 + 3 * i); root[i] = (uint8_t)(i ^ 0x5a); }
       aesfh_pubkey(g_cpub, cpriv); aesfh_pubkey(mpub, g_mpriv);
       aesfh_group_wrap(g_wrapped, root, cpriv, mpub);
       x25519(shared, g_mpriv, g_cpub);                                    /* the KEK, independently of kex.c */
       hkdf_sha256(NULL, 0, shared, 32, (const uint8_t*)"AESFH/group-wrap/v1", 19, okm, 64);
-      aes256_init(&ek, okm);
+      aes256_init(&ek, okm); aes256_init(&mk, okm + 32);
       run_unwrap(); snap();
-      int ok = (g_unw_rc == 1) && memcmp(g_root_out, root, 32) == 0, lk = find(ek.rk + 32, 16);
+      int ok = (g_unw_rc == 1) && memcmp(g_root_out, root, 32) == 0, lk = find(ek.rk + 32, 16) || find(mk.rk + 32, 16);
       printf("group unwrap: %s; its expanded KEK schedule in dead stack: %s\n", ok ? "opens" : "DID NOT OPEN (test broken)",
-             lk ? "FOUND (ek not wiped)" : "absent");
+             lk ? "FOUND (a schedule not wiped)" : "absent");
+      leak |= lk | !ok; }
+    /* the join unwrap: the root it opened must survive only in the caller's buffer, not in the dead frame */
+    { uint8_t root[32];
+      for (int i = 0; i < 32; i++) { g_jkp[i] = (uint8_t)(0x21 + 5 * i); root[i] = (uint8_t)(0xE1 ^ (i * 9)); }
+      aesfh_join_wrap(g_jwrap, g_jkp, 0x5E551014u, 1u, 0x2A3B4Cu, root, 9u);
+      run_join_unwrap(); snap();
+      int ok = (g_junw_rc == 1) && memcmp(g_jroot_out, root, 32) == 0 && g_jidx == 9u;
+      memset(g_jroot_out, 0, sizeof g_jroot_out);          /* the scan must not find the caller's own copy */
+      int lk = find(root, 16);
+      printf("join unwrap: %s; its plaintext root in dead stack: %s\n", ok ? "opens" : "DID NOT OPEN (test broken)",
+             lk ? "FOUND (plaintext not wiped)" : "absent");
       leak |= lk | !ok; }
     /* control build + a refused open: neither leaves the per-type subkeys (HKDF "aesfh-ctrl-v1"|type) behind */
     { uint8_t info[14], okm[64]; for (int i = 0; i < 32; i++) g_croot[i] = (uint8_t)(0xC3 ^ (i * 5));

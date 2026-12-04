@@ -34,7 +34,7 @@
 typedef struct { int kp3, kp4, run_b, garb_span, trips3, mute_end3, reacq_at; } guard_res;
 static guard_res guard_pass(int guard, int corrupt_at, int corrupt_n)
 {
-    aesfh_voice_rx rx; aesfh_voice_rx_start(&rx, V3_FIXTURE_SEED, 0ull); rx.nib_guard_on = (uint8_t)guard;
+    aesfh_voice_rx rx; aesfh_voice_rx_start(&rx, V3_FIXTURE_SEED, 0ull); aesfh_voice_rx_set_sender(&rx, V3_FIXTURE_SENDER); rx.nib_guard_on = (uint8_t)guard;
     guard_res r = {0, 0, 0, 0, 0, 0, -1}; int run = 0; uint32_t reacq0 = 0;
     for (int k = 0; k < V3RE_OVER_N; k++) {
         uint8_t buf[9]; memcpy(buf, V3RE_OVER[k], 9);
@@ -79,7 +79,7 @@ int main(void)
 {
     printf("=== v3 parallel re-acquire across a NEW over (#181) ===\n");
     aesfh_voice_rx rx;
-    aesfh_voice_rx_start(&rx, V3_FIXTURE_SEED, 0ull);
+    aesfh_voice_rx_start(&rx, V3_FIXTURE_SEED, 0ull); aesfh_voice_rx_set_sender(&rx, V3_FIXTURE_SENDER);
 
     int emitted = 0, kp = 0, kp_over4 = 0;
     for (int k = 0; k < V3RE_OVER_N; k++) {

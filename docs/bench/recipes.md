@@ -59,7 +59,7 @@ radios a short distance apart inside a shielded box, into attenuators; none says
 
 | Recipe | Measures | |
 |---|---|---|
-| `vbert` | the streaming voice bit-error test: every sub-frame is a known function of its position and is scored at the receiver; encrypted and clear, fixed and hopping (slow or burst), both directions, with controls first and last; long overs, a mid-call interruption to test rejoin, timed presses near a dwell edge | TX |
+| `vbert` | the streaming voice bit-error test: every sub-frame is a known function of its position and is scored at the receiver; encrypted and clear, fixed and hopping (slow or burst), both directions (or `dir=matrix`: every ordered pair of the bench's radios), with controls first and last; long overs, a mid-call interruption to test rejoin, timed presses near a dwell edge | TX |
 | `txtransport` | whether the MCU → baseband → air → baseband → MCU path is one-to-one (nothing dropped, duplicated or reordered), and each burst's channel as an independent receiver saw it | TX |
 | `txqual` | whether our transmitted bitstream is as clean as a stock radio's, judged by the same receiver | TX |
 | `paircap` | an SDR and an independent DMR decoder: is each over real, decodable DMR? | TX |
@@ -83,7 +83,9 @@ radios a short distance apart inside a shielded box, into attenuators; none says
 | `ctlrx` | control-message reception on an actively listening radio | TX |
 | `ctldump` | the control transport's counters on both radios (non-keying) | |
 | `pairota` | pairing over the air: both roots equal, the plan converged, all of it surviving a reboot; optionally a wrong code or a cancel | TX |
-| `ivlease` | the voice IV counter never re-issues a value across a reboot | TX |
+| `joinota` | a radio joins an existing net: the master unchanged (key, role, term, plan version, IV counter), the joiner on the net's key at the master's next member index with its plan, the registry moved on, then voice both ways; with two radios the rx role re-joins under a new DMR ID and is put back afterwards, with three the third member joins and stays | TX |
+| `ivlease` | the voice IV counter never re-issues a value across a reboot; `who=all` runs it on every member and checks every (sender, IV) is distinct across the net (the N-radio IV matrix) | TX |
+| `ksprobe` | two members with an equal key slot and IV are keyed apart by their sender DMR ID: every member's key check value differs, and the control (all derive as one sender) is equal on all (`voice kcv`, keys nothing) | |
 | `rtcskew` | the clock difference between the two radios, optionally corrected (non-keying) | |
 
 ## RF and the receiver

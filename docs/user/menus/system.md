@@ -12,7 +12,7 @@ and resetting the menu settings.
 | Row | Values | Default | What it does |
 |---|---|---|---|
 | Radio Name | up to 23 characters | `R-` and four hex digits from the chip (for example `R-1A2B`) | This radio's name, typed on the keypad ([typing a name](index.md#typing-a-name)). The other radio learns it (the first 16 characters) and shows it when you call. Give each radio a different one. |
-| Radio ID | 1-16776415 | derived from the chip's serial number | This radio's 24-bit DMR ID. It is sent in the clear with every DMR call, as on any DMR radio. |
+| Radio ID | 1-16776415 | derived from the chip's serial number | This radio's 24-bit DMR ID. It is sent in the clear with every DMR call, as on any DMR radio, and each encrypted call is keyed for it. While the radio is paired it is frozen: another value is refused ("ID FROZEN: IN A NET") until Security > Wipe Keys. Refused during a call. |
 | Time & GPS | a page | | The clock, time sync and GPS, [below](#time--gps). |
 | Status | a page | | Live read-outs, [below](#status). |
 | About | a page | | The build, the hardware and the fault records, [below](#about). |

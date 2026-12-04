@@ -181,6 +181,31 @@ int main(void){
       OK(aesfh_pb_find(&pb,3)->present && aesfh_pb_find(&pb,3)->rssi==-60,
          "phonebook: re-heard radio marked present again"); }
 
+    /* ---- #116: the hour a peer was last heard, and who a Radio Check expects to answer ---- */
+    { const uint32_t E = AESFH_PB_HOUR_EPOCH;
+      OK(aesfh_pb_hour(E - 1u) == 0u && aesfh_pb_hour(0u) == 0u, "pbhour: before the epoch (no clock) is 0, none");
+      OK(aesfh_pb_hour(E) == 1u && aesfh_pb_hour(E + 3599u) == 1u, "pbhour: the epoch's own hour reads 1, never 0");
+      OK(aesfh_pb_hour(E + 3600u * 8000u + 5u) == 8000u, "pbhour: hours since 2026-01-01");
+      OK(aesfh_pb_hour(E + 3600u * 65536u) == 1u, "pbhour: a wrap reads 1, never 0");
+      aesfh_pb_t pb; aesfh_pb_init(&pb);
+      aesfh_pb_entry *e = aesfh_pb_seen(&pb, 4, 10, 1000);
+      OK(e && e->heard_h == 0u, "pbhour: a new entry starts with no hour (heard_h 0)");
+      const uint16_t NOW = 8000u;
+      OK(aesfh_pb_expected(e, NOW, AESFH_PB_RECENT_H), "pbexpect: a present peer is expected");
+      OK(aesfh_pb_expected(e, 0u, AESFH_PB_RECENT_H), "pbexpect: a present peer is expected with no clock too");
+      e->present = 0; e->heard_h = (uint16_t)(NOW - 23u);
+      OK(aesfh_pb_expected(e, NOW, AESFH_PB_RECENT_H), "pbexpect: ★ not present, heard 23 h ago: expected");
+      e->heard_h = (uint16_t)(NOW - 24u);
+      OK(aesfh_pb_expected(e, NOW, AESFH_PB_RECENT_H), "pbexpect: heard 24 h ago (the bound): expected");
+      e->heard_h = (uint16_t)(NOW - 25u);
+      OK(!aesfh_pb_expected(e, NOW, AESFH_PB_RECENT_H), "pbexpect: ★ heard 25 h ago: NOT expected (a retired index, a radio off)");
+      e->heard_h = (uint16_t)(NOW - 1u);
+      OK(!aesfh_pb_expected(e, 0u, AESFH_PB_RECENT_H), "pbexpect: no clock now: the stored hour is not used");
+      e->heard_h = 0u;
+      OK(!aesfh_pb_expected(e, NOW, AESFH_PB_RECENT_H), "pbexpect: never heard by the clock: not expected");
+      e->heard_h = 65530u;
+      OK(aesfh_pb_expected(e, 5u, AESFH_PB_RECENT_H), "pbexpect: across the 16-bit wrap, 11 h ago is recent"); }
+
     /* ---- (1) auto TX power loop — the law (control.h). Window = the firmware's: lo +35 / hi +80 dB above the peer's
      * anchor, dstep 15 / hyst 6, settle 3; levels 0..4 = VLO..TURBO. LINK[] = what one test radio measured another at
      * per level (n=5 pings per level, medians): VLO +16, LOW +57, MID +69, HIGH +72, TURBO +74 — LOW..TURBO ALL inside

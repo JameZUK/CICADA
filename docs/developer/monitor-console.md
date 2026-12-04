@@ -66,7 +66,7 @@ that handles them.
 | Audio | `audio`, `volume`, `micgain`, `mic`, `ampcfg`, `tone`, `dtmf`, `fmradio`, `sq` | codec routing, levels, tones, the FM broadcast tuner, squelch sampling |
 | DMR and voice | `dmr2` (receive, transmit, status, teardown, slot, colour code, the last press stage by stage), `voice`, `hw`, `call`, `evt` | the DMR driver, the voice session, the hardware engine, private calls, an event trace |
 | Hopping and time | `hop`, `plan`, `rtc` | hop ranges and the schedule, the hop plan and mastership, the clock and time sync |
-| Network | `pair`, `ctl` (`send`, `ping`, `echo`), `pb` | pairing, control messages, Radio Check and the range test, the roster |
+| Network | `pair` (`auto`, `join`, `invite`), `ctl` (`send`, `ping`, `echo`), `pb`, `plan net` | pairing and joining a net, control messages, Radio Check and the range test, the roster, the net's member registry |
 | Channels and storage | `chan`, `cfg`, `nv`, `flash`, `font`, `dfu` | memory channels, saved settings, the NAND store and backup, the font tables, self-flash |
 | Front panel | `keys`, `keymon`, `btns`, `dash`/`display`, `bl`, `splash` | the keypad, the screen, the backlight |
 | Peripherals | `gps`, `bt`, `battery` | GPS, Bluetooth, the battery gauge |
@@ -79,9 +79,10 @@ A few commands worth knowing early:
 | `fault` | every fault this session, with its E-code; a rising count makes a measurement suspect |
 | `log` | the log that survives a reset — read it after a lockup |
 | `pa` / `pa safe` | the PA's interlock state / force the PA off |
-| `cfg show` | the saved settings, and whether a root is stored, with a one-way check value (`seedkcv=`) so two radios can be compared without printing the key |
+| `cfg show` | the saved settings, and whether a root is stored, with a one-way check value (`seedkcv=`) so two radios can be compared without printing the key; its NET line is the net identity (member index — the role's, or granted — and the frozen DMR ID) |
+| `cfg idx [<n>]` | this radio's net index; with a DECIMAL `<n>`, grant it that index for the stored key (bench provisioning of a net of more than two: every radio's index must be its own; refused mid-call and for an index the roster has heard from another radio) |
 | `chan get <n>` / `chan set k=v …` | one channel as a line of `key=value`; `set` goes through the menu's own setter, so the console cannot set anything the front panel would refuse |
-| `dmr2 stat` | the DMR receiver's counters and state |
+| `dmr2 stat` | the DMR receiver's counters and state; its `voice-key:` line names the sender this radio keys its voice for and the talker the receiver last keyed for |
 | `ctl ping` | Radio Check from the console (KEYS THE PA) |
 
 ## Knobs

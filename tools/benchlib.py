@@ -21,6 +21,7 @@ CANON — the validated configuration (devcal.py, validated three times):
     every deviation read   carrier lock asserted AND DC margin >= 6 dB
 """
 
+import contextlib
 import re
 import time
 import glob
@@ -46,6 +47,8 @@ import sys
 #   LINK_APC_SPAN     {serial: ((lo_khz, hi_khz, "0x.."), ...)}
 #   LAB_DIR           the bench directory (expanded); radios.json, radio_ports.json and runs/ live there
 # The attributes ARE the site's own objects: a test that edits LINK_APC_SPAN edits what link_apc_for() reads.
+# The bench's MONITOR RADIOS are the site's "members", in order (members(), member(i)): members[0] is the tx role and
+# members[1] the rx role, so a site that names only tx and rx is a two-member bench and reads exactly as it always did.
 #
 # SEED is the bench's ONE shared root seed. AES is derived from it, so two radios with DIFFERENT seeds key, transmit and
 # receive perfectly and decode nothing — indistinguishable from a broken radio. It used to live in a script, and
@@ -60,6 +63,33 @@ _SITE = {}                                  # the loaded site (site()); empty un
 _SERIAL_RE = re.compile(r"^[0-9a-f]{8}$")   # ID_SERIAL_SHORT as the monitor enumerates
 _NAME_RE = re.compile(r"^R-[0-9A-Za-z]{4}$")
 _LEVEL_RE = re.compile(r"^0x[0-9a-f]{2}$")  # a PA drive always carries its base (R-M5)
+_HOST_RE = re.compile(r"^[A-Za-z0-9_.@-]+$")   # an ssh host name: it is put into ssh / scp command lines
+_PATH_RE = re.compile(r"^[A-Za-z0-9_./~:+-]+$")
+_MEMBER_KEYS = ("radio", "dmr_id", "gain", "link_apc", "link_apc_spans", "remote")
+DMR_ID_MAX = 16776415      # the firmware's `dmrid` range (parse_dmrid: 1..16776415)
+MS_RESERVED = (0x0000, 0xFFFF)   # mastership names a radio by its DMR ID's low 16 bits; 0xFFFF there means "no master known"
+
+
+def dmr_id_problems(ids):
+    """{serial: DMR ID} -> [problem], [] when the set is one a net can hold. A member's voice key is derived from its DMR
+    ID, so two members on one ID would share keystream; mastership names a radio by the ID's low 16 bits, so those differ
+    too, and are neither 0 nor 0xFFFF. The site's validation and the preflight's read of the radios' own IDs both judge
+    by this one function."""
+    out, seen, low = [], {}, {}
+    for s, v in ids.items():
+        if not isinstance(v, int) or isinstance(v, bool) or not 1 <= v <= DMR_ID_MAX:
+            out.append("%s: DMR ID %r is not 1..%d" % (s, v, DMR_ID_MAX))
+            continue
+        if (v & 0xFFFF) in MS_RESERVED:
+            out.append("%s: DMR ID %d has the low 16 bits 0x%04x, which mastership reserves" % (s, v, v & 0xFFFF))
+        if v in seen:
+            out.append("%s and %s: the same DMR ID %d" % (seen[v], s, v))
+        elif (v & 0xFFFF) in low:
+            out.append("%s and %s: DMR IDs %d and %d share their low 16 bits 0x%04x, which mastership names a radio by"
+                       % (low[v & 0xFFFF][0], s, low[v & 0xFFFF][1], v, v & 0xFFFF))
+        seen.setdefault(v, s)
+        low.setdefault(v & 0xFFFF, (s, v))
+    return out
 
 
 class SiteError(SystemExit):
@@ -121,9 +151,15 @@ def _uncomment(v):
 
 
 def parse_site(raw, where="site file"):
-    """Validate a decoded site file -> the site: {"lab_host", "lab_dir", "seed", "radios", "roles", "gain",
-    "link_apc", "link_apc_khz", "link_apc_tol_khz", "link_apc_span"}, in the shapes this module serves. Raises
-    SiteError naming `where` and the key at fault. Pure: reads nothing but its arguments."""
+    """Validate a decoded site file -> the site: {"lab_host", "lab_dir", "seed", "radios", "roles", "members", "dmr_ids",
+    "remote", "gain", "link_apc", "link_apc_khz", "link_apc_tol_khz", "link_apc_span"}, in the shapes this module serves.
+    Raises SiteError naming `where` and the key at fault. Pure: reads nothing but its arguments.
+
+    "members" is the bench's monitor radios in order. A site may list them (each an object naming its radio, with that
+    radio's optional DMR ID, SDR gain, link levels and the other host it is plugged into); without the list the members
+    are roles.tx and roles.rx. Either way roles.tx is members[0] and roles.rx members[1] (a role given in both places
+    must agree), a site has at least two members, each a distinct radio, and the stock-firmware ref radio is never one.
+    A value about one radio is given once: in its member entry or in the top-level table, not both."""
     d = _uncomment(raw)
 
     def bad(key, why):
@@ -143,11 +179,34 @@ def parse_site(raw, where="site file"):
             bad(key, "must be a frequency in kHz (a positive integer)")
         return v
 
+    def gain_of(g, key):
+        if not (isinstance(g, list) and len(g) == 2 and all(isinstance(x, str) and x.isdigit() for x in g)):
+            bad(key, "must be [LNA, VGA], two numbers written as strings")
+        return tuple(g)
+
+    def level_of(v, key):
+        if not isinstance(v, str) or not _LEVEL_RE.match(v):
+            bad(key, "must be a PA drive in hex with its base, \"0x..\" (R-M5)")
+        return v
+
+    def spans_of(rs, key):
+        if not isinstance(rs, list) or not rs:
+            bad(key, "must be a list of [lo_khz, hi_khz, \"0x..\"]")
+        out = []
+        for r in rs:
+            if not (isinstance(r, list) and len(r) == 3 and isinstance(r[2], str) and _LEVEL_RE.match(r[2])):
+                bad(key, "entries must be [lo_khz, hi_khz, \"0x..\"]")
+            lo, hi = khz(r[0], key), khz(r[1], key)
+            if lo > hi:
+                bad(key, "has a range whose low end is above its high end")
+            out.append((lo, hi, r[2]))
+        return tuple(out)
+
     if not isinstance(d, dict):
         bad("(top level)", "must be an object")
     lab = need(d, "lab", dict)
     host, ldir = need(lab, "host", str, "lab."), need(lab, "dir", str, "lab.")
-    if not re.match(r"^[A-Za-z0-9_.@-]+$", host):          # deploy.sh puts both into ssh / scp command lines
+    if not _HOST_RE.match(host):                            # deploy.sh puts both into ssh / scp command lines
         bad("lab.host", "must be an ssh host name (letters, digits, . _ - @)")
     if not re.match(r"^[A-Za-z0-9_./~-]+$", ldir):
         bad("lab.dir", "must be a plain path (letters, digits, . _ - / ~)")
@@ -172,41 +231,90 @@ def parse_site(raw, where="site file"):
             bad(key, "is not a serial listed under radios")
         return s
 
-    roles = need(d, "roles", dict)
+    roles = dict(need(d, "roles", dict))
     for r, v in roles.items():
         if r not in ("tx", "rx", "ref"):
             bad("roles." + r, "is not a role (tx, rx, ref)")
         if not isinstance(v, str) or radios.get(v, v) not in serials:
             bad("roles." + r, "must name a radio listed under radios (by serial or name)")
-    for r in ("tx", "rx"):
-        need(roles, r, str, "roles.")
+    members, dmr_ids, remote, inline = [], {}, {}, {"gain": {}, "link_apc": {}, "link_apc_spans": {}}
+    if "members" in d:
+        for i, m in enumerate(need(d, "members", list)):
+            key = "members[%d]" % i
+            if not isinstance(m, dict):
+                bad(key, "must be an object naming its \"radio\"")
+            extra = sorted(k for k in m if k not in _MEMBER_KEYS)
+            if extra:
+                bad(key, "has a key that is not a member field (%s; the fields are %s)" % (", ".join(extra), ", ".join(_MEMBER_KEYS)))
+            r = need(m, "radio", str, key + ".")
+            s = radios.get(r, r)
+            if s not in serials:
+                bad(key + ".radio", "must name a radio listed under radios (by serial or name)")
+            if s in members:
+                bad(key, "names members[%d]'s radio again: each member is a different radio" % members.index(s))
+            members.append(s)
+            if "dmr_id" in m:
+                dmr_ids[s] = m["dmr_id"]
+            for f in ("gain", "link_apc", "link_apc_spans"):
+                if f in m:
+                    inline[f][s] = (key + "." + f, m[f])
+            if "remote" in m:
+                rm = need(m, "remote", dict, key + ".")
+                rh = need(rm, "host", str, key + ".remote.")
+                if not _HOST_RE.match(rh):
+                    bad(key + ".remote.host", "must be an ssh host name (letters, digits, . _ - @)")
+                if sorted(k for k in rm if k not in ("host", "dev")):
+                    bad(key + ".remote", "takes only host and dev")
+                rd = rm.get("dev", "")
+                if not isinstance(rd, str) or (rd and not _PATH_RE.match(rd)):
+                    bad(key + ".remote.dev", "must be a plain device path (letters, digits, . _ - / ~ : +)")
+                remote[s] = {"host": rh, "dev": rd}
+        if len(members) < 2:
+            bad("members", "must list at least two radios (members[0] is the tx role, members[1] the rx role)")
+        for i, r in enumerate(("tx", "rx")):
+            if r in roles and radios.get(roles[r], roles[r]) != members[i]:
+                bad("roles." + r, "names a different radio from members[%d], which IS the %s role (give it once)" % (i, r))
+            roles[r] = members[i]
+    else:
+        for r in ("tx", "rx"):
+            need(roles, r, str, "roles.")
+        members = [radios.get(roles[r], roles[r]) for r in ("tx", "rx")]
+        if members[0] == members[1]:
+            bad("roles", "tx and rx name the same radio: a bench has at least two members")
+    if "ref" in roles and radios.get(roles["ref"], roles["ref"]) in members:
+        bad("roles.ref", "is one of the members: the ref radio runs stock firmware, every member runs the monitor")
+    probs = dmr_id_problems({"members[%d]" % members.index(s): v for s, v in dmr_ids.items()})
+    if probs:
+        bad("members", "DMR IDs: " + "; ".join(probs))
     gain = {}
     for s, g in need(d, "gain", dict).items():
-        if not (isinstance(g, list) and len(g) == 2 and all(isinstance(x, str) and x.isdigit() for x in g)):
-            bad("gain." + s, "must be [LNA, VGA], two numbers written as strings")
-        gain[known(s, "gain." + s)] = tuple(g)
+        gain[known(s, "gain." + s)] = gain_of(g, "gain." + s)
     la = need(d, "link_apc", dict)
     levels = {}
     for s, v in need(la, "levels", dict, "link_apc.").items():
-        if not isinstance(v, str) or not _LEVEL_RE.match(v):
-            bad("link_apc.levels." + s, "must be a PA drive in hex with its base, \"0x..\" (R-M5)")
-        levels[known(s, "link_apc.levels." + s)] = v
+        levels[known(s, "link_apc.levels." + s)] = level_of(v, "link_apc.levels." + s)
+    spans_raw = need(la, "spans", dict, "link_apc.")
+    for s, (key, v) in inline["gain"].items():
+        if s in gain:
+            bad(key, "is also given under gain: a value is given once")
+        gain[s] = gain_of(v, key)
+    for s, (key, v) in inline["link_apc"].items():
+        if s in levels:
+            bad(key, "is also given under link_apc.levels: a value is given once")
+        levels[s] = level_of(v, key)
     spans = {}
-    for s, rs in need(la, "spans", dict, "link_apc.").items():
+    for s, rs in spans_raw.items():
         if s not in levels:
             bad("link_apc.spans." + s, "has no link_apc.levels entry")
-        if not isinstance(rs, list) or not rs:
-            bad("link_apc.spans." + s, "must be a list of [lo_khz, hi_khz, \"0x..\"]")
-        out = []
-        for r in rs:
-            if not (isinstance(r, list) and len(r) == 3 and isinstance(r[2], str) and _LEVEL_RE.match(r[2])):
-                bad("link_apc.spans." + s, "entries must be [lo_khz, hi_khz, \"0x..\"]")
-            lo, hi = khz(r[0], "link_apc.spans." + s), khz(r[1], "link_apc.spans." + s)
-            if lo > hi:
-                bad("link_apc.spans." + s, "has a range whose low end is above its high end")
-            out.append((lo, hi, r[2]))
-        spans[s] = tuple(out)
-    return {"lab_host": host, "lab_dir": ldir, "seed": seed.hex(), "radios": dict(radios), "roles": dict(roles),
+        spans[s] = spans_of(rs, "link_apc.spans." + s)
+    for s, (key, rs) in inline["link_apc_spans"].items():
+        if s in spans:
+            bad(key, "is also given under link_apc.spans: a value is given once")
+        if s not in levels:
+            bad(key, "has no link level (the member's link_apc, or link_apc.levels)")
+        spans[s] = spans_of(rs, key)
+    return {"lab_host": host, "lab_dir": ldir, "seed": seed.hex(), "radios": dict(radios), "roles": roles,
+            "members": members, "members_listed": "members" in d, "dmr_ids": dict(dmr_ids), "remote": remote,
             "gain": gain, "link_apc": levels, "link_apc_khz": khz(need(la, "khz", int, "link_apc."), "link_apc.khz"),
             "link_apc_tol_khz": khz(need(la, "tol_khz", int, "link_apc."), "link_apc.tol_khz"), "link_apc_span": spans}
 
@@ -446,6 +554,69 @@ def ref_id():
 # to ~8% across sessions (the same radio read 1204 Hz in one session and 1302 Hz in another).
 
 
+# THE MEMBERS: every monitor radio on the bench, in the site's order (parse_site). tx and rx are members[0] and members[1]
+# unless a run overrides a role (env / radios.json above), so a recipe written for the pair keeps working, and a net of
+# three or more is the same list with more entries. The harness proves every member's PA off at every teardown, whether
+# or not the run used it: a radio left keyed is a radio on the bench, not a radio in the experiment.
+def _member_list():
+    """The members, one rule for every accessor. A site that LISTS its members has exactly those. A site that does not
+    is a two-radio bench, and its two radios are the pair as this host resolves it (tx_id(), rx_id(): env, then
+    radios.json, then the site's roles), not the site's role names: a bench host's radios.json moves the pair without
+    touching the site file, and a stale role name taken as a member is a radio that is not on the bench, whose PA no
+    teardown can prove off (every run then ends "PA not proven off")."""
+    s = site()
+    if s.get("members_listed", True):
+        return list(s["members"])
+    out = []
+    for x in (tx_id(), rx_id()):
+        if x not in out:
+            out.append(x)
+    return out
+
+
+def members():
+    """The bench's monitor radios in order -> [serial]. On a site that lists them, members()[0] is the tx role and
+    members()[1] the rx role as the site names them (tx_id()/rx_id() apply a run's override on top); on a site that does
+    not, they are the pair as it resolves for this run (_member_list)."""
+    return _member_list()
+
+
+def member(i):
+    """members()[i] -> serial. SiteError, naming the site file, when the site has no member i."""
+    m = _member_list()
+    if not isinstance(i, int) or isinstance(i, bool) or not 0 <= i < len(m):
+        raise SiteError("no member %r: %s lists %d (members[0] .. members[%d])" % (i, site()["path"], len(m), len(m) - 1))
+    return m[i]
+
+
+def member_index(name_or_serial):
+    """The member index of a radio (by serial or name) -> int, or None when it is not a member."""
+    s = site()["radios"].get(name_or_serial, name_or_serial)
+    m = _member_list()
+    return m.index(s) if s in m else None
+
+
+def member_dmr_id(name_or_serial):
+    """The DMR ID the site records for a member -> int, or None when the site does not record one."""
+    return site()["dmr_ids"].get(site()["radios"].get(name_or_serial, name_or_serial))
+
+
+def tagged(tx, rx, others=()):
+    """The radios a run must keep safe, each with the tag its log lines carry -> [(tag, serial)]: `tx` and `rx` (the roles
+    as they resolve for the run), then `others` in order, each tagged m<its member index> ("m?" for one that is not a
+    member). A radio listed twice appears once, under its first tag."""
+    out, seen = [], set()
+    for tag, s in [("tx", tx), ("rx", rx)] + [(None, o) for o in others]:
+        if s in seen:
+            continue
+        seen.add(s)
+        if tag is None:
+            i = member_index(s)
+            tag = "m%s" % ("?" if i is None else i)
+        out.append((tag, s))
+    return out
+
+
 def _udev(dev):
     return subprocess.run(["udevadm", "info", "-q", "property", "-n", dev],
                           capture_output=True, text=True).stdout
@@ -454,6 +625,7 @@ def _udev(dev):
 # A RADIO ON ANOTHER HOST — e.g. a Raspberry Pi away from the bench, so it hears the bench without
 # overloading it. radios.json says which, as CONFIG — never code (R-S3):
 #     "remote": {"<serial>": {"host": "<ssh host>", "dev": "<optional device; default its by-id path>"}}
+# and a site's member entry may say the same of its radio ("remote": {"host": ..., "dev": ...}); radios.json wins.
 # User + key belong in ~/.ssh/config for that host. Such a radio resolves to an `ssh:<host>:<dev>`
 # endpoint that mon_client.Mon opens exactly like a local port, so every recipe, the preflight and the
 # PA-safety teardown reach it through the ONE path they already use. A remote radio has NO local USB
@@ -461,12 +633,15 @@ def _udev(dev):
 # now plugged into the bench host's port it USED to occupy (radio_ports.json still remembers that port).
 # Flashing a remote radio is therefore refused, not attempted.
 def remote_of(serial):
-    """-> {"host":..., "dev":...} for a radio configured as remote in radios.json, else None."""
-    r = (_ids_file().get("remote") or {}).get(site()["radios"].get(serial, serial))
+    """-> {"host":..., "dev":...} for a radio on another host, else None: radios.json's "remote" entry (the bench host's
+    own choice) first, then the site's member entry ("remote")."""
+    s = site()["radios"].get(serial, serial)
+    r = (_ids_file().get("remote") or {}).get(s)
+    if not isinstance(r, dict) or not r.get("host"):
+        r = site()["remote"].get(s)
     if not isinstance(r, dict) or not r.get("host"):
         return None
-    return {"host": r["host"],
-            "dev": r.get("dev") or "/dev/serial/by-id/usb-CICADA_D868_Monitor_%s-if00" % site()["radios"].get(serial, serial)}
+    return {"host": r["host"], "dev": r.get("dev") or "/dev/serial/by-id/usb-CICADA_D868_Monitor_%s-if00" % s}
 
 
 def remote_port_of(serial, _run=None):
@@ -817,7 +992,7 @@ def inventory():
         p = _udev(d)
         s = next((l.split("=", 1)[1] for l in p.splitlines() if l.startswith("ID_SERIAL_SHORT=")), "?")
         out[d] = s
-    for s in (_ids_file().get("remote") or {}):
+    for s in sorted(set(_ids_file().get("remote") or {}) | set(site()["remote"])):
         out["ssh:%s" % (remote_of(s) or {}).get("host", "?")] = s     # configured; reachability is port_of's job
     return out
 
@@ -981,7 +1156,199 @@ def check_known(cmd, reply, fatal=True):
     return False
 
 
+@contextlib.contextmanager
+def use_site(raw, ids=None):
+    """A TEST'S SITE: `raw` (a decoded site file) is this process's site inside the block, with the environment's role
+    overrides and the bench host's radios.json kept out (`ids` is what radios.json reads as, default {}); the previous
+    site, overrides and radios.json are back on exit. For self-tests, which must never read a bench's own values."""
+    import tempfile
+    prev, keep_ids = dict(_SITE), globals()["_ids_file"]
+    keep_env = {k: os.environ.pop(k) for k in ("DMR_TX_ID", "DMR_RX_ID", "DMR_REF_ID") if k in os.environ}
+    fd, p = tempfile.mkstemp(suffix=".json")
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(raw, f)
+        globals()["_ids_file"] = lambda: dict(ids or {})
+        yield load_site(p)
+    finally:
+        globals()["_ids_file"] = keep_ids
+        for k in ("DMR_TX_ID", "DMR_RX_ID", "DMR_REF_ID"):
+            os.environ.pop(k, None)
+        os.environ.update(keep_env)
+        os.remove(p)
+        _SITE.clear()
+        _SITE.update(prev)
+        for attr, key in _SITE_ATTRS.items():
+            if prev:
+                globals()[attr] = prev[key]
+            else:
+                globals().pop(attr, None)
+        if prev:
+            globals()["LAB_DIR"] = os.path.expanduser(prev["lab_dir"])
+        else:
+            globals().pop("LAB_DIR", None)
+
+
+# ---- SELFTEST: the members, the aliases and every refusal, on a synthetic site (no radio, no real site value) ----------
+_ST_SITE = {
+    "lab": {"host": "st-bench", "dir": "~/st-bench"},
+    "seed": bytes(range(32)).hex(),
+    "radios": {"R-5E01": "5e1f0001", "R-5E02": "5e1f0002", "R-5E03": "5e1f0003", "R-5E09": "5e1f0009"},
+    "roles": {"ref": "R-5E09"},
+    "members": [{"radio": "R-5E01", "dmr_id": 2300001}, {"radio": "R-5E02", "dmr_id": 2300002},
+                {"radio": "5e1f0003", "dmr_id": 2300003, "gain": ["16", "20"], "link_apc": "0x24",
+                 "link_apc_spans": [[400000, 480000, "0x28"]], "remote": {"host": "st-pi"}}],
+    "gain": {"5e1f0001": ["24", "8"]},
+    "link_apc": {"khz": 440000, "tol_khz": 1000, "levels": {"5e1f0001": "0x30", "5e1f0002": "0x20"}, "spans": {}},
+}
+
+
+def _st_refusals():
+    """(label, edit) pairs: each edit makes the synthetic site one a bench must refuse."""
+    def m(i, **kw):
+        def f(d):
+            d["members"][i].update(kw)
+        return f
+
+    def legacy_one(d):
+        del d["members"]
+        d["roles"].update(tx="R-5E01", rx="5e1f0001")
+    return [
+        ("one member", lambda d: d.update(members=d["members"][:1])),
+        ("a radio twice, by name then by serial", m(1, radio="5e1f0001")),
+        ("a member not listed under radios", m(2, radio="R-5E07")),
+        ("a repeated DMR ID", m(2, dmr_id=2300001)),
+        ("two DMR IDs sharing their low 16 bits", m(2, dmr_id=2300001 + 0x10000)),
+        ("a DMR ID whose low 16 bits are 0xFFFF", m(2, dmr_id=0x23FFFF)),
+        ("a DMR ID above the firmware's range", m(2, dmr_id=DMR_ID_MAX + 1)),
+        ("a DMR ID written as a string", m(2, dmr_id="2300003")),
+        ("roles.tx naming a radio other than members[0]", lambda d: d["roles"].update(tx="R-5E02")),
+        ("the ref radio as a member", m(2, radio="R-5E09")),
+        ("a member's gain also under gain", lambda d: d["gain"].update({"5e1f0003": ["8", "8"]})),
+        ("a member's link level also under link_apc.levels", lambda d: d["link_apc"]["levels"].update({"5e1f0003": "0x24"})),
+        ("a member's link level without its base", m(2, link_apc="24")),
+        ("a member's spans with no link level", lambda d: d["members"][2].pop("link_apc")),
+        ("a misspelt member field", m(2, dmrid=2300003)),
+        ("a remote host that is not a host name", m(2, remote={"host": "st-pi;reboot"})),
+        ("a site without members whose tx and rx are one radio", legacy_one),
+    ]
+
+
+def _st_unrefused(parse):
+    """-> the labels of _st_refusals() that `parse` let through (it must refuse every one)."""
+    import copy
+    out = []
+    for label, edit in _st_refusals():
+        d = copy.deepcopy(_ST_SITE)
+        edit(d)
+        try:
+            parse(d, "selftest")
+        except SiteError:
+            continue
+        except Exception as e:                      # a crash is not a refusal: the tool would die without naming the key
+            out.append("%s (raised %s, not a SiteError)" % (label, type(e).__name__))
+            continue
+        out.append(label)
+    return out
+
+
+def _selftest():
+    """members / member / the role aliases / tagged / remote_of on a synthetic three-member site, every validation refusal,
+    and each refusal's check proven by removing it from parse_site (a mutant that must let its bad site through)."""
+    import copy, inspect
+    fails, prev_path = [], _SITE.get("path")
+
+    def check(label, ok):
+        print("  %-70s %s" % (label, "ok" if ok else "*** WRONG"))
+        if not ok:
+            fails.append(label)
+    s = parse_site(copy.deepcopy(_ST_SITE), "selftest")
+    check("a three-member site parses: members in order, tx/rx = members[0]/[1]",
+          s["members"] == ["5e1f0001", "5e1f0002", "5e1f0003"] and s["roles"]["tx"] == "5e1f0001" and s["roles"]["rx"] == "5e1f0002")
+    check("a member's own fields land in the tables every tool reads",
+          s["gain"] == {"5e1f0001": ("24", "8"), "5e1f0003": ("16", "20")} and s["link_apc"].get("5e1f0003") == "0x24"
+          and s["link_apc_span"] == {"5e1f0003": ((400000, 480000, "0x28"),)}
+          and s["dmr_ids"] == {"5e1f0001": 2300001, "5e1f0002": 2300002, "5e1f0003": 2300003}
+          and s["remote"] == {"5e1f0003": {"host": "st-pi", "dev": ""}})
+    d = copy.deepcopy(_ST_SITE)
+    del d["members"]
+    d["roles"].update(tx="R-5E01", rx="R-5E02")
+    check("a site without members is its tx and rx (the two-radio bench)", parse_site(d, "selftest")["members"] == ["5e1f0001", "5e1f0002"])
+    d = copy.deepcopy(_ST_SITE)
+    d["roles"].update(tx="R-5E01", rx="5e1f0002")
+    check("roles that agree with members[0]/[1] are accepted", parse_site(d, "selftest")["roles"]["rx"] == "5e1f0002")
+    left = _st_unrefused(parse_site)
+    check("every bad site is refused (%d cases)" % len(_st_refusals()), not left)
+    for label in left:
+        print("      let through: %s" % label)
+    check("dmr_id_problems: distinct IDs pass; a repeat, a low-16 clash and 0xFFFF fail",
+          not dmr_id_problems({"a": 1, "b": 2}) and len(dmr_id_problems({"a": 5, "b": 5})) == 1
+          and len(dmr_id_problems({"a": 5, "b": 5 + 0x10000})) == 1 and len(dmr_id_problems({"a": 0xFFFF})) == 1)
+    src = inspect.getsource(parse_site)
+    for label, anchor in (("one member", "if len(members) < 2:"),
+                          ("a radio twice, by name then by serial", "if s in members:"),
+                          ("a repeated DMR ID", "if probs:"),
+                          ("roles.tx naming a radio other than members[0]",
+                           "if r in roles and radios.get(roles[r], roles[r]) != members[i]:"),
+                          ("a member's gain also under gain", "if s in gain:"),
+                          ("the ref radio as a member", 'if "ref" in roles and radios.get(roles["ref"], roles["ref"]) in members:')):
+        if src.count(anchor) != 1:
+            check("mutant anchor present: %s" % anchor, False)
+            continue
+        ns = dict(globals())
+        exec(src.replace(anchor, "if False:"), ns)
+        check("the check is proven: without `%s` the selftest flags '%s'" % (anchor[:34], label),
+              any(x.startswith(label) for x in _st_unrefused(ns["parse_site"])))
+    # the accessors, on the synthetic site loaded as this process's site (env / radios.json kept out), then put back
+    with use_site(_ST_SITE):
+        check("tx_id()/rx_id() are members[0]/[1]; member(2) is the third radio",
+              tx_id() == member(0) == "5e1f0001" and rx_id() == member(1) == "5e1f0002" and member(2) == "5e1f0003")
+        try:
+            member(3)
+            check("member(3) on a three-member site is refused", False)
+        except SiteError:
+            check("member(3) on a three-member site is refused", True)
+        check("member_index / member_dmr_id by name and by serial",
+              member_index("R-5E03") == 2 and member_index("5e1f0009") is None and member_dmr_id("R-5E02") == 2300002)
+        check("tagged: tx, rx, then m2; an override of tx onto m2 tags members[0] as m0; a repeat is listed once",
+              tagged("5e1f0001", "5e1f0002", ["5e1f0003"]) == [("tx", "5e1f0001"), ("rx", "5e1f0002"), ("m2", "5e1f0003")]
+              and tagged("5e1f0003", "5e1f0002", ["5e1f0001"]) == [("tx", "5e1f0003"), ("rx", "5e1f0002"), ("m0", "5e1f0001")]
+              and tagged("5e1f0001", "5e1f0001", ["5e1f0001"]) == [("tx", "5e1f0001")])
+        os.environ["DMR_TX_ID"] = "R-5E03"
+        check("an env override still moves a role (tx -> the third member)", tx_id() == "5e1f0003")
+        del os.environ["DMR_TX_ID"]
+        r = remote_of("R-5E03")
+        check("a member's remote host is used, its device the by-id default",
+              r == {"host": "st-pi", "dev": "/dev/serial/by-id/usb-CICADA_D868_Monitor_5e1f0003-if00"} and remote_of("R-5E01") is None)
+    d = copy.deepcopy(_ST_SITE)
+    del d["members"]
+    d["roles"].update(tx="R-5E01", rx="R-5E02")
+    with use_site(d, ids={"tx": "5e1f0003", "rx": "5e1f0002"}):
+        got = members()
+        check("a site that lists no members is the pair as this host resolves it (radios.json moved tx): no stale role",
+              got == ["5e1f0003", "5e1f0002"] and member(0) == "5e1f0003" and member_index("5e1f0001") is None)
+        os.environ["DMR_RX_ID"] = "R-5E01"
+        check("...and a one-run env override moves it too", members() == ["5e1f0003", "5e1f0001"])
+        del os.environ["DMR_RX_ID"]
+        ns = dict(globals())
+        exec(inspect.getsource(_member_list).replace('if s.get("members_listed", True):', "if True:"), ns)
+        check("the rule is proven: reading the site's role names instead lets the stale radio in",
+              ns["_member_list"]() == ["5e1f0001", "5e1f0002"])
+    with use_site(_ST_SITE, ids={"remote": {"5e1f0003": {"host": "st-other", "dev": "/dev/ttyACM9"}}}):
+        check("radios.json's remote entry wins over the site's", remote_of("5e1f0003")["host"] == "st-other")
+    check("use_site puts the previous site back", _SITE.get("path") == prev_path)
+    try:
+        ex = parse_site(json.load(open(SITE_EXAMPLE, encoding="utf-8")), SITE_EXAMPLE)
+        check("the public example site parses (%d members)" % len(ex["members"]), len(ex["members"]) >= 2)
+    except SiteError as e:
+        check("the public example site parses (%s)" % e, False)
+    print("benchlib selftest: %s" % ("PASSED" if not fails else "FAILED (%d)" % len(fails)))
+    return 1 if fails else 0
+
+
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--selftest"]:
+        sys.exit(_selftest())
     if sys.argv[1:2] == ["--site"]:
         # For bench/deploy.sh: the site file this checkout ships, and where -> "<path>\t<lab host>\t<lab dir>" (the dir
         # unexpanded: it is a path on the bench host). Refuses — exit 1, the reason on stderr — a missing or invalid

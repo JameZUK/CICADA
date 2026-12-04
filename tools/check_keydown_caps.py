@@ -216,6 +216,8 @@ DECLARED = {
     ("pairota.py", '"hsecs", "90")), 150)'): "HackRF capture length (IQ file size), not a key-down cap",
     ("pairota.py", '"beacon", "90")), 180)'): "pairing SESSION budget — each OFFER airs ~4.5 s; not one key-down",
     ("pairota.py", '(beaconsecs + 45))), 190)'): "the joiner's RX listen (RX has no cap) sized to cover the beacon",
+    ("joinota.py", '"beacon", "90")), 180)'): "the invite's offer SESSION budget (pairota's) — each OFFER airs ~4.5 s; not one key-down",
+    ("joinota.py", '"finish", "260")), 400)'): "how long the recipe WAITS for both wizards (polls only), not a key-down",
     # the ORACLE's stream window for an operator's SMS — stock's own radio, nothing of this firmware keys; its size is
     # the stream log, not a PA limit
     ("smscap.py", '"hold", "90")), 200)'): "oracle iocap STREAM window (stock radio, operator's SMS), not a key-down",

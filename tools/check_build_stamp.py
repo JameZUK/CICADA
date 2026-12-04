@@ -202,7 +202,7 @@ def selftest():
     if check_faults(text, srcs, asked):
         print("  the CURRENT tree fails G6: %s" % check_faults(text, srcs, asked)); return 1
     mk_cases = (
-        ("G6 the compile line drops $(FAULTFLAG)", " $(FAULTFLAG) $(LDFLAGS)", " $(LDFLAGS)"),
+        ("G6 the compile line drops $(FAULTFLAG)", " $(FAULTFLAG) -DMON_ZTEXT -E main.c", " -DMON_ZTEXT -E main.c"),
         ("G6 BUILD_FAULTS names nothing", "BUILD_FAULTS = $(strip $(foreach f,$(CFLAGS) $(EXTRA),", "BUILD_FAULTS = $(strip $(foreach f,,"),
         ("G6 BUILD_FAULTS reads EXTRA only (a CFLAGS arm unnamed — the K1-off shape)",
          "$(foreach f,$(CFLAGS) $(EXTRA),", "$(foreach f,$(EXTRA),"),

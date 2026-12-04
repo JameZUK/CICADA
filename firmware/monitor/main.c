@@ -31,8 +31,9 @@
 #include "ambe_fec.h"          /* AMBE+2 channel coding — the SCT does not code what we relay */
 #include "sha256.h"            /* entropy conditioning for the tx_nonce CSPRNG */
 #include "spake2.h"            /* SPAKE2 passphrase pairing (the `pair` command) */
-#include "kex.h"               /* aesfh_pubkey/aesfh_pair — X25519 public-key pairing */
 #include "control.h"           /* who/cfg/txpwr — auth'd control channel (presence/config/power) */
+#include "kex.h"               /* the join wrap: a net's root handed to a joiner under the pairing key (crypto-core) */
+#include "registry.h"          /* the net's member registry: index <-> DMR ID, admission, merge (crypto-core) */
 #include "usb_cdc.h"           /* REPL over native USB CDC (/dev/ttyACM0) — no TTL adapter needed */
 #include "st7735.h"            /* LCD boot screen (bit-banged 8080) instead of a bare backlight */
 #include "mon.h"               /* REG(), RCU/GPIO register map, gpio_* helpers, RF/audio pin HAL */
@@ -40,6 +41,7 @@
 #include "modcal_tail.h"       /* per-frequency 0x39 modulator tail: shared with the host self-check `make modcal` */
 #include "monparse.h"          /* number parsing + key-down clamp: shared with the host self-check `make parse` */
 #include "lc_pi.h"             /* DMR LC burst + PI decode: shared with the host self-check `make lcpi` */
+#include "busy_backoff.h"      /* the busy hold's random backoff: shared with the host self-check `make busybackoffhost` */
 
 /* freestanding libc shims the linked crypto-core needs (-nostdlib build) */
 void *memcpy(void *d, const void *s, size_t n){ uint8_t *a=d; const uint8_t *b=s; while(n--) *a++=*b++; return d; }
@@ -356,6 +358,7 @@ static void iocap_note_hpi_rx(uint8_t len_hi, uint8_t len_lo, uint8_t type,
 #include "settings_apply.inc.c" /* menu command queue -> radio state. Late: after rf/rtc_hop/panel/radio_id. */
 #include "radio_cfg.inc.c" /* persistent radio config (mode/enc/cc/pwr/freq/seed): `cfg save|wipe`; a sealed NAND-store object */
 #include "v3lease_store.inc.c" /* the v3 over counter + role, persisted (internal flash pages 0x0807B000/B800). After mcuflash + devcheck */
+#include "net_ident.inc.c" /* this radio's net identity: member index + frozen DMR ID (NAND store). After radio_cfg + v3lease_store */
 #include "bandplan_chan.inc.c" /* the plan store: the radio's record + a plan per channel (NAND store).
                                * Storage only, so settingsstorehost runs it with channels.inc.c over the chip model. */
 #include "mastership.inc.c"    /* who may edit the plan: pure FSM, no I/O, so
@@ -363,6 +366,8 @@ static void iocap_note_hpi_rx(uint8_t len_hi, uint8_t len_lo, uint8_t type,
 #include "bandplan_store.inc.c" /* band-plan persistence (NAND store) + the `plan` command. The model
                                 * is bandplan.inc.c, included early and host-tested: the same split as
                                 * settings.inc.c / settings_store.inc.c. */
+#include "net_reg.inc.c"       /* the net's member registry (NAND store): admission, the pages, a takeover's skip. After
+                                * bandplan_store (mastership) and net_ident; before bandplan_wire (it carries the pages). */
 #include "bandplan_wire.inc.c" /* the plan over the paired link: CFG_ADVERT/CFG_CHUNK. After
                                * bandplan_store.inc.c (bp_version/bandplan_save) and the ctl transport. */
 #include "plan_menu.inc.c" /* the Hop Plan page (the FH ranges from the radio). After bandplan_store + bandplan_wire
@@ -503,14 +508,21 @@ static int ptt_busy_now(void){
     if(!(bfh_flag_of(g_ptt_busy, g_ptt_busy_ovr) || g_echo_tx)) return 0;
     return ptt_chan_busy();
 }
+/* A HELD press does not key the moment the channel clears: it waits its own random backoff first (busy_backoff.h,
+ * g_ptt_bb), so two radios whose presses one call held do not key together when it ends. A press that was never held
+ * keys at once. */
 /* 1 = this press may key now. While busy: 0, and the first time for this press the notice + the count. */
 static int ptt_busy_gate(void){
     if(ptt_busy_now()){
         if(g_echo_tx){ echo_press_back(); return 0; }   /* an echo's press: taken back quietly; nobody here pressed anything */
         if(!g_ptt_busy_held){ g_ptt_busy_held = 1u; g_fp_busy_held++; ui_notify(UI_INFO, "Channel busy"); tone_busy(); }   /* the notice once per press */
+        bb_busy(&g_ptt_bb);                             /* the next clearing draws afresh */
         return 0;
     }
-    if(g_ptt_busy_held){ g_ptt_busy_held = 0u; g_fp_busy_keyed++; g_ptt_was_held = 1u; }
+    if(g_ptt_busy_held){
+        if(!bb_clear(&g_ptt_bb, k_ticks, rid_dmr_id() ^ DWT_CYCCNT)) return 0;   /* its backoff, once the channel is clear */
+        bb_busy(&g_ptt_bb);
+        g_ptt_busy_held = 0u; g_fp_busy_keyed++; g_ptt_was_held = 1u; }
     return 1;
 }
 /* The talk permit (Voice > Talk Permit Off / After Hold / Every Key). Before a front-panel DMR key-down, a short rising
@@ -619,6 +631,7 @@ static void dispatch(int argc, char *argv[])
             puts_(" | fm_over: overs="); putdec(g_fm_over_n); puts_(" by-release="); putdec(g_fm_over_release);
             puts_(" | busy: "); puts_(bfh_flag_of(g_ptt_busy, g_ptt_busy_ovr) ? "on" : "off");
             puts_(" held="); putdec(g_fp_busy_held); puts_(" keyed-after="); putdec(g_fp_busy_keyed);
+            puts_(" backoffs="); putdec(g_ptt_bb.draws); puts_(" last-backoff="); putdec(g_ptt_bb.wait_ms); puts_("ms");
             puts_(" | permit tones="); putdec(g_fp_permit_tones); puts_(" timeouts="); putdec(g_fp_permit_timeouts);
             puts_(" | held-keys="); putdec(g_fp_held_keys); puts_(" of them permit="); putdec(g_fp_held_keys_permit); putc_('\n');   /* the per-key count */
             if(argc>2 && streq(argv[2],"0")){ g_fp_press=g_fp_keyed=g_fp_ign_lock=g_fp_ign_active=g_fp_ign_nofreq=0;
@@ -1747,6 +1760,9 @@ int main(void)
     ctlb_rx_init(&g_ctlb_rx);
     settings_defer_clear();
     prefs_load();
+    /* The net identity: after the menu prefs restored the DMR ID and the role was reconciled with the stored key, so a
+     * migration freezes the ID the radio really uses. A store read, and once per migration a write; no device. */
+    nid_boot();
     /* The selected channel, last of the stores, so it wins over each of their copies of its fields: the migration
      * (an empty store: the default channels, each with the values the loads above just restored), then its fields as
      * variable writes and the tune. */

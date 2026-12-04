@@ -31,6 +31,33 @@ static int g_saves;
 static int bandplan_save(void){ g_saves++; return 1; }
 static int bp_is_master(void){ return g_ms.is_master ? 1 : 0; }
 static int bp_force_master(void){ (void)ms_force(&g_ms); g_bp_term = g_ms.term; g_bp_seq = 0u; return 1; }   /* the store's */
+/* #114: the per-channel store (bandplan_chan.inc.c), the channel lookup (channels.inc.c) and the take's own Cc
+ * (pair_wire.inc.c), recorded — the filing decision is bandplan_wire's, tested here; the lookup's rule is channels.inc.c's
+ * (settingsstorehost proves it), mirrored below over a table */
+static int      g_bpc_slot = 0;
+static uint32_t g_bps_savefail, g_bps_saves;
+static int      g_put_slot = -1, g_put_n; static uint16_t g_put_term, g_put_seq;
+static int bpc_put(int slot, const bandplan_t *bp, uint16_t term, uint16_t seq)
+{ (void)bp; g_put_slot = slot; g_put_n++; g_put_term = term; g_put_seq = seq; return 1; }
+/* the radio's mastership record (bandplan_chan.inc.c), recorded: #119 proves a step-down reaches it */
+static int g_ms_writes; static uint16_t g_ms_wr_term; static uint8_t g_ms_wr_master;
+static int bps_write_ms(uint16_t t, uint8_t m){ g_ms_writes++; g_ms_wr_term = t; g_ms_wr_master = m; return 1; }
+/* the channel's frequency and own Cc are hop_net()'s (g_host_net), as on target outside a pairing; during a take the radio's
+ * Cc is the exchange's (g_host_net's) and pair_keep_cc() gives the channel's own (g_host_take_cc, when set) */
+#define g_chan_khz (g_host_net >> 4)
+static uint8_t  g_host_take_cc;                 /* 0 = not in a take; else the channel's own Cc while the take has Cc 1 */
+static uint32_t g_host_net;                     /* (defined below, with hop_net) */
+static uint8_t  pair_keep_cc(void){ return g_host_take_cc ? g_host_take_cc : (uint8_t)(g_host_net & 0x0Fu); }
+typedef struct { uint8_t pending, plan_owed; } pair_pend;
+static pair_pend g_pend;
+static int pair_pend_defer_plan(pair_pend *p){ if (!p->pending) return 0; p->plan_owed = 1; return 1; }
+static uint32_t g_host_chan_net[8]; static int g_host_nchan;   /* slot -> its net; 0 = no channel */
+static int chan_slot_for_net(uint32_t net, int prefer)
+{
+    if (prefer >= 0 && prefer < g_host_nchan && g_host_chan_net[prefer] == net) return prefer;
+    for (int s = 0; s < g_host_nchan; s++) if (g_host_chan_net[s] == net) return s;
+    return prefer;
+}
 
 /* ---- the transport and the rest of the TU, stubbed: they record, they decide nothing ---- */
 static uint8_t  g_hseed[32];
@@ -56,7 +83,12 @@ static int g_refuse_calls, g_plan_refused, g_plan_arrived;
 static void ctlb_resp_refuse(void){ g_refuse_calls++; }
 static int g_capture; static void air_capture(const uint8_t *m, unsigned n);
 static int  ctlb_send_arq_upto(const uint8_t *m, unsigned n, uint32_t to, uint8_t upto){ (void)to;(void)upto; if (g_capture) air_capture(m, n); return 1; }
-static int  ctlb_tx_message(const uint8_t *m, unsigned n, uint32_t tg, uint32_t id, int g){ (void)m;(void)n;(void)tg;(void)id;(void)g; return 1; }
+/* the group sends (the registry's pages, a grant) are recorded by type, in order */
+static uint8_t g_grp_type[16]; static unsigned g_grp_n; static uint8_t g_grp_msg[4][AESFH_CTRL_MAX]; static unsigned g_grp_len[4];
+static int  ctlb_tx_message(const uint8_t *m, unsigned n, uint32_t tg, uint32_t id, int g){ (void)tg;(void)id;(void)g;
+    if (g_grp_n < 4u) { memcpy(g_grp_msg[g_grp_n], m, n); g_grp_len[g_grp_n] = n; }
+    if (g_grp_n < 16u) g_grp_type[g_grp_n] = m[0];
+    g_grp_n++; return 1; }
 static int  ctlb_key_begin(void){ return 1; }
 static void ctlb_key_end(void){}
 static uint32_t g_joining_src;                           /* 0 = not in a pairing as joiner */
@@ -64,7 +96,7 @@ static int  pair_joining_from(uint32_t src){ return g_joining_src && src == g_jo
 static void pair_plan_refused(void){ g_plan_refused++; }
 static void pair_plan_arrived(int saved){ (void)saved; g_plan_arrived++; }
 enum { UI_INFO, UI_WARN };
-static void ui_notify(int lvl, const char *s){ (void)lvl; (void)s; }
+static unsigned g_warns_n; static void ui_notify(int lvl, const char *s){ (void)s; if (lvl == UI_WARN) g_warns_n++; }
 /* the rest of the surface bandplan_wire.inc.c touches (the send side, `plan show`, the service) — present so it compiles;
  * the receive decisions under test read none of it. Two constants are ctl_burst*.inc.c's own values, copied: the target's
  * _Static_assert on them is checked by the firmware build, not here. */
@@ -91,6 +123,25 @@ static volatile uint8_t g_tx_active; static int radio_rx_call_active(void){ retu
 static uint8_t g_radio_cmd_owns;
 static uint32_t g_host_rid;                                   /* the radio's id today (set_side follows it) */
 static uint32_t rid_dmr_id(void){ return g_host_rid; }
+/* ---- the member registry (net_reg.inc.c, real) over a one-object store; the identity it belongs to, as net_ident's ---- */
+#include "registry.h"
+#define NV_MAX  264u
+#define NV_NOBJ 38u
+#define NVO_REG 37u
+static struct { uint32_t dmr_id, kcv; uint16_t idx; uint8_t valid, granted, reg; } g_nid;
+static void nid_note_registry(void){ g_nid.reg = 1u; }
+static uint8_t g_store[300]; static uint32_t g_store_len; static unsigned g_store_puts;
+static int nvs_get(uint32_t id, uint32_t ver, void *d, uint32_t n){ (void)ver; if (id != NVO_REG || g_store_len != n) return 0; memcpy(d, g_store, n); return 1; }
+static int nvs_put(uint32_t id, uint32_t ver, const void *src, uint32_t n){ (void)ver; if (id != NVO_REG || n > sizeof g_store) return 0; memcpy(g_store, src, n); g_store_len = n; g_store_puts++; return 1; }
+static uint32_t dfu_crc32(const uint8_t *d, uint32_t n){ uint32_t c = 0x811C9DC5u; while (n--) c = (c ^ *d++) * 16777619u; return c; }
+static uint32_t pb_dmrid_for_idx(uint16_t idx){ (void)idx; return 0u; }
+static int pb_entry_at(unsigned i, uint16_t *idx, uint32_t *id){ (void)i; (void)idx; (void)id; return 0; }   /* an empty roster */
+static uint32_t pb_idx_end(void){ return 0u; }
+static const char *pb_name_for_dmrid(uint32_t id){ (void)id; return 0; }
+static void puthex32(uint32_t v){ (void)v; }
+static uint32_t seed_kcv(const uint8_t s[32]){ return dfu_crc32(s, 32u); }
+static int radio_cfg_stored_seed_differs(void){ return 0; }   /* radio_cfg.inc.c: the key in use is the stored one */
+#include "net_reg.inc.c"
 #include "bandplan_wire.inc.c"
 
 /* ---- the air: what the initiator's real bpw_advert_to/bpw_push_to emit, captured at the transport ---- */
@@ -408,6 +459,248 @@ static void t_other_net(void)
     CK(g_bp_term == 4u && g_bp_seq == 1u, "★ ...and its own plan's version is not touched by it (v%u.%u)", g_bp_term, g_bp_seq);
 }
 
+
+/* ══ The member registry on the air, and a join's plan handover ══════════════════════════════════════════════════════ */
+#define ID_A 0x2311A1u
+#define ID_B 0x2311B2u
+#define ID_C 0x2311C3u
+#define ID_D 0x2311D4u
+static void reg_as(uint16_t my_idx, uint32_t my_id, const uint32_t *ids, unsigned n, uint16_t next)
+{
+    memset(&g_nid, 0, sizeof g_nid); g_nid.valid = 1u; g_nid.kcv = seed_kcv(g_hseed); g_nid.idx = my_idx; g_nid.dmr_id = my_id;
+    aesfh_reg_init(&g_nreg);
+    for (unsigned i = 0; i < n; i++) (void)aesfh_reg_put(&g_nreg, (uint16_t)i, ids[i]);
+    if (next > g_nreg.next) g_nreg.next = next;
+    g_nreg_kcv = g_nid.kcv; g_nreg_have = 1u; g_nreg_peer = 0u; g_nreg_dirty = 0u; g_nreg_conflicts = 0u; g_nreg_merged = 0u;
+}
+/* a member hears the master's pages through the real bpw_rx_ctl: a new member is merged; a page that disagrees is a
+ * conflict, reported and merged NOT AT ALL */
+static void t_reg_wire(void)
+{
+    static const uint32_t M3[] = { ID_A, ID_B, ID_C };
+    reg_as(0u, ID_A, M3, 3u, 3u);
+    g_grp_n = 0u;
+    CK(bpw_reg_send() == 1 && g_grp_n == 1u && g_grp_type[0] == AESFH_CT_CFG_REG, "the master's registry is one CFG_REG page (%u sent)", g_grp_n);
+    uint8_t page[AESFH_CTRL_MAX]; unsigned plen = g_grp_len[0]; memcpy(page, g_grp_msg[0], plen);
+    { static const uint32_t M2[] = { ID_A, ID_B }; reg_as(1u, ID_B, M2, 2u, 2u); }
+    (void)bpw_rx_ctl(AESFH_CT_CFG_REG, 0u, page, plen);
+    CK(g_nreg.n == 3u && aesfh_reg_id(&g_nreg, 2u) == ID_C && g_nreg.next == 3u && g_nreg_dirty == 1u,
+       "★ a member merges the new member from the master's page (n %u next %u)", g_nreg.n, g_nreg.next);
+    { unsigned p0 = g_store_puts; g_tx_active = 0; nreg_service();
+      CK(g_store_puts == p0 + 1u && !g_nreg_dirty, "★ ...and stores it on the next quiet pass"); }
+    { static const uint32_t MX[] = { ID_A, ID_B, ID_D }; reg_as(1u, ID_B, MX, 3u, 3u); }   /* another master gave 2 to D */
+    { unsigned w0 = g_warns_n;
+      (void)bpw_rx_ctl(AESFH_CT_CFG_REG, 0u, page, plen);
+      CK(g_nreg_conflicts == 1u && g_nreg_conf.kind == AESFH_REG_C_IDX && aesfh_reg_id(&g_nreg, 2u) == ID_D && g_nreg.n == 3u
+         && g_warns_n == w0 + 1u && !g_nreg_dirty,
+         "★ two masters' registries that disagree: REPORTED (conflicts %u, on the screen) and nothing merged (idx 2 = %06x)",
+         g_nreg_conflicts, aesfh_reg_id(&g_nreg, 2u)); }
+    /* a net of 13: two pages, each merged as it comes, in any order */
+    { uint32_t big[13]; for (unsigned i = 0; i < 13u; i++) big[i] = 0x231000u + 0x101u * (i + 1u);
+      reg_as(0u, big[0], big, 13u, 13u); g_grp_n = 0u;
+      CK(bpw_reg_send() == 1 && g_grp_n == 2u, "13 members: two pages (%u)", g_grp_n);
+      uint8_t p2[2][AESFH_CTRL_MAX]; unsigned l2[2] = { g_grp_len[0], g_grp_len[1] }; memcpy(p2[0], g_grp_msg[0], l2[0]); memcpy(p2[1], g_grp_msg[1], l2[1]);
+      reg_as(1u, big[1], big, 2u, 2u);
+      (void)bpw_rx_ctl(AESFH_CT_CFG_REG, 0u, p2[1], l2[1]); (void)bpw_rx_ctl(AESFH_CT_CFG_REG, 0u, p2[0], l2[0]);
+      CK(g_nreg.n == 13u && g_nreg.next == 13u && aesfh_reg_id(&g_nreg, 12u) == big[12], "★ both pages merged, last first (n %u)", g_nreg.n); }
+}
+/* the registry travels with mastership: every grant airing sends it FIRST */
+static void t_grant_carries_registry(void)
+{
+    static const uint32_t M3[] = { ID_A, ID_B, ID_C };
+    side_t s = { 3, 1, 1 }; set_side(s, (uint16_t)ID_A, 0);
+    reg_as(0u, ID_A, M3, 3u, 3u);
+    CK(ms_grant(&g_ms, (uint16_t)ID_B, k_ticks) == MS_NOTHING, "grant set up");
+    bpw_grant_arm((uint16_t)ID_B); g_bpw_pair_next = 0u; g_grp_n = 0u;
+    bpw_service(g_menu_ms);
+    CK(g_grp_n == 2u && g_grp_type[0] == AESFH_CT_CFG_REG && g_grp_type[1] == AESFH_CT_CFG_GRANT,
+       "★ a grant airs the registry first, then the grant (%u sent: %02x %02x)", g_grp_n, g_grp_type[0], g_grp_type[1]);
+    g_bpw_grant_due = 0u; g_ms.ho_pending = 0u;
+}
+/* a join's plan handover: the master's plan, to the joiner, WITHOUT a new term or a save; the joiner adopts it and the
+ * master's term */
+static void t_join_push(void)
+{
+    side_t s = { 5, 9, 1 }; set_side(s, INIT_ID & 0xFFFFu, 0);
+    const int saves0 = g_saves; const uint16_t term0 = g_ms.term; const uint32_t ver0 = bp_version();
+    CK(bpw_join_push(0x100u) == 1, "the join's handover starts");
+    CK(g_ms.term == term0 && g_ms.is_master && bp_version() == ver0 && g_saves == saves0,
+       "★ the inviter's handover seizes nothing: term %u (was %u), version %08x (was %08x), saves +%d",
+       g_ms.term, term0, bp_version(), ver0, g_saves - saves0);
+    CK(g_bpw_pair_due == 1u && g_bpw_pair_peer == 0x100u && g_bpw_ho == 1u, "addressed to the joiner, under the handover's ARQ");
+    g_air_n = 0; g_capture = 1; g_bpw_pair_next = 0u; bpw_service(g_menu_ms); g_capture = 0;
+    CK(g_air_n == 3u, "advert + two chunks to the joiner (%u)", g_air_n);
+    side_t j = { 1, 2, 0 }; joiner_hears(j, 1);
+    CK(g_plan_arrived == 1 && plan_is(430000u) && g_ms.term == 5u && !g_ms.is_master && g_ms.master_id == (INIT_ID & 0xFFFFu),
+       "★ the joiner adopts the master's plan at its term, as a slave of it (term %u master %04x)", g_ms.term, g_ms.master_id);
+    bpw_pair_handover_abort();
+}
+/* the send after a join goes to the group when due, with or without a hop plan */
+static void t_reg_bcast(void)
+{
+    static const uint32_t M2[] = { ID_A, ID_B };
+    reg_as(0u, ID_A, M2, 2u, 2u);
+    memset(&g_bp, 0, sizeof g_bp);                       /* no hop plan at all */
+    g_bpw_ho = 0u; g_bpw_pair_due = 0u; g_bpw_grant_due = 0u;
+    nreg_bcast_soon(1000u, 0u); g_grp_n = 0u;
+    bpw_service(g_menu_ms);
+    CK(g_grp_n == 0u, "not before it is due");
+    g_menu_ms += 1000u; bpw_service(g_menu_ms);
+    CK(g_grp_n == 1u && g_grp_type[0] == AESFH_CT_CFG_REG, "★ due: the registry goes to the net, with no hop plan (%u)", g_grp_n);
+    g_menu_ms += NREG_BCAST_GAP_MS; bpw_service(g_menu_ms); bpw_service(g_menu_ms + NREG_BCAST_GAP_MS);
+    CK(g_grp_n == NREG_BCAST_TRIES, "twice in all (%u)", g_grp_n);
+}
+
+
+/* #114 (operator 2026-12-02 "Same freq + CC channel"): a pairing's plan is filed on the joiner's channel of the
+ * advertiser's frequency + colour code — the channel's OWN Cc, which the advert carries through the pairing take (the
+ * take sets the exchange's Cc 1: hop_net() here, g_host_net) — while the channel in use keeps the plan it hopped. */
+static void t_join_files_by_net(void)
+{
+    const uint32_t master_net = (440000u << 4) | 2u;     /* the master's channel: 440.000 MHz, Cc 2 */
+    side_t j = { 2, 40, 1 };
+    /* the joiner: in use slot 0 = 145.500 Cc 1; slot 3 = 440.000 Cc 1 (the take's Cc: a decoy); slot 5 = 440.000 Cc 2 */
+    g_host_nchan = 6; for (int i = 0; i < 8; i++) g_host_chan_net[i] = 0u;
+    g_host_chan_net[0] = (145500u << 4) | 1u; g_host_chan_net[3] = (440000u << 4) | 1u; g_host_chan_net[5] = master_net;
+    g_bpc_slot = 0; g_pend.pending = 0; g_put_n = 0; g_put_slot = -1;
+    { uint32_t fo0 = g_bpw_filed_other;
+      g_host_take_cc = 2u; initiator_airs(3, 0); g_host_take_cc = 0u;
+      const uint16_t it = g_bp_term, is = g_bp_seq;            /* the initiator's (bp_force_master) version */
+      joiner_hears(j, 1);
+      CK(g_put_n == 1 && g_put_slot == 5 && g_put_term == it && g_put_seq == is,
+         "★ #114 the net's plan filed on the joiner's 440.000 Cc 2 channel (slot %d, %u.%u; want 5, %u.%u)", g_put_slot,
+         g_put_term, g_put_seq, it, is);
+      CK(g_saves == 0 && g_bp_term == 2u && g_bp_seq == 40u && g_bpw_filed_other == fo0 + 1u,
+         "★ #114 the channel in use keeps its own plan (saves %d, live %u.%u, filed-other +%u)", g_saves, g_bp_term, g_bp_seq,
+         g_bpw_filed_other - fo0);
+      CK(g_plan_arrived == 1, "#114 the wizard still hears the plan arrived"); }
+    /* the channel in use IS of the master's net: filed there, as before */
+    g_host_chan_net[0] = master_net; g_put_n = 0;
+    g_host_take_cc = 2u; initiator_airs(3, 0); g_host_take_cc = 0u; joiner_hears(j, 1);
+    CK(g_saves == 1 && g_put_n == 0, "#114 the channel in use of the master's net takes it (saves %d puts %d)", g_saves, g_put_n);
+    /* no channel of that net here: the channel in use, as before */
+    g_host_chan_net[0] = (145500u << 4) | 1u; g_host_chan_net[5] = 0u; g_put_n = 0;
+    g_host_take_cc = 2u; initiator_airs(3, 0); g_host_take_cc = 0u; joiner_hears(j, 1);
+    CK(g_saves == 1 && g_put_n == 0, "#114 no channel of the net: the channel in use (saves %d puts %d)", g_saves, g_put_n);
+    /* a pairing awaiting its decision: held, committed by the confirm, dropped by an undo */
+    g_host_chan_net[5] = master_net; g_put_n = 0; g_pend.pending = 1; g_pend.plan_owed = 0;
+    g_host_take_cc = 2u; initiator_airs(3, 0); g_host_take_cc = 0u; joiner_hears(j, 1);
+    CK(g_put_n == 0 && g_bpw_filed.held && g_pend.plan_owed, "★ #114 pending: held, not written (puts %d held %u owed %u)",
+       g_put_n, g_bpw_filed.held, g_pend.plan_owed);
+    CK(bpw_pair_plan_commit() == 1 && g_put_n == 1 && g_put_slot == 5 && !g_bpw_filed.held && g_saves == 0,
+       "★ #114 the confirm files it on slot 5 (puts %d slot %d saves %d)", g_put_n, g_put_slot, g_saves);
+    g_put_n = 0; g_host_take_cc = 2u; initiator_airs(3, 0); g_host_take_cc = 0u; joiner_hears(j, 1);
+    bpw_pair_restore();
+    CK(!g_bpw_filed.held && bpw_pair_plan_commit() == 1 && g_put_n == 0 && g_saves == 1,
+       "★ #114 an undo drops the held plan (held %u puts %d)", g_bpw_filed.held, g_put_n);
+    g_pend.pending = 0; g_host_nchan = 0; g_bpc_slot = 0;
+}
+
+/* ══ Mastership handover faults found on hardware 2026-12-03 (#118-#120) ═════════════════════════════════════════════ */
+/* the grant a master airs to `to`, captured at the transport (the registry page goes first) */
+static unsigned grant_airs(uint16_t to, uint8_t *out)
+{
+    static const uint32_t M3[] = { ID_A, ID_B, ID_C };
+    side_t s = { 3, 1, 1 }; set_side(s, (uint16_t)ID_A, 0);
+    reg_as(0u, ID_A, M3, 3u, 3u);
+    CK(ms_grant(&g_ms, to, k_ticks) == MS_NOTHING, "grant set up");
+    bpw_grant_arm(to); g_bpw_pair_next = 0u; g_grp_n = 0u;
+    bpw_service(g_menu_ms);
+    unsigned n = 0;
+    for (unsigned i = 0; i < g_grp_n && i < 4u; i++)
+        if (g_grp_type[i] == AESFH_CT_CFG_GRANT) { memcpy(out, g_grp_msg[i], g_grp_len[i]); n = g_grp_len[i]; }
+    g_bpw_grant_due = 0u; g_ms.ho_pending = 0u;
+    CK(n != 0u, "the grant was aired");
+    return n;
+}
+/* #118: a radio with no plan on its channel refuses a grant to it (it could never assert), and says so; with a plan it
+ * takes it (the non-firing case) */
+static void t_grant_needs_plan(void)
+{
+    uint8_t g[AESFH_CTRL_MAX]; const unsigned gl = grant_airs((uint16_t)ID_B, g);
+    g_pend.pending = 0;
+    side_t b = { 3, 1, 0 }; set_side(b, (uint16_t)ID_B, 0);            /* a plan of six ranges */
+    uint32_t np0 = g_bpw_grant_noplan;
+    (void)bpw_rx_ctl(AESFH_CT_CFG_GRANT, 0u, g, gl);
+    CK(g_ms.is_master && g_bpw_grant_noplan == np0, "#118 with a plan the grant is taken (master %u, noplan +%u)",
+       g_ms.is_master, g_bpw_grant_noplan - np0);
+    set_side(b, (uint16_t)ID_B, 0); memset(&g_bp, 0, sizeof g_bp);   /* the same radio with no plan on its channel */
+    const unsigned w0 = g_warns_n; const int s0 = g_saves;
+    (void)bpw_rx_ctl(AESFH_CT_CFG_GRANT, 0u, g, gl);
+    CK(!g_ms.is_master && g_ms.term == 3u && g_saves == s0,
+       "★ #118 a grant to a radio with no plan is refused: master %u term %u saves +%d", g_ms.is_master, g_ms.term, g_saves - s0);
+    CK(g_bpw_grant_noplan == np0 + 1u && g_warns_n == w0 + 1u, "★ #118 ...and said (noplan +%u, warnings +%u)",
+       g_bpw_grant_noplan - np0, g_warns_n - w0);
+    /* a grant to ANOTHER radio is no business of a planless one: no refusal counted */
+    set_side(b, (uint16_t)ID_C, 0); memset(&g_bp, 0, sizeof g_bp);
+    (void)bpw_rx_ctl(AESFH_CT_CFG_GRANT, 0u, g, gl);
+    CK(g_bpw_grant_noplan == np0 + 1u, "#118 a grant to another radio is not refused here (noplan +%u)", g_bpw_grant_noplan - np0);
+}
+/* the advert a master at `term` airs (captured), naming `master` as the net's master */
+static void advert_airs(int term, uint16_t master)
+{
+    side_t m = { term, 1, 1 }; set_side(m, INIT_ID & 0xFFFFu, 0);
+    g_ms.master_id = master; g_ms.is_master = (master == (INIT_ID & 0xFFFFu)) ? 1u : 0u;
+    g_bp.r[5].base_kHz = 470000u;                                     /* an edit the hearer does not have */
+    g_air_n = 0; g_capture = 1;
+    CK(bpw_advert_to(0x100u) == 1, "advert built"); CK(bpw_push_to(0x100u) == 1, "push built");
+    g_capture = 0;
+}
+static void hearer(int term, int seq, int master)
+{
+    side_t h = { term, seq, master }; set_side(h, 0x100u, 0);
+    g_bpw_pair_adopt = 0; g_bpw_pair_refused = 0; g_bpw_have = 0; g_joining_src = 0u; g_ctlb_rx.src = INIT_ID;
+    g_bpw_push_due = 0; g_pend.pending = 0;
+}
+/* #119: a master that hears a higher term steps down AND saves it at once — what a reload (or a reboot) reads back is a
+ * slave, before the new master's plan has arrived */
+static void t_stepdown_saved(void)
+{
+    advert_airs(4, INIT_ID & 0xFFFFu);
+    hearer(3, 5, 1); g_ms_writes = 0;
+    (void)bpw_rx_ctl(AESFH_CT_CFG_ADVERT, 2u, g_air[0], g_air_len[0]);
+    CK(!g_ms.is_master, "the advert demotes (RAM)");
+    CK(g_ms_writes == 1 && g_ms_wr_master == 0u && g_ms_wr_term == 3u,
+       "★ #119 the step-down is saved at once: writes %d, saved master %u term %u (want 1, 0, 3 — the term held)",
+       g_ms_writes, g_ms_wr_master, g_ms_wr_term);
+    ms_init(&g_ms, 0x100u, g_ms_wr_term, g_ms_wr_master);              /* the teardown's `plan load stored` / a reboot */
+    CK(!g_ms.is_master, "★ #119 a reload before the plan arrives brings it back a SLAVE (master %u)", g_ms.is_master);
+    /* not firing: a slave hearing the same advert has nothing to save; a pairing awaiting its answer saves nothing */
+    hearer(3, 5, 0); g_ms_writes = 0;
+    (void)bpw_rx_ctl(AESFH_CT_CFG_ADVERT, 2u, g_air[0], g_air_len[0]);
+    CK(g_ms_writes == 0, "#119 a slave's advert writes nothing (writes %d)", g_ms_writes);
+    hearer(3, 5, 1); g_ms_writes = 0; g_pend.pending = 1;
+    (void)bpw_rx_ctl(AESFH_CT_CFG_ADVERT, 2u, g_air[0], g_air_len[0]);
+    CK(!g_ms.is_master && g_ms_writes == 0, "#119 a pending pairing persists nothing (writes %d)", g_ms_writes);
+    g_pend.pending = 0;
+}
+/* #120: a radio that is master when another master's higher-term plan completes (its step-down lost: the advert missed,
+ * or a reload before #119) is demoted by the adoption — never saved master at the other's term */
+static void t_adopt_demotes(void)
+{
+    advert_airs(4, INIT_ID & 0xFFFFu);
+    hearer(3, 20, 1);
+    (void)bpw_rx_ctl(AESFH_CT_CFG_ADVERT, 2u, g_air[0], g_air_len[0]);   /* expects the blob (and demotes) */
+    ms_init(&g_ms, 0x100u, 3u, 1u);                                     /* ...then the step-down is lost: master again */
+    for (unsigned i = 1; i < g_air_n; i++) (void)bpw_rx_ctl(AESFH_CT_CFG_CHUNK, 2u, g_air[i], g_air_len[i]);
+    CK(g_bp_term == 4u && g_ms.term == 4u, "the T4 plan was adopted (plan %u, term %u)", g_bp_term, g_ms.term);
+    CK(!g_ms.is_master && g_ms.master_id == (INIT_ID & 0xFFFFu),
+       "★ #120 adopting another master's higher-term plan demotes (master %u, id %04x) — not two masters at T4",
+       g_ms.is_master, g_ms.master_id);
+    /* not firing: a plan whose advert names THIS radio as master, and one naming nobody, leave a master master */
+    advert_airs(4, 0x100u);
+    hearer(3, 20, 1);
+    (void)bpw_rx_ctl(AESFH_CT_CFG_ADVERT, 2u, g_air[0], g_air_len[0]);
+    for (unsigned i = 1; i < g_air_n; i++) (void)bpw_rx_ctl(AESFH_CT_CFG_CHUNK, 2u, g_air[i], g_air_len[i]);
+    CK(g_ms.is_master && g_ms.term == 4u, "#120 a plan naming this radio master leaves it master (master %u term %u)",
+       g_ms.is_master, g_ms.term);
+    advert_airs(4, 0xFFFFu);
+    hearer(3, 20, 1);
+    (void)bpw_rx_ctl(AESFH_CT_CFG_ADVERT, 2u, g_air[0], g_air_len[0]);
+    for (unsigned i = 1; i < g_air_n; i++) (void)bpw_rx_ctl(AESFH_CT_CFG_CHUNK, 2u, g_air[i], g_air_len[i]);
+    CK(g_ms.is_master, "#120 a plan naming no master demotes no one (master %u)", g_ms.is_master);
+}
+
 int main(void)
 {
     for (unsigned i = 0; i < 32; i++) g_hseed[i] = (uint8_t)(0x5A ^ i);
@@ -419,6 +712,9 @@ int main(void)
     t_flags_carried();
     t_undo_restores();
     t_failed_handover_aborts(); t_handover_owns_arq(); t_handover_starts_clear(); t_third_advert(); t_push_rechecks_counter(); t_advert_term_not_ahead_of_plan(); t_complete_rechecks_version(); t_other_net();
+    t_reg_wire(); t_grant_carries_registry(); t_join_push(); t_reg_bcast();
+    t_join_files_by_net();
+    t_grant_needs_plan(); t_stepdown_saved(); t_adopt_demotes();
     printf("bpwrxhost: %s (%d failure%s)\n", fails ? "FAIL" : "PASS", fails, fails == 1 ? "" : "s");
     return fails ? 1 : 0;
 }

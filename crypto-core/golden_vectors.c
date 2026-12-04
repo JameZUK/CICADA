@@ -3,6 +3,7 @@
  * run the monitor commands shown and compare. Any divergence = a host<->M4 bug
  * (endianness / frame-index / KDF label) to fix BEFORE trusting the link. */
 #include "derive.h"
+#include "voice_session.h"
 #include "control.h"
 #include <stdio.h>
 static void ph(const char*l,const uint8_t*b,int n){ printf("%s",l); for(int i=0;i<n;i++)printf("%02x",b[i]); printf("\n"); }
@@ -11,7 +12,7 @@ int main(void){
     /* Fixed test inputs — match these on the radio:
      *   seed = 0x11 then 31 zero bytes   (monitor: `hop seed 11`)
      *   slot = 0                          (monitor: `hop slot 0`)
-     *   tx_nonce = 0xABCD                 (monitor: `voice keyup 0xABCD`)
+     *   IV_0 = 0xABCD                     (the voice session; the sender is the DMR ID below)
      *   hopset size N = 4                 (monitor: add 4 channels) */
     uint8_t seed[32]={0x11}; uint64_t slot=0; uint32_t nonce=0xABCD; uint32_t N=4;
 
@@ -25,19 +26,12 @@ int main(void){
     printf("\n## time-locked hop (counter=0, slot varies) [hop auto]\n");
     for(uint64_t t=0;t<6;t++) printf("  slot %llu -> idx %u\n",(unsigned long long)t, aesfh_hop_index(seed,t,0,N));
 
-    aesfh_session s; aesfh_session_init(&s,seed,slot,nonce);
-    printf("\n## voice  [reproduce: hop seed 11; hop slot 0; voice keyup 0xABCD]\n");
-    uint8_t z9[9]={0}, ct9[9], tag[8];
-    aesfh_frame_crypt(&s,0,z9,ct9,9);
-    ph("  frame0 enc of 9x00 (=keystream)  [voice enc 000000000000000000] ct=", ct9, 9);
-    aesfh_frame_tag(&s,0,ct9,9,tag);
-    ph("  frame0 MAC(8B) over that ct = ", tag, 8);
-    uint8_t z36[36]={0}, ct36[36];
-    aesfh_frame_crypt(&s,0,z36,ct36,36);
-    ph("  frame0 enc of 36x00 (DPMR keystream) = ", ct36, 36);
-    uint8_t z36b[36]={0}, ct36b[36];
-    aesfh_frame_crypt(&s,1,z36b,ct36b,36);
-    ph("  frame1 enc of 36x00 (must differ from frame0) = ", ct36b, 36);
+    /* the voice session (v2 key: the sender's DMR ID in the derivation): IV_0 = 0xABCD, sender = DMR ID 1234567 */
+    { const uint32_t sender = 1234567u; aesfh_voice_tx tx; uint8_t sf[9];
+      printf("\n## voice v2  [IV_0=0x%08x, sender DMR ID %u: the AMBE sub-frame encryption of 9x00, MI nibble in byte 8]\n", nonce, sender);
+      aesfh_voice_tx_start_v3(&tx, seed, slot, nonce, sender);
+      for (int t = 0; t < 19; t++) { uint8_t z9[9] = {0}; for (int j = 0; j < 9; j++) sf[j] = z9[j]; aesfh_voice_tx_subframe(&tx, sf);
+          if (t == 0 || t == 17 || t == 18) { char l[64]; snprintf(l, sizeof l, "  sub-frame %2d (superframe %d) = ", t, t / 18); ph(l, sf, 9); } } }
     /* range mode: freq_kHz = 433000 + hop_index(seed,slot,ctr,N=80)*12.5   [hop range 433000 12500 80] */
     printf("\n## range-mode hop (base 433000 kHz, step 12500 Hz, N=80) [hop range 433000 12500 80; hop run]\n");
     for(uint32_t c=0;c<6;c++){ uint32_t i=aesfh_hop_index(seed,slot,c,80); unsigned hz=433000u*1000u+i*12500u;

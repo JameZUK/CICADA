@@ -36,6 +36,11 @@ enum {
     PWZF_PLAN,       /* initiator: the hop plan was not acknowledged · joiner: it refused the plan      */
     PWZF_MODE,       /* could not start: the radio is not in DMR (every pairing over is a DMR data burst) */
     PWZF_UNDECIDED,  /* could not start: another (manual) pairing is armed or undecided */
+    PWZF_DMRID,      /* join: the joiner's DMR ID cannot join this net (already a member, its low 16 bits taken, reserved) */
+    PWZF_NETFULL,    /* join: the net's master could not add another member                                         */
+    PWZF_OLDVER,     /* the other radio runs an earlier pairing version: update both                                */
+    PWZF_NOTMASTER,  /* invite: only the net's master invites                                                       */
+    PWZF_NONET,      /* invite: this radio's net is not ready (no stored key, an unknown member, a plan to save)    */
     PWZF__N
 };
 
@@ -55,6 +60,9 @@ typedef struct {
     char     name[PWZ_NAME_MAX + 1u];   /* the other radio's roster name, "" if unknown              */
     uint32_t ch_khz;         /* the pairing channel (the one this exchange is on, else the next one's)       */
     uint16_t ch_refused;     /* channel settings refused so far (not this radio's band / mid-pairing)       */
+    uint8_t  join;           /* this exchange is a JOIN: an invite (initiator) / into an existing net (joiner) */
+    uint8_t  can_invite;     /* this radio is the master of a net: the wizard offers "Invite to my net"        */
+    uint16_t idx;            /* a join's member index: granted (initiator) / received (joiner)                 */
 } pair_wiz_view;
 
 /* the panel's own page, before (and while) it follows the radio — owned by menu_render.inc.c's key handler, drawn by
@@ -63,7 +71,7 @@ typedef struct {
 enum { PWUI_CHOOSE = 0, PWUI_ENTER, PWUI_FOLLOW, PWUI_CHANNEL, PWUI_CHEDIT };
 typedef struct {
     uint8_t  page;       /* PWUI_*                                                                         */
-    uint8_t  sel;        /* CHOOSE: 0 = start here, 1 = join                                               */
+    uint8_t  sel;        /* CHOOSE: 0 = start here, 1 = join, 2 = invite to my net (the master only)        */
     uint8_t  n;          /* ENTER: digits typed                                                            */
     char     dig[8];     /* ENTER: the code so far (also shown while listening)                           */
     uint32_t gen_req;    /* FOLLOW: the radio's gen when we asked — until it moves, the request is queued */

@@ -107,11 +107,11 @@ def _ts_req(sid, read_secs=14):
 
 KEEP_TIMESYNC = True   # exercises time sync itself (ts/tsnet/tsauto/tsair/apclock...)
 
-# THE CALL PHASE USES EACH RADIO'S OWN ROLE INDEX (`call me role`): encrypted control refuses an index that is not the
-# v3 role (two radios on one index mint the same (type, idx, counter): a two-time pad), so a bench override index
-# would make every CALL refuse to send. (An index must also be < AESFH_PB_MAX = 32 or receivers cannot resolve the
-# sender.)
-MY_IDX = re.compile(r"my idx=(\d+) \(the v3 role\)")
+# THE CALL PHASE USES EACH RADIO'S OWN NET INDEX (`call me role`): encrypted control refuses an index that is not this
+# radio's own (granted, or in a net of two its v3 role — two radios on one index mint the same (type, idx, counter): a
+# two-time pad), so a bench override index would make every CALL refuse to send. (An index must also be below
+# AESFH_REG_IDX_END = 0xFFFE or receivers do not accept the sender.)
+MY_IDX = re.compile(r"my idx=(\d+) \(the net index\)")
 
 CTL_OK  = re.compile(r"rx ok=(\d+)")
 CTL_REJ = re.compile(r"reject=(\d+)")
@@ -505,7 +505,7 @@ def _phase_conover(ctx, settle, n=5):
             ctx.log("     %-14s ⚠ time-req job never went idle — the control cannot be run without an over" % tag)
             return False
         time.sleep(2)                               # past the job's last airing
-        m = Mon(B.resolve(sid))
+        m = Mon(B.port_wait(sid))
         try:
             return _id_answers(m, tag)
         finally:
@@ -515,7 +515,7 @@ def _phase_conover(ctx, settle, n=5):
     fired = answered = void = lost_reads = 0
     for i in range(1, n + 1):
         s0 = _treq_sent(sid)
-        m = Mon(B.resolve(sid))
+        m = Mon(B.port_wait(sid))
         try:
             ts_req_check(sid, m.cmd("rtc sync req", read_secs=6))   # queues the job (or says why not)
             time.sleep(0.3)                         # inside the ~1.2 s airing
@@ -1339,7 +1339,9 @@ def _phase_ping(ctx, settle, n=5, tape=False):
 # Levels in the firmware's records are level+1 for data overs (0 = the voice setting) and plain 0..4 in `ctl xch`.
 TS_NOREPLY = re.compile(r"noreply=(\d+)")
 XCH_TREQ_LV = re.compile(r"time-req \w+.*?levels=(\S+)")
-DKEY_HIST = re.compile(r"history \(level\+1, oldest first, of (\d+) since boot\):([ \d]*)")
+# `ctl`'s data-key history: one "code/APC/type" token per over (code = level+1, 1..5 = Very Low..Turbo; APC decimal;
+# type hex), or " none". The first field of each token is what the ramp checks read (ctl_msg.inc.c, its print).
+DKEY_HIST = re.compile(r"history \(code dec/APC dec/type hex, oldest first, of (\d+) since boot\):((?: \d+/\d+/[0-9A-Fa-f]+)*)")
 ARQ_RE = re.compile(r"arq: sent=(\d+) acked=(\d+) resends=(\d+) failed=(\d+)")
 ARQ_MUTE_APC = 0x00               # DAC 0 = PA drive OFF (dac0_apc). Note: at 0x20 a radio still hears the ACK
 ARQ_WAIT_S = 5 * 7.5 + 20          # stock's 5 attempts x 7.5 s timer, + the last over and margin
@@ -1348,7 +1350,7 @@ ARQ_WAIT_S = 5 * 7.5 + 20          # stock's 5 attempts x 7.5 s timer, + the las
 def _dkeys(sid):
     """(data overs since boot, [level+1 of the last few, oldest first]) from `ctl` — None when unanswered."""
     m = DKEY_HIST.search(B.mon(sid, "ctl", read_secs=8) or "")
-    return (int(m.group(1)), [int(x) for x in m.group(2).split()]) if m else (None, None)
+    return (int(m.group(1)), [int(t.split("/")[0]) for t in m.group(2).split()]) if m else (None, None)
 
 
 def _arq(sid):
