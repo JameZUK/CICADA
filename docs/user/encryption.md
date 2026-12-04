@@ -78,7 +78,7 @@ decrypted, although every over was received.
 |---|---|
 | What is said: the voice. | That a transmission is happening, when, for how long, and roughly where from. |
 | Radio names, which travel encrypted with time sync. | The DMR call information sent outside the voice: this radio's DMR ID and the talk group or ID it calls. |
-| The key itself: it never goes on the air, and pairing reveals nothing usable to someone who records it. | Unencrypted channels, FM, and anything sent with Encryption off. |
+| The key itself: it never goes on the air, and pairing reveals nothing usable to someone who records it with today's computers (a future quantum computer could recover it: [pair where no one can listen](pairing.md#what-pairing-does)). | Unencrypted channels, FM, and anything sent with Encryption off. |
 | A captured key's usefulness: it is tied to one channel and moves on with time. | A radio someone holds: the seed is stored sealed and **Wipe Keys** erases it, but a radio that is taken can still be used. |
 
 Frequency hopping makes transmissions hard to find and follow; encryption is what protects their content

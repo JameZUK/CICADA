@@ -90,7 +90,10 @@ authenticated control path; neither can masquerade as the other.
 ## The rules that make a six-digit code safe
 
 SPAKE2 gives an attacker at most one password guess per active exchange; offline attack on a recorded exchange is not
-possible. A short code is safe only while the radio stops answering, so pairing is:
+possible while discrete logarithms on edwards25519 stay hard. An attacker who can compute them (a large quantum
+computer) recovers the code and the root from a recording; see the
+[security model's limits](../security-model.md#limits). A short code is safe only while the radio stops answering, so
+pairing is:
 
 | Rule | Value |
 |---|---|

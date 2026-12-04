@@ -72,12 +72,21 @@ each one.
 - **Hopping hides the channel, not the transmission.** A wideband receiver can capture the whole hop set at once and
   see that transmissions are happening, and when.
 - **The pairing channel is public.** Pairing runs on a known channel (440.000 MHz unless both operators choose
-  another), and SPAKE2 is designed to be safe on a channel the attacker can hear. An active attacker gets one guess at the six-digit code per pairing attempt, and a wrong
-  code is refused by key confirmation.
+  another), and SPAKE2 is designed to be safe on a channel the attacker can hear, as long as discrete logarithms on its
+  curve stay hard (see **Not post-quantum** below). An active attacker gets one guess at the six-digit code per pairing
+  attempt, and a wrong code is refused by key confirmation.
 - **A radio in someone else's hands is compromised.** There is no secure element. The root seed is stored on the NAND
   encrypted and authenticated under a key kept in the MCU's internal flash, so the NAND alone reveals nothing, but
   anyone who can read the MCU's flash can recover it. The USB console is a development interface with no
   authentication and can read and write memory. Wipe Keys erases the seed.
 - **No side-channel hardening.** The AES implementation uses lookup tables and is not constant-time, and power or
   electromagnetic analysis of a radio in an attacker's hands has not been considered.
-- **Not post-quantum.** The pairing and key-agreement primitives rely on elliptic curves.
+- **Not post-quantum, and pairing is where it matters.** Voice, hopping and control messages use only symmetric
+  cryptography (AES-256, HKDF-SHA256, AES-CMAC), which a quantum computer weakens (to about 128-bit strength) but does
+  not break. Pairing and joining are different: the root seed comes from a SPAKE2 exchange on edwards25519 that is
+  sent over the air, and a joining radio receives the root wrapped under the key of such an exchange. Anyone who
+  records a pairing or a join, and can later compute discrete logarithms on that curve (a large quantum computer, or
+  a future classical advance), can recover the six-digit code and the root seed from the recording. The root opens
+  every call of that net, before and after, gives its hop schedule, and lets them forge control messages. Pair and
+  join where the exchange cannot be received, and pair the net again if an earlier pairing could have been recorded.
+  A hybrid pairing that adds a post-quantum key exchange (ML-KEM) is being planned.

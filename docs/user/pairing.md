@@ -26,8 +26,15 @@ If the starting radio has no hop plan, mastership does not change. Make sure one
 **Hopping > Take Master** on the starting radio before you pair (it transmits nothing): the net needs a master for its
 time even if you never hop.
 
-The code is the only secret in the exchange. Someone who records the whole pairing learns nothing they can use, and
-someone who joins in gets one guess per attempt. After five wrong codes the radio refuses to pair for five minutes.
+The code is the only secret in the exchange. Someone who records the whole pairing learns nothing they can use with
+today's computers, and someone who joins in gets one guess per attempt. After five wrong codes the radio refuses to
+pair for five minutes.
+
+> **Pair where no one can listen.** The exchange is built on elliptic curves, which a large enough quantum computer
+> would break. Someone who records a pairing, or an invitation to join, and can break the curve later, recovers the
+> net's secret from the recording, and with it every call of that net, past and future. Pair and invite where the
+> exchange cannot be received: the bench radios are paired inside a shielded box. If an earlier pairing could have
+> been recorded, pair the net again. [Security model](../developer/security-model.md#limits) has the details.
 
 **Pairing makes a new net of two.** To add a third radio (and more) to a net that already exists, its master
 **invites** it ([below](#adding-a-radio-to-your-net)): the new radio receives the net's existing secret, and the radios
@@ -155,8 +162,8 @@ thing to try.
 
 ## Pairing again, and un-pairing
 
-- **Pairing again** replaces the key, role and plan on both radios. Pair again whenever one radio has been wiped, or if
-  the two radios no longer decrypt each other.
+- **Pairing again** replaces the key, role and plan on both radios. Pair again whenever one radio has been wiped, if
+  the two radios no longer decrypt each other, or if an earlier pairing or invitation could have been recorded.
 - **Security > Wipe Keys** erases the pairing key, the menu settings, the channels and the hop plans, then restarts the
   radio. It keeps the radio's name and DMR ID, and lifts the freeze on the DMR ID. See [Security](menus/security.md).
 - **The DMR ID is frozen while the radio is paired.** Each encrypted call is keyed for the sending radio's DMR ID, and

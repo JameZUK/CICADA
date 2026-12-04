@@ -5,6 +5,16 @@ This file lists what each release of CICADA contains, newest first. Versions fol
 one of them was measured into dummy loads or attenuators, with the radios inside a shielded box, and says nothing about on-air behaviour (see the
 [disclaimer](DISCLAIMER.md)).
 
+## Unreleased
+
+- **Documentation: pairing is not post-quantum, and the docs now say what that means.** The voice, the hop schedule and
+  the control messages are symmetric and hold. Pairing and joining run SPAKE2 on an elliptic curve over the air, and
+  someone who records one and can later compute discrete logarithms on the curve (a large quantum computer) recovers
+  the net's root from the recording, which opens every call of the net, past and future. Pair and invite where the
+  exchange cannot be received, and pair again after any pairing that could have been recorded (SECURITY.md, the
+  security model, the pairing pages). Earlier pages said a recorded pairing reveals nothing usable, without that
+  condition.
+
 ## 1.1.0 — 2026-12-04 — nets of more than two radios
 
 A net is no longer limited to two radios: the master invites further radios with the same six-digit code exchange,

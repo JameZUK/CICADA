@@ -24,6 +24,7 @@ channel, so one captured key opens every call; CICADA's key moves with time and 
 | A barrage jammer | transmit across many channels | must cover the whole hop set; its power per channel falls with the number of channels |
 | An active attacker with a radio | transmit, replay, inject control messages, attempt to pair | control messages authenticated and replay-checked; pairing is a password-authenticated exchange with a guess limit |
 | Someone holding one of the radios | everything | **not defended** — see [Limits](#limits) |
+| A recorder who can later compute discrete logarithms on edwards25519 (a large quantum computer) | record a pairing or a join now, recover its key later | **not defended** — see [Limits](#limits); pair where the exchange cannot be received |
 
 ## Hard to find
 
@@ -67,7 +68,8 @@ channel, so one captured key opens every call; CICADA's key moves with time and 
   or cannot record its counter, refuses to transmit encrypted, and so does one whose DMR ID is not the one frozen
   with its net key.
 - **Key material never crosses the air in the clear.** Pairing uses SPAKE2 with a six-digit code. A passive observer
-  cannot recover the key; an active attacker gets one guess per attempt, five attempts per window, then a five-minute
+  cannot recover the key while discrete logarithms on edwards25519 stay hard (not against a quantum computer: see
+  [Limits](#limits)); an active attacker gets one guess per attempt, five attempts per window, then a five-minute
   lockout. A radio joining an existing net receives the net's root wrapped (SIV) under the key that exchange agreed,
   bound to the joiner's DMR ID: it opens for that joiner of that exchange only.
 - **A sender's identity is never reused under one key.** The net's member registry admits a DMR ID once (not again
@@ -116,6 +118,18 @@ These are not oversights to be discovered; they are what the design does not do.
   split) can each admit a joiner; the registries then disagree. That is detected and reported when the registries meet,
   not prevented.
 - **No forward secrecy.** Anyone who later obtains the root can decrypt recorded calls whose times they know.
+- **Pairing is not post-quantum.** Everything after pairing is symmetric: AES-256 voice, HKDF-SHA256 key and hop
+  derivation, AES-CMAC control messages. A quantum computer halves their strength (Grover) and leaves about 128 bits,
+  which is still sound. Pairing and joining are not: the root is the output of SPAKE2 on edwards25519, run over the air,
+  and a joiner's root is wrapped under the key of such an exchange. SPAKE2's blinding points M and N are public
+  constants, so an attacker who can compute discrete logarithms on the curve takes the logarithms of M, N and the two
+  recorded elements once, then tries all 10⁶ six-digit codes offline against the recorded key confirmation. That gives
+  the code and the root. With no forward secrecy, the root opens every call of the net before and after, its hop
+  schedule, and its control channel. A pairing is short and airs on a known channel (440.000 MHz unless chosen
+  otherwise), which makes it the natural thing to record now and break later. Mitigation today: pair and join where
+  the exchange cannot be received, and pair the net again (every member) after any pairing or join that could have
+  been recorded. A hybrid pairing that adds ML-KEM is being planned, so that recovering the root would need both
+  exchanges broken.
 - **A captured radio is a lost key.** There is no secure element. The root is stored on the NAND only sealed (AES-256
   + CMAC) under a key held in the MCU's internal flash and bound to its unique ID, so the NAND alone opens nothing.
   But the USB console is not authenticated and can read any memory, and the firmware is unsigned: anyone holding the
