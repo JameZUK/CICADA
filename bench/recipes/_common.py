@@ -489,8 +489,7 @@ def reboot(sid, ctx, keep_fh=False):
     if r is None:
         raise B.BenchError("%s did not come back within 60 s of reset" % sid)
     ctx.log("  %s: back after %.0f s" % (sid, time.time() - t0))
-    from mon_client import Mon
-    m = Mon(B.port_wait(sid))
+    m = B.RadioMon(sid)       # each command re-finds the port and is sent once more if it never arrived
     if not keep_fh and not B.fh_clear_home(m, ctx.log, "post-reboot %s" % sid, sid):
         raise B.BenchError("%s came back but could not be put on the bench channel" % sid)
     # a reset clears the RUN's RAM-only state: the time-sync pause (`rtc sync pause`) and the APC cap (txapc=).

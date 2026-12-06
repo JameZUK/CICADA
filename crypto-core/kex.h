@@ -69,6 +69,14 @@ int aesfh_join_wrap(uint8_t out[AESFH_JOIN_LEN], const uint8_t k_pake[32], uint3
                     uint32_t joiner_id, const uint8_t root[32], uint16_t idx);
 int aesfh_join_unwrap(uint8_t root[32], uint16_t *idx, const uint8_t in[AESFH_JOIN_LEN], const uint8_t k_pake[32],
                       uint32_t session, uint8_t flags, uint32_t joiner_id);
+/* JOIN v2 (#129, the hybrid pairing): the same wrap, its KEK keyed by BOTH secrets of the exchange and labelled v2 —
+ *   KEK = HKDF-SHA256(ikm = K_pake | ss_kem, info = "AESFH/join/v2" | session(4, LE)), AD as above with the v2 label.
+ * A joiner's root then stays hidden from whoever recorded the join unless they break SPAKE2 and ML-KEM-1024 both.
+ * Replaces v1 when the firmware's pairing moves to v4 (#129 S3). */
+int aesfh_join_wrap2(uint8_t out[AESFH_JOIN_LEN], const uint8_t k_pake[32], const uint8_t ss_kem[32], uint32_t session,
+                     uint8_t flags, uint32_t joiner_id, const uint8_t root[32], uint16_t idx);
+int aesfh_join_unwrap2(uint8_t root[32], uint16_t *idx, const uint8_t in[AESFH_JOIN_LEN], const uint8_t k_pake[32],
+                       const uint8_t ss_kem[32], uint32_t session, uint8_t flags, uint32_t joiner_id);
 
 /* FORWARD RATCHET. Hold (root, epoch); advance forward to the target epoch (one-way,
  * deletes the past). No-op if target <= current. epoch = unixtime / AESFH_EPOCH_SECONDS. */

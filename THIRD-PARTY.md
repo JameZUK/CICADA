@@ -9,6 +9,18 @@ was not written for CICADA, where it came from, and the terms it comes under.
 Gastel, Wesley Janssen, Tanja Lange, Peter Schwabe and Sjaak Smetsers, which its authors placed in the **public domain**
 (https://tweetnacl.cr.yp.to/). The adaptations are CICADA's and are covered by the Apache License 2.0.
 
+## ML-KEM-1024 (FIPS 203) — from pqm4 and mupq (Apache-2.0 or CC0)
+
+`crypto-core/mlkem/` is the Cortex-M4 stack-optimised ML-KEM-1024 of **pqm4** (https://github.com/mupq/pqm4, the
+`crypto_kem/ml-kem-1024/m4fstack` implementation and `common/keccakf1600.S`) and the Keccak/SHA-3 code of **mupq**
+(https://github.com/mupq/mupq, `common/fips202.c`, `fips202.h`, `keccakf1600.h`), copied unmodified. pqm4 dual-licenses
+that code under the Apache License 2.0 and CC0; `fips202.c` is Apache-2.0 or CC0-1.0, and `keccakf1600.S` is dedicated to
+the public domain under CC0. [`crypto-core/mlkem/PROVENANCE.md`](crypto-core/mlkem/PROVENANCE.md) records the exact
+upstream commits. CICADA's interface to it (`crypto-core/mlkem1024.c`, `crypto-core/mlkem_port/`) is its own.
+
+The ML-KEM-1024 test vectors in `crypto-core/kat/mlkem1024_acvp.txt` are selected from NIST's ACVP-Server
+(https://github.com/usnistgov/ACVP-Server), a work of the US Government not subject to copyright in the United States.
+
 ## Chakra Petch typeface — SIL Open Font License 1.1
 
 The radio's smoothed on-screen fonts are generated from **Chakra Petch** (Medium and SemiBold),

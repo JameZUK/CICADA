@@ -5,15 +5,43 @@ This file lists what each release of CICADA contains, newest first. Versions fol
 one of them was measured into dummy loads or attenuators, with the radios inside a shielded box, and says nothing about on-air behaviour (see the
 [disclaimer](DISCLAIMER.md)).
 
-## Unreleased
+## 1.2.0 — 2026-12-06 — post-quantum pairing
 
-- **Documentation: pairing is not post-quantum, and the docs now say what that means.** The voice, the hop schedule and
-  the control messages are symmetric and hold. Pairing and joining run SPAKE2 on an elliptic curve over the air, and
-  someone who records one and can later compute discrete logarithms on the curve (a large quantum computer) recovers
-  the net's root from the recording, which opens every call of the net, past and future. Pair and invite where the
-  exchange cannot be received, and pair again after any pairing that could have been recorded (SECURITY.md, the
-  security model, the pairing pages). Earlier pages said a recorded pairing reveals nothing usable, without that
-  condition.
+Pairing becomes post-quantum: a recording of a pairing or a join gives nothing away, even to someone who can later
+break elliptic curves. **Update every radio of a net at the same time, then pair the net again**: the first start of
+this release removes keys made by the older pairing, and radios of different pairing versions refuse each other.
+
+- **Hybrid pairing (pairing protocol version 4).** The six-digit code still runs SPAKE2 over the air, and the same
+  exchange now carries an ML-KEM-1024 key exchange (FIPS 203): the initiator's encapsulation key rides its offer, the
+  joiner's ciphertext its reply. The root comes from both secrets and the whole transcript, so recovering it needs
+  SPAKE2 and ML-KEM-1024 both broken. Joining a net uses the same exchange, and the net's root is wrapped under a key
+  from both secrets. What is not defended is an attacker who breaks the curve *during* a pairing and transmits on its
+  channel then (SECURITY.md, the security model).
+- **Old keys are removed on the first start.** A key stored by 1.1.0 or earlier may have come from the SPAKE2-only
+  pairing, so the radio removes it (its seal key too), says **OLD KEY REMOVED - PAIR**, and keeps its name, DMR ID,
+  channels and plans. The IV counter is kept. Until the net pairs again, an encrypted press of PTT says **NO KEY: PAIR
+  FIRST**.
+- **Pairing takes longer.** Each offer and reply now carries about 1.5 KB of key, sent as self-checking pieces that a
+  weak link fills in over two or three airings: an airing takes about 14 s instead of about 4.5 s, and the window is
+  five minutes instead of three. On the bench, from entering the code to PAIRED took 57–81 s (median 63 s, 10
+  pairings) instead of about 46 s. The Pair Radios wizard shows the key arriving ("Receiving key 45%").
+- **Fixed: a second join could finish on the master without handing anything over.** A net's master kept the result of
+  its last plan handover until its next one started, and a join reads that result while its CONFIRM is still on the air.
+  The join after a successful one then ended at once on the master: the new member saved, its plan never sent, and the
+  joining radio left without the key, giving up. Each pairing and join now starts with no handover result. The same code
+  was in 1.1.0.
+- **Background messages wait for a data transmission to end.** A radio's own background traffic (time sync, plan
+  adverts, presence) no longer starts while another radio's data is still arriving: it waits until 300 ms after the
+  last burst heard (at most 20 s). Before, one could start over the end of a long transmission and both were lost.
+- **Console:** `pair pw`, `pair fin` (the hand-driven SPAKE2-only pairing) and `pair confirm`, `pair reject` are gone;
+  `pair auto`, `pair join`, `pair invite` and `pair cancel` remain.
+- **Build:** `crypto-core/mlkem/` holds pqm4's Cortex-M4 ML-KEM-1024, unmodified (THIRD-PARTY.md); `mlkemkat` checks
+  the firmware's own ML-KEM objects under user-mode `qemu-arm` against NIST's ACVP vectors and against OpenSSL in both
+  directions. **New build requirements: `qemu-user` and OpenSSL 3.5 or newer** (docs/developer/building.md). The image
+  grows by about 22 KB.
+- **Documentation:** the pages that said a recorded pairing reveals nothing usable said so without a condition that
+  held for 1.1.0 and earlier (a recording falls to whoever can compute discrete logarithms on the curve); they now
+  describe this release's hybrid.
 
 ## 1.1.0 — 2026-12-04 — nets of more than two radios
 

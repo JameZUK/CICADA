@@ -633,6 +633,17 @@ static void bpw_pair_handover_abort(void)
 #endif
     g_bpw_pair_due = 0; bpw_ho_set(0);
 }
+/* A pairing starts with no handover outcome (#141). The outcome outlives its pairing — a finished one leaves "delivered"
+ * (2) for the wizard that read it — and a join reads it before its own handover has started: pair_service checks the
+ * verdict on every PLAN pass, and a join's plan waits for its CONFIRM to air. The previous join's "delivered" then
+ * finished the next one DONE on its first pass, nothing handed over: a split (HW 2026-12-06 03:43Z — the master stored a
+ * member that never had the key; its second join since boot, no reboot between). Called by pair_arm, on both roles. A
+ * handover left running or failed is stopped as an abort stops it. */
+static void bpw_pair_handover_new(void)
+{
+    bpw_pair_handover_abort();
+    g_bpw_ho_noclock = 0;
+}
 /* What a pairing may change in the plan, taken before it starts and put back by an undo. Reloading the stored record
  * instead (bandplan_load) would return early on a blank or old page — so a radio running compiled-in defaults would keep
  * the pairing's bp_force_master (term+1, is_master) or the joiner's adopted plan, claim plan + time mastership, and stop

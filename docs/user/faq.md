@@ -15,6 +15,15 @@ It is a carefully built and tested research project, not a security product, and
 independently audited**. Do not rely on it to protect anything that matters. [Encryption](encryption.md) says exactly
 what it protects and what it does not.
 
+## Is it post-quantum?
+
+Yes, since v1.2.0. Pairing and joining agree the net's secret with a hybrid of SPAKE2 and ML-KEM-1024 (NIST FIPS 203),
+so recovering it needs both broken, and everything after pairing is AES-256 with keys derived by HKDF-SHA256, which
+keeps about 128 bits of strength against a quantum computer. A recording of a pairing or of a call stays safe even from
+someone who later has one. The one case it does not cover is an attacker breaking the curve live, during the pairing
+itself ([encryption](encryption.md), [security model](../developer/security-model.md)). Radios paired by v1.1.0 or
+earlier must be paired again: v1.2.0 removes their keys at its first start.
+
 ## Which radios does it run on?
 
 It has run on the AnyTone AT-D878UV, the AT-D878UVII Plus and the AT-D868UVE. The D878 models are the main development

@@ -117,6 +117,34 @@ int main(void)
       ck(spake2_finish(kb, &B, 1, A.T) == 0 && aesfh_join_unwrap(out, &idx, w, kb, SESSION, FLAGS, JOINER) == 0,
          "a joiner with a wrong code opens nothing"); }
 
+    printf("join v2 (#129, K_pake | ss_kem):\n");
+    { /* the pinned vector: Python's `cryptography` (HKDF-SHA256, AES-CMAC, AES-CTR) on the specification in kex.h, the
+       * same independent implementation that reproduces JOIN_KAT above byte for byte; ss = 53i + 19 */
+      static const uint8_t JOIN2_KAT[AESFH_JOIN_LEN] = {
+        0x5e,0x7f,0xaf,0xbd,0x73,0x32,0x2f,0x5e,0x2e,0xdd,0x04,0x84,0x39,0x5b,0x00,0x10,
+        0x39,0x76,0x20,0x20,0xfa,0x91,0x5b,0xf7,0xf0,0x06,0x13,0x3a,0x28,0x76,0x99,0x16,
+        0x20,0xfd,0xc0,0xf3,0x99,0x19,0x0a,0xc8,0x5d,0x49,0x35,0x25,0x18,0x56,0x99,0xe4,
+        0x25,0xc1 };
+      uint8_t ss[32], ss2[32], w2[AESFH_JOIN_LEN], w1[AESFH_JOIN_LEN];
+      for (i = 0; i < 32; i++) ss[i] = (uint8_t)(i * 53 + 19);
+      memcpy(ss2, ss, 32); ss2[0] ^= 1;
+      ck(aesfh_join_wrap2(w2, kp, ss, SESSION, FLAGS, JOINER, root, INDEX) == 0 && memcmp(w2, JOIN2_KAT, sizeof w2) == 0,
+         "join v2 = the pinned vector (the specification's bytes)");
+      memset(got, 0, sizeof got); gi = 0;
+      ck(aesfh_join_unwrap2(got, &gi, w2, kp, ss, SESSION, FLAGS, JOINER) == 1 && memcmp(got, root, 32) == 0 && gi == INDEX,
+         "join v2 unwrap returns the root and the member index");
+      ck(aesfh_join_unwrap2(got, &gi, w2, kp, ss2, SESSION, FLAGS, JOINER) == 0,
+         "ss: a different ML-KEM secret opens nothing (K_pake alone is not enough)");
+      { uint8_t kq[32]; memcpy(kq, kp, 32); kq[5] ^= 1;
+        ck(aesfh_join_unwrap2(got, &gi, w2, kq, ss, SESSION, FLAGS, JOINER) == 0,
+           "a different K_pake opens nothing (the ML-KEM secret alone is not enough)"); }
+      aesfh_join_wrap(w1, kp, SESSION, FLAGS, JOINER, root, INDEX);
+      ck(aesfh_join_unwrap2(got, &gi, w1, kp, ss, SESSION, FLAGS, JOINER) == 0 &&
+         aesfh_join_unwrap(got, &gi, w2, kp, SESSION, FLAGS, JOINER) == 0,
+         "a v1 wrap does not open as v2, nor v2 as v1 (the label separates them)");
+      ck(aesfh_join_unwrap2(got, &gi, w2, kp, ss, SESSION, FLAGS, JOINER + 1u) == 0,
+         "another joiner's DMR ID is refused under v2 as well"); }
+
     printf("%s\n", fails ? "SELFTEST FAILED" : "siv wrap: all checks pass");
     return fails != 0;
 }

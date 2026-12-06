@@ -43,7 +43,16 @@
  * net its registry with the new member. The joiner adopts the root, role 1, the granted index and its own DMR ID frozen
  * (nid_join_commit: the identity before the key), and the plan.
  * A joiner the registry refuses (a DMR ID already in the net, its low 16 bits clashing with a member's, reserved, the net
- * full) gets a CONFIRM with PAIR_CF_REFUSED and the reason in ext, under the inviter's proof: it fails saying why. */
+ * full) gets a CONFIRM with PAIR_CF_REFUSED and the reason in ext, under the inviter's proof: it fails saying why.
+ *
+ * ── The hybrid pairing (PAIR_VER 4, #129)
+ * SPAKE2 alone falls to whoever can take discrete logarithms on edwards25519: a RECORDED pairing would give up the code
+ * and the root. v4 adds ML-KEM-1024 to the same three frames — the OFFER's over carries the initiator's encapsulation
+ * key, the REPLY's the joiner's ciphertext (both as bulk blobs after the frame: pair_pq, below) — and the exchange's key
+ * is aesfh_pair_root_v4 over both SPAKE2 elements, H(ek), H(ct), the SPAKE2 key and the ML-KEM secret. A join's wrap is
+ * keyed by both secrets (aesfh_join_wrap2). Recovering the root from a recording needs SPAKE2 AND ML-KEM-1024 broken. */
+#include "mlkem1024.h"   /* ML-KEM-1024 (crypto-core, the vendored pqm4 code) */
+#include "pqpair.h"      /* the hybrid root (crypto-core) */
 #define MON_UNIT_PAIRWIRE 1
 #include "pairwiz.h"     /* the wizard status this unit publishes */
 
@@ -91,7 +100,9 @@ static uint8_t  g_pw_last_action = PAIR_ACTION_NONE;
 static void pair_wire_init(void) { pair_pol_init(&g_pairst); }
 
 /* forward: the interactive flow lives at the bottom of this file, the RX fork above it */
-static int  pair_complete(const uint8_t peer[PAIR_ELEM_LEN], const uint8_t *peer_tag);
+static int  pair_complete(const uint8_t peer[PAIR_ELEM_LEN], const uint8_t *peer_tag, uint32_t src);
+static void pq_try(void);                          /* the hybrid half's completion (below pair_rx_frame) */
+static void pair_fail_attempt(uint8_t fail);
 static void pair_confirm_start(void);
 /* fwd: bandplan_wire.inc.c, same TU, included later. Only functions cross units
  * here, and pairing has no business reaching into the plan's state — it names an intent. */
@@ -99,6 +110,7 @@ static int  bpw_pair_master_push(uint32_t peer);   /* 1 = a plan handover was st
 static int  bpw_pair_handover_state(void);         /* 0 none / 1 running / 2 delivered / 3 failed */
 static int  bpw_pair_handover_noclock(void);       /* it failed because the clock is not set */
 static void bpw_pair_handover_abort(void);         /* a failed/cancelled pairing stops the handover it started */
+static void bpw_pair_handover_new(void);           /* a new pairing starts with no handover outcome (#141) */
 static void bpw_pair_refused_clear(void);          /* the handover refusal ends with the pairing */
 static void tsw_sync_soon(void);   /* fwd: timesync_wire.inc.c (included later) — the joiner syncs to its new master */
 static int  bpw_join_push(uint32_t peer);          /* bandplan_wire.inc.c: a join's plan handover (no new term) */
@@ -312,6 +324,123 @@ static uint32_t g_pair_reply_session;             /* the session it replied to *
 static uint8_t  g_pair_reply_elem[PAIR_ELEM_LEN]; /* the joiner's REPLY element, for the idempotent re-reply */
 static uint8_t  g_pair_reply_tag[PAIR_TAG_LEN];   /* ...and its key-confirmation proof ('B') */
 
+/* ══ The hybrid half: ML-KEM-1024 blobs riding the OFFER and the REPLY (#129) ═════════════════════════════════════
+ * The initiator draws an ML-KEM-1024 key pair when it arms and airs its encapsulation key after every OFFER frame, in the
+ * same over (ctl_burst.inc.c BULK; xch_spec.bulk); the joiner encapsulates to it and airs the ciphertext after every
+ * REPLY. Each blob is 1,568 bytes + the first 16 bytes of its own H (SHA3-256, ML-KEM's hash): a blob a CRC-16 let a
+ * wrong unit into is collected again instead of spending a guess on a key confirmation that cannot pass. The receive
+ * park keeps every unit across airings (the OFFER beacon's repeats, the REPLY's repeats), and the frame waits for its
+ * blob: the exchange completes in pq_try — on the console thread, from pair_rx_frame when the blob is already whole, else
+ * from pair_service — never on the RX thread, and with ML-KEM's ~3.4 KB of stack on the console's 6 KB.
+ * Memory: the session lives in the pairing arena (rf.inc.c: the RF tape's buffer), claimed at arm, wiped and freed at the
+ * end (pair_stop_all). The initiator's blob is its own dk from byte 1536 — ek || H(ek), the trailer already in place —
+ * so the key pair is one buffer and nothing is copied. The decapsulation key is wiped the moment it has been used. */
+#define PAIR_PQ_BLOB     (AESFH_MLKEM_EK + 16u)   /* 1,584: ek or ct, + its trailer */
+#define PAIR_PQ_SESS_EK  0xE0u                    /* the blobs' CRC-16 session bytes: the pairing session's, by kind, */
+#define PAIR_PQ_SESS_CT  0xC7u                    /* so a unit of one blob (or of another pairing's) never parks in the other */
+typedef struct {
+    spake2_ctx pake;                              /* the SPAKE2 side (its secret scalar): wiped with the arena */
+    ctlb_bulk_park park;                          /* the peer's blob: ct (initiator) or ek (joiner) */
+    union {
+        uint8_t dk[AESFH_MLKEM_DK];               /* initiator: dk_pke | ek | H(ek) | z — its blob is dk + 1536 */
+        uint8_t tx[PAIR_PQ_BLOB];                 /* joiner: ct || H(ct)[0..15] */
+    } u;
+    uint8_t  k[32], ss[AESFH_MLKEM_SS];           /* the SPAKE2 key and the ML-KEM secret: a join's wrap is keyed by both */
+    uint8_t  ekh[32], cth[32];                    /* H(ek), H(ct): the transcript the root is salted with */
+    uint8_t  elem[PAIR_ELEM_LEN], tag[PAIR_TAG_LEN];   /* the peer's frame, waiting for its blob */
+    uint32_t src;                                 /* ...and who sent it (the DMR ID both proofs bind) */
+    uint8_t  pending, kem;                        /* a frame waits / ss, ekh and cth are set */
+    uint8_t  k_set;                               /* k is set: SPAKE2 finished on the frame, ahead of its blob (#138) */
+    ctlb_bulk_tail tail;                          /* what this radio airs after its OFFER / REPLY frame */
+} pair_pq;
+_Static_assert(sizeof(pair_pq) <= RFTAPE_SZ, "the hybrid pairing's session fits the pairing arena");
+_Static_assert(PAIR_PQ_BLOB <= CTLB_BULK_MAX && AESFH_MLKEM_CT == AESFH_MLKEM_EK, "one blob size for ek and ct");
+_Static_assert(AESFH_MLKEM_DK_HEK_OFF == AESFH_MLKEM_DK_EK_OFF + AESFH_MLKEM_EK
+               && AESFH_MLKEM_DK_EK_OFF + PAIR_PQ_BLOB <= AESFH_MLKEM_DK, "dk + 1536 is ek || H(ek): the initiator's blob");
+static pair_pq *g_pq;                             /* the session, while a pairing is armed (in the arena), else 0 */
+/* The last pairing's timeline on this radio (#138), in k_ticks (1 ms): the peer's frame taken, the blob behind it whole,
+ * ML-KEM (the joiner's encapsulation, the initiator's decapsulation) and the finish (SPAKE2, the root, the proof) timed,
+ * and this radio's answer — the joiner's REPLY, the initiator's CONFIRM — on the air. Outside the arena so `pair` still
+ * reads it after the session is wiped; cleared at arm. It answers "why did the answer go out when it did": a blob made
+ * whole only by a repeat airing, crypto that took longer than the peer's gap, or a channel that kept this radio off it
+ * (`ctl xch` says why). */
+static struct { uint32_t frame_tk, whole_tk, pake_ms, kem_ms, fin_ms, done_tk, air1_tk; } g_pqt;
+static void pqt_put(uint32_t from, uint32_t to)     /* a span of g_pqt, or "-" when either end was never reached */
+{ if (from && to && (int32_t)(to - from) >= 0) { putdec(to - from); puts_("ms"); } else puts_("-"); }
+static int g_pake_role = -1;                      /* the SPAKE2 side armed (g_pq->pake): 0 initiator, 1 joiner, -1 none */
+static uint32_t g_pq_trailer_bad;                 /* whole blobs whose trailer did not match: collected again */
+static uint32_t g_pq_kembad;                      /* an ek that failed FIPS 203's check, or a dk that did (never ours) */
+static uint32_t g_pq_arena_refused;               /* pairings refused because the arena was held (the RF tape) */
+static uint8_t pair_pq_sess(uint8_t kind) { return (uint8_t)((uint8_t)g_pair_session ^ kind); }
+/* the blob's trailer: the first 16 bytes of H over the 1,568 before it (public data: no constant time needed) */
+static int pq_trailer_ok(const uint8_t *b)
+{
+    uint8_t h[32]; unsigned i, d = 0u;
+    aesfh_mlkem_h(h, b, AESFH_MLKEM_EK);
+    for (i = 0; i < 16u; i++) d |= (unsigned)(h[i] ^ b[AESFH_MLKEM_EK + i]);
+#ifdef PAIRW_FAULT_PQ_NO_TRAILER      /* R-C3: a blob with a wrong unit is used -> pairwirehost t_pq FAILS */
+    d = 0u;
+#endif
+    return d == 0u;
+}
+/* (re)arm the receive park for the peer's blob — every unit from now on; the old ones are dropped */
+static void pq_park_arm(uint8_t sess)
+{
+    ctlb_bulk_disarm();
+    aesfh_wipe(&g_pq->park, sizeof g_pq->park);
+    g_pq->park.len = (uint16_t)PAIR_PQ_BLOB; g_pq->park.sess = sess;
+    g_bulk_rx.park = &g_pq->park;                 /* last: the RX thread parks from here on */
+}
+/* The session's end: the park off, the arena wiped and freed (the key pair, the secrets, the blobs). */
+static void pq_end(void)
+{
+    if (!g_pq) return;
+    ctlb_bulk_disarm();
+    g_pq = 0;
+    arena_release(ARENA_PAIR);
+}
+/* Arm one side's half (pair_arm). The initiator draws its key pair now — its OFFER's first airing carries ek — and arms
+ * the park for the ct; the joiner arms the park for the ek. 0 = refused (the arena is held, or an entropy draw failed). */
+static int pq_arm(int role)
+{
+    pair_pq *q;
+    pq_end();                                     /* a session left over (none should be): gone first */
+    aesfh_wipe(&g_pqt, sizeof g_pqt);             /* a new pairing's timeline */
+    q = (pair_pq *)arena_claim(ARENA_PAIR, (unsigned)sizeof(pair_pq));
+    if (!q) {
+        g_pq_arena_refused++;
+        puts_("pairing refused: its memory is the RF tape's, which is recording or streaming — stop `rf tape` first\n");
+        return 0;
+    }
+    g_pq = q;                                     /* (arena_claim wiped it) */
+    if (role == 0) {
+        uint8_t d[32], z[32];
+        int ok = gen_scalar32(d) && gen_scalar32(z);   /* (gen_scalar32 prints why) */
+        if (ok) aesfh_mlkem_keygen(q->u.dk + AESFH_MLKEM_DK_EK_OFF, q->u.dk, d, z);   /* ek is written in place (mlkem1024.h) */
+        aesfh_wipe(d, sizeof d); aesfh_wipe(z, sizeof z);
+        if (!ok) { pq_end(); return 0; }
+        q->tail.data = q->u.dk + AESFH_MLKEM_DK_EK_OFF;
+        q->tail.len  = PAIR_PQ_BLOB;
+        q->tail.sess = pair_pq_sess(PAIR_PQ_SESS_EK);
+        pq_park_arm(pair_pq_sess(PAIR_PQ_SESS_CT));
+    } else {
+        pq_park_arm(pair_pq_sess(PAIR_PQ_SESS_EK));
+    }
+    return 1;
+}
+/* the xch jobs' bulk hooks: the blob each airing carries after its frame (asked at every airing; 0 = none yet) */
+static const struct ctlb_bulk_tail *pair_offer_bulk(void)
+{
+    return (g_pq && g_pake_role == 0 && g_pair_have_code) ? &g_pq->tail : 0;   /* while the dk is held: until decaps */
+}
+static const struct ctlb_bulk_tail *pair_reply_bulk(void)
+{
+#ifdef PAIRW_FAULT_PQ_REPLY_NO_CT     /* R-C3: the REPLY airs without its ciphertext -> pairwirehost t_pq FAILS */
+    return 0;
+#endif
+    return (g_pq && g_pq->kem && g_pair_replied) ? &g_pq->tail : 0;
+}
+
 /* ══ Key confirmation — the radios check the code themselves ═════════════════════════════════════════════════════
  * SPAKE2 alone gives each side a key; it does not tell either side that the other derived the same one. A mistyped
  * code that slipped past the 8-bit session tag (1 in 256), or an impostor guessing the code, would leave the two radios
@@ -320,8 +449,9 @@ static uint8_t  g_pair_reply_tag[PAIR_TAG_LEN];   /* ...and its key-confirmation
  * initiator checks it before it loads anything, so a wrong code fails there, cleanly, with nothing changed and one
  * guess spent. The initiator's proof rides the CONFIRM frame (and, implicitly, every message it seals under the new
  * root — pair_peer_proved).
- * The root is already bound to the transcript (spake2_finish salts its HKDF with T_A|T_B), so the tag need not repeat
- * the elements. It reveals nothing about the root: it is a MAC under it, of a public string.
+ * The root is already bound to the transcript (aesfh_pair_root_v4 salts its HKDF with T_A|T_B|H(ek)|H(ct)), so the tag
+ * need not repeat the elements or the ML-KEM messages: a substituted ek or ct gives the two radios different keys, and
+ * the proof fails like a wrong code. It reveals nothing about the root: it is a MAC under it, of a public string.
  * Distinct labels per side, so one side's proof can never be reflected back as the other's.
  * And the frame's flags byte (the role byte; on the CONFIRM bit0 = "a hop plan follows"): covered only by the unkeyed
  * pair_sum, anyone on the air could flip it and recompute the sum — 0->1 would leave the joiner waiting for a plan that
@@ -389,7 +519,7 @@ static int pair_tag_eq(const uint8_t *a, const uint8_t *b)
  * initiator that had already finished (no longer in PWZ_PLAN, so no re-CONFIRM); the joiner would time out and undo:
  * a split pair. */
 #define PAIR_CONF_QUIET_MS (PAIR_REREPLY_MS + 3000u)
-static uint32_t g_pwz_conf_t;            /* xch_now() of the last CONFIRM job start (initiator) */
+static uint32_t g_pwz_conf_t;            /* xch_now() at the end of the last CONFIRM airing, or its request (initiator; pair_sent) */
 static pair_wiz_view g_pwz;
 static uint32_t g_pwz_deadline;          /* xch_now() at which the current step gives up */
 static uint32_t g_pwz_sess_rej0;         /* SESSION refusals when this attempt began (a radio on another code) */
@@ -540,11 +670,30 @@ static void pair_answered(void)
 static void pair_sent(int ok, uint32_t air_ms, uint8_t level)
 {
     (void)level;
+    /* The two waits that follow an airing run from its END (#129). An airing is keyed synchronously on the console thread
+     * (xch_service), so nothing polls while it is on the air, and a v4 OFFER / REPLY airing is ~13 s of frame + blob: a
+     * wait counted from the job's request would already have passed. The joiner's next REPLY repeat waits a whole
+     * re-reply period after its last airing (counted from the job's start it keyed again at once, leaving the initiator
+     * no gap for its CONFIRM); the initiator's no-plan quiet period runs from its last CONFIRM airing (counted from the
+     * request, a CONFIRM that waited out a ~13 s REPLY saved before the joiner's repeat could arrive — a split pair). */
+#ifndef PAIRW_FAULT_REREPLY_FROM_START     /* R-C3: pairwirehost t_pq FAILS */
+    if (g_pwz.role == 1 && g_pwz.step == PWZ_CONFIRM) g_pwz_next_rereply = xch_now() + PAIR_REREPLY_MS;
+#endif
+#ifndef PAIRW_FAULT_CONFQUIET_FROM_REQUEST   /* R-C3: pairwirehost t_pq FAILS */
+    if (g_pwz.role == 0 && g_pwz.step == PWZ_PLAN) g_pwz_conf_t = xch_now();
+#endif
 #ifndef PAIRW_FAULT_RUNG_RESTARTS            /* R-C3: every reply re-airs the first two rungs -> pairwirehost FAILS */
     g_pair_rung_n++;
 #endif
     g_pair_air_ms = air_ms;
     if (ok) g_pw_tx++; else g_pw_txfail++;
+    /* the first airing after the exchange completed is this radio's answer (the beacon stopped at completion): stamp
+     * where it STARTED — the engine calls this at the airing's end */
+#ifndef PAIRW_FAULT_PQT_AIR_END              /* R-C3: stamped at the airing's end -> pairwirehost t_pq FAILS */
+    if (g_pqt.done_tk && !g_pqt.air1_tk) g_pqt.air1_tk = (k_ticks - air_ms) ? (k_ticks - air_ms) : 1u;
+#else
+    if (g_pqt.done_tk && !g_pqt.air1_tk) g_pqt.air1_tk = k_ticks;
+#endif
 }
 
 /* The listen that must follow every offer — the offer job's gap. It has to contain, end to end: this radio's own
@@ -555,14 +704,25 @@ static void pair_sent(int ok, uint32_t air_ms, uint8_t level)
  * joiner's own reply gap. The 5000 ms fallback is only reachable before anything has aired.
  * The upper clamp stops a slow airing stretching a listen past a large part of the pairing window
  * (PAIR_WINDOW_MS). */
-#define PAIR_BEACON_ITER_MAX_MS 30000u   /* offer + listen */
+/* v4 (#129): an OFFER over carries the ML-KEM key (~13 s), and the joiner's two REPLY airings carry the ciphertext (~13 s
+ * each), so an iteration must hold an offer, the turnaround and both replies: 13 + 2 x 13 + gaps ~ 42 s. 30 s did not. */
+#define PAIR_BEACON_ITER_MAX_MS 50000u   /* offer + listen */
 #define PAIR_BEACON_LISTEN_MIN_MS 8000u  /* below this a listen cannot hold a reply at any airtime */
 /* The joiner's reply airings. One per offer is one too few (the initiator could still be re-arming from its own
  * offer); twelve jam the joiner's own receiver for ~58 s through the handover. Two: the first for an initiator
  * already listening, the second for one still re-arming. The gap runs from the end of an airing (the engine's one
- * meaning of "gap"); one airing outlasts 1500 ms, so a gap from the start would put the two back to back. */
+ * meaning of "gap"); one airing outlasts it, so a gap from the start would put the two back to back.
+ * The gap is also the initiator's window to answer (#138): a CONFIRM that starts arriving inside it holds the second
+ * REPLY (the key bracket stands off a data over still arriving) and then stops it (pair_reply_stop) — one ~13.6 s v4
+ * airing saved. So it must hold the initiator's worst path to its CONFIRM's first data burst: the bracket's RX-transaction
+ * hold after the REPLY (up to CTLB_RXHOLD_MAX_MS, waiting for its end of call) — which runs alongside the crypto still to
+ * do once the ct is whole (ML-KEM's decapsulation, ~0.4 s; SPAKE2's ~2.8 s is done earlier, on the frame: pq_try) — then
+ * the key-up (~170 ms) and the five preambles ahead of the header (300 ms): 2.47 s; +0.53 s margin. 1500 ms (v3's)
+ * left no room: on 144fd5b5 the initiator answered after the second REPLY in 6 of 6 pairings (its CONFIRM held through
+ * it, deferred 1216-1669 ticks); on 7da157bd, with SPAKE2 still after the blob, the CONFIRM went out 3.4 s after it.
+ * The CONFIRM's own re-air uses the same gap. */
 #define PAIR_RB_AIRS     2u
-#define PAIR_RB_GAP_MS  1500u
+#define PAIR_RB_GAP_MS  (CTLB_RXHOLD_MAX_MS + 1000u)
 static uint32_t pair_air_est(void) { return g_pair_air_ms ? g_pair_air_ms : 5000u; }
 static uint32_t pair_listen_ms(void)
 {
@@ -580,8 +740,8 @@ static uint32_t pair_reply_gap(void) { return PAIR_RB_GAP_MS; }
 static unsigned pair_build_offer(uint8_t *m, uint8_t level, uint16_t try_n)
 {
     (void)level; (void)try_n;
-    if (g_pake_role != 0 || !g_pair_have_code) return 0u;
-    return (unsigned)pair_frame_build(m, PAIR_KIND_OFFER, g_pair_session, pair_flag_join(), g_pake.T, 0);
+    if (g_pake_role != 0 || !g_pair_have_code || !g_pq) return 0u;
+    return (unsigned)pair_frame_build(m, PAIR_KIND_OFFER, g_pair_session, pair_flag_join(), g_pq->pake.T, 0);
 }
 /* The reply — the joiner's stored element. Idempotent (same session, same T_B, same K), so airing it again
  * commits nothing new; it only gives the initiator another clean chance to catch it. */
@@ -614,6 +774,7 @@ static void pair_offer_start(uint32_t budget_ms)
     uint32_t park;
     for (i = 0; i < sizeof s; i++) p[i] = 0;
     s.build = pair_build_offer; s.stop = pair_offer_stop; s.gap = pair_listen_ms; s.sent = pair_sent;
+    s.bulk = pair_offer_bulk;                            /* ek after every OFFER frame (#129) */
     s.dst = g_dmr_tg; s.group = 1u; s.pwr = PAIR_PWR;
     s.tries = 0xFFFFu;                                   /* bounded by the budget (stop), not a count */
     g_pair_init_loaded = 0;                              /* a fresh convergence for this beacon */
@@ -626,14 +787,25 @@ static void pair_offer_start(uint32_t budget_ms)
     xch_request(XCH_PAIR_OFFER, &s);
 }
 /* The joiner's reply — PAIR_RB_AIRS airings, requested from the RX fork, keyed on the console thread. The engine's
- * standoff means the first one waits for the offer's call to end (ctlb_key_begin refuses while a call is being
- * received) — the same turnaround the ARQ's ACK makes. */
+ * standoff means the first one waits for the offer's over to end (ctlb_key_begin holds while its data bursts are still
+ * arriving, the bulk segments' included — #138) — the same turnaround the ARQ's ACK makes. It stops once this joiner
+ * has the initiator's CONFIRM: the second airing is for an initiator that missed the first, and a CONFIRM says it did
+ * not — a v4 REPLY airing is ~13 s, which would hold the plan handover behind it. */
+static int pair_reply_stop(void)
+{
+#ifndef PAIRW_FAULT_REPLY_AFTER_CONFIRM      /* R-C3: pairwirehost t_reply_stops FAILS */
+    return g_pwz_conf_seen;
+#else
+    return 0;
+#endif
+}
 static void pair_reply_start(void)
 {
     xch_spec s;
     unsigned i; uint8_t *p = (uint8_t *)&s;
     for (i = 0; i < sizeof s; i++) p[i] = 0;
-    s.build = pair_build_reply; s.gap = pair_reply_gap; s.sent = pair_sent;
+    s.build = pair_build_reply; s.stop = pair_reply_stop; s.gap = pair_reply_gap; s.sent = pair_sent;
+    s.bulk = pair_reply_bulk;                            /* ct after every REPLY frame (#129) */
     s.dst = g_dmr_tg; s.group = 1u; s.pwr = PAIR_PWR;
     s.rung0 = g_pair_rung_n;                             /* continue round the pairing ladder */
     s.tries = (uint16_t)PAIR_RB_AIRS;
@@ -668,7 +840,7 @@ static int pair_confirm_check(uint8_t flags, const uint8_t *elem, const uint8_t 
     for (i = 0; i < PAIR_ELEM_LEN; i++) in[i] = elem[i];
     for (i = 0; i < PAIR_EXT_LEN; i++)  in[PAIR_ELEM_LEN + i] = ext[i];
     for (i = 0; i < PAIR_TAG_LEN; i++)  in[PAIR_ELEM_LEN + PAIR_EXT_LEN + i] = tag[i];
-    if (!aesfh_join_unwrap(root, &idx, in, g_pair_root, g_pair_reply_session, flags, g_pair_ids[1])) return 0;
+    if (!g_pq || !aesfh_join_unwrap2(root, &idx, in, g_pq->k, g_pq->ss, g_pair_reply_session, flags, g_pair_ids[1])) return 0;
     if (!g_pwz_conf_seen) {
         g_pair_join_idx = idx; g_pwz.idx = idx;
         g_pwz.plan_follows = (uint8_t)(flags & PAIR_CF_PLAN);
@@ -754,25 +926,113 @@ static int pair_rx_frame(const uint8_t *buf, unsigned len, uint32_t now_ms)
     /* the frame's kind must be the one this radio's role expects — an OFFER heard by an initiator (two radios both
      * started) or a REPLY heard by a joiner is not this exchange's next step. Dropped, not a spent guess. */
     if ((kind == PAIR_KIND_OFFER) != (g_pake_role == 1)) { g_pw_badframe++; return 1; }
+    if (!g_pq) { g_pw_badframe++; return 1; }      /* armed without its hybrid half: cannot happen (pair_arm) */
+    /* The frame waits for its blob (pq_try): the ML-KEM half arrives after it in the same over, and over repeat airings.
+     * The first accepted frame is the one completed; a repeat while it waits is the same idempotent frame. */
+    if (g_pq->pending) { g_pw_dup++; pq_try(); return 1; }
     if (kind == PAIR_KIND_OFFER) {
-        /* This radio is the joiner. Capture its element for the reply, complete with theirs (the peer element is here
-         * now) — which also computes its proof — then request the reply airings: the xch job keys them on the console
-         * thread. An OFFER with PAIR_F_JOIN is an invitation into the inviter's net (the top of this file). */
+        /* This radio is the joiner. An OFFER with PAIR_F_JOIN is an invitation into the inviter's net (the top of this
+         * file). Its own element goes in the reply; the exchange completes once the initiator's ek is whole. */
         g_pair_join = (uint8_t)((role & PAIR_F_JOIN) ? 1u : 0u);
         if (g_pair_join && !g_pwz.join) { g_pwz.join = 1u; g_pwz.gen++; }
-        { unsigned i; for (i = 0; i < PAIR_ELEM_LEN; i++) g_pair_reply_elem[i] = g_pake.T[i]; }
+        { unsigned i; for (i = 0; i < PAIR_ELEM_LEN; i++) g_pair_reply_elem[i] = g_pq->pake.T[i]; }
         g_pair_reply_session = g_pair_session;
-        if (pair_complete(elem, 0)) { g_pair_replied = 1; pair_reply_start(); }
-    } else {                                       /* PAIR_KIND_REPLY: this radio is the initiator */
-        if (pair_complete(elem, tag)) { g_pair_init_loaded = 1; pair_answered(); }   /* caught it and it proved the key — the beacon ends */
     }
+    { unsigned i;
+      for (i = 0; i < PAIR_ELEM_LEN; i++) g_pq->elem[i] = elem[i];
+      for (i = 0; i < PAIR_TAG_LEN; i++)  g_pq->tag[i]  = tag[i]; }
+    g_pq->src = g_ctlb_rx.src;                     /* the sender, now: later deliveries move g_ctlb_rx */
+    /* a newly accepted frame gets its own SPAKE2 key (pq_try). Defensive: today a frame is only accepted on a fresh session
+     * (a failed attempt ends it: pair_fail_attempt -> pwz_finish), so k_set is already 0 here */
+    g_pq->k_set = 0u; aesfh_wipe(g_pq->k, sizeof g_pq->k);
+    g_pq->pending = 1u;
+    g_pqt.frame_tk = k_ticks ? k_ticks : 1u;
+    pq_try();                                      /* complete now if its blob is already whole (a repeat airing) */
     return 1;
+}
+
+/* Complete the exchange once the peer's blob is whole — from pair_rx_frame (the frame came after its blob: a repeat) and
+ * from every pair_service pass (the blob came after its frame: the usual case). Console thread. Nothing until the blob
+ * is whole; a whole blob whose trailer fails is collected again (counted); then ML-KEM (the joiner encapsulates to the
+ * ek, the initiator decapsulates the ct and wipes its dk) and pair_complete, as v3 completed on the frame itself. */
+static void pq_try(void)
+{
+    pair_pq *q = g_pq;
+    const uint8_t *blob;
+    int role = g_pake_role;
+    if (!q || !q->pending || role < 0) return;
+    /* SPAKE2 first, on the frame alone, while its blob is still arriving (#138): it needs only the peer's element, and it
+     * is the slow half — two scalar multiplications, measured 2.8 s on this MCU (7da157bd, `pair pq last:` finish=2795-
+     * 2804 ms, with ML-KEM 394-423 ms). Run after the blob, it put ~3.2 s of computing between the peer's last burst and
+     * this radio's answer: longer than the joiner's re-air gap, so the initiator's CONFIRM could never stop the second
+     * ~13.6 s REPLY. A malformed element is caught here, as it was at the finish: one guess spent, nothing kept. */
+#ifndef PAIRW_FAULT_PAKE_AFTER_BLOB   /* R-C3: SPAKE2 waits for the blob again -> pairwirehost t_pq FAILS */
+    if (!q->k_set) {
+#else
+    if (!q->k_set && ctlb_bulk_have(&q->park) == CTLB_BULK_NUNITS(PAIR_PQ_BLOB)) {
+#endif
+        const uint32_t t0 = k_ticks;
+        if (spake2_finish(q->k, &q->pake, role, q->elem) != 0) {   /* a malformed element */
+            q->pending = 0u;
+            pair_fail_attempt(PWZF_MISMATCH);
+            return;
+        }
+        q->k_set = 1u;
+        g_pqt.pake_ms = k_ticks - t0;
+    }
+#ifndef PAIRW_FAULT_PQ_PARTIAL        /* R-C3: a part blob is used -> pairwirehost t_pq FAILS */
+    if (ctlb_bulk_have(&q->park) != CTLB_BULK_NUNITS(PAIR_PQ_BLOB)) return;
+#endif
+    /* the park holds the blob in order, unit u at u * 8: the bytes of the WHOLE unit array (not of its first 8-byte row,
+     * which the KEM's 1,568-byte reads would overrun as far as C is concerned) */
+    blob = (const uint8_t *)(const void *)q->park.unit;
+    if (!pq_trailer_ok(blob)) {                    /* a CRC-16 let a wrong unit in (or a wrong blob was aired): again */
+        g_pq_trailer_bad++;
+        pq_park_arm(q->park.sess);
+        return;
+    }
+    g_pqt.whole_tk = k_ticks ? k_ticks : 1u;
+    if (role == 1) {                               /* the joiner: encapsulate to the initiator's ek */
+        uint8_t m[32]; int bad;
+        if (!gen_scalar32(m)) return;              /* a weak draw: the next pass tries again (gen_scalar32 prints why) */
+        bad = aesfh_mlkem_encaps(q->u.tx, q->ss, blob, m) != 0;   /* refused when ek fails FIPS 203's modulus check */
+        aesfh_wipe(m, sizeof m);
+        if (bad) {                                 /* not an honest key: the frame is not answered, and costs a guess */
+            g_pq_kembad++; q->pending = 0u;
+            pair_fail_attempt(PWZF_MISMATCH);
+            return;
+        }
+        aesfh_mlkem_h(q->ekh, blob, AESFH_MLKEM_EK);
+        aesfh_mlkem_h(q->cth, q->u.tx, AESFH_MLKEM_CT);
+        { unsigned i; for (i = 0; i < 16u; i++) q->u.tx[AESFH_MLKEM_CT + i] = q->cth[i]; }   /* the ct blob's trailer */
+        q->tail.data = q->u.tx; q->tail.len = PAIR_PQ_BLOB; q->tail.sess = pair_pq_sess(PAIR_PQ_SESS_CT);
+    } else {                                       /* the initiator: decapsulate the joiner's ct */
+        unsigned i;
+        int bad = aesfh_mlkem_decaps(q->ss, blob, q->u.dk) != 0;   /* refused only for a dk failing its own check */
+        for (i = 0; i < 32u; i++) q->ekh[i] = q->u.dk[AESFH_MLKEM_DK_HEK_OFF + i];
+        aesfh_mlkem_h(q->cth, blob, AESFH_MLKEM_CT);
+        aesfh_wipe(q->u.dk, sizeof q->u.dk);       /* the decapsulation key is spent */
+        if (bad) { g_pq_kembad++; q->pending = 0u; pair_fail_attempt(PWZF_MISMATCH); return; }
+    }
+    g_pqt.kem_ms = k_ticks - g_pqt.whole_tk;       /* (the joiner's draw of m included: a health-tested read, ~µs) */
+    ctlb_bulk_disarm();                            /* the blob is in: nothing more is parked */
+    q->pending = 0u; q->kem = 1u;
+    {   const uint32_t t0 = k_ticks;
+        int ok;
+        if (role == 1) {
+            if ((ok = pair_complete(q->elem, 0, q->src)) != 0) { g_pair_replied = 1; pair_reply_start(); }
+        } else {
+            if ((ok = pair_complete(q->elem, q->tag, q->src)) != 0) { g_pair_init_loaded = 1; pair_answered(); }   /* proven — the beacon ends */
+        }
+        g_pqt.fin_ms = k_ticks - t0;
+        if (ok) g_pqt.done_tk = k_ticks ? k_ticks : 1u;   /* the answer's clock starts: its first airing stamps air1_tk */
+    }
 }
 
 /* ═══ The interactive flow ═════════════════════════════════════════════════════════════════════
  * `pair auto`          initiator: draw a 6-digit code, show it, open the window, air an OFFER
  * `pair join <code>`   joiner:    type the code shown on the initiator
- * `pair confirm`       both:      confirm a pairing awaiting its answer (the wizard decides by itself)
+ * `pair cancel`        both:      stop it; anything it put in use comes back out (the wizard decides everything else)
  *
  * ── The session is derived from the code, not exchanged
  * pair_offer() binds an exchange to a session id so two pairings happening nearby cannot cross. The
@@ -789,10 +1049,10 @@ static int pair_rx_frame(const uint8_t *buf, unsigned len, uint32_t now_ms)
  * confirmation. (Standard PAKE trade: never publish a verifier of the password; any deterministic tag wide enough to
  * be unique is wide enough to brute-force.)
  *
- * ── Why the crypto is not duplicated here
- * spake2_start / spake2_finish / pair_loaded already exist and are wired to `pair pw` / `pair fin`.
- * This drives those. A second SPAKE2 call path would be a second thing to get wrong, and the
- * hand-driven commands stay available as the fallback when the air is not cooperating. */
+ * ── One SPAKE2 call path
+ * spake2_start / spake2_finish (crypto-core) and pair_loaded (crypto_cmds.inc.c) are driven from here only. The
+ * hand-driven `pair pw` / `pair fin` that also drove them were retired with the hybrid pairing (#129): they could only
+ * make a SPAKE2-only root. */
 
 #define PAIR_CODE_DIGITS 6u
 static uint8_t  g_pair_code[PAIR_CODE_DIGITS + 1];   /* ASCII, NUL-terminated — SPAKE2's password */
@@ -823,14 +1083,19 @@ static int pair_arm(uint32_t code, int role, uint32_t now_ms)
     if (!gen_scalar32(x)) return 0;                     /* a weak draw never becomes a pairing key */
     pair_code_str(code, g_pair_code);
     g_pair_session = pair_session_from_code(g_pair_code, PAIR_CODE_DIGITS);
-    if (!pair_open_window(&g_pairst, now_ms, g_pair_session)) { aesfh_wipe(x, sizeof x); return 0; }   /* refused: locked out */
+    /* the hybrid half first (its blobs' CRC sessions come from the session): the arena, and the initiator's key pair */
+    if (!pq_arm(role)) { aesfh_wipe(x, sizeof x); return 0; }
+    if (!pair_open_window(&g_pairst, now_ms, g_pair_session)) { aesfh_wipe(x, sizeof x); pq_end(); return 0; }   /* refused: locked out */
     pair_park_arm(now_ms);          /* stop hopping for the window — see pair_park_arm() */
-    spake2_start(&g_pake, role, g_pair_code, (size_t)PAIR_CODE_DIGITS, x);
-    aesfh_wipe(x, sizeof x);                             /* the scalar lives in g_pake; no stack copy */
+    spake2_start(&g_pq->pake, role, g_pair_code, (size_t)PAIR_CODE_DIGITS, x);
+    aesfh_wipe(x, sizeof x);                             /* the scalar lives in the session (the arena); no stack copy */
     g_pake_role = role;
     g_pair_rung_n = 0u;                                  /* a new pairing starts at the ladder's first rung */
     g_pair_have_code = 1; g_pair_is_initiator = (uint8_t)(role == 0);
     g_pair_init_loaded = 0; g_pair_replied = 0;   /* fresh beacon-convergence state per pairing */
+#ifndef PAIRW_FAULT_HO_STALE           /* R-C3 (#141): the last pairing's handover outcome decides this one -> pairwirehost FAILS */
+    bpw_pair_handover_new();                       /* ...and no handover outcome: a previous join's "delivered" is not this one's */
+#endif
     /* a pairing (not a join) until the invite or the joiner's offer says otherwise; this radio's DMR ID is the one its
      * proof binds (the other's comes with the frame that completes the exchange) */
     g_pair_join = 0u; g_pair_ids[0] = g_pair_ids[1] = 0u; g_pair_ids[role ? 1 : 0] = rid_dmr_id() & 0x00FFFFFFu;
@@ -884,7 +1149,9 @@ static void pair_stop_all(void)
     if (g_pairst.phase == PAIR_OPEN) g_pairst.phase = PAIR_IDLE;          /* close the window: no more offers taken */
     aesfh_wipe(g_pair_root, sizeof g_pair_root);
     aesfh_wipe(g_pair_reply_tag, sizeof g_pair_reply_tag);
-    aesfh_wipe(&g_pake, sizeof g_pake);   /* the SPAKE2 secret scalar must not outlive the pairing in RAM */
+#ifndef PAIRW_FAULT_PQ_OUTLIVES       /* R-C3: the key pair / secrets outlive the pairing in the arena -> pairwirehost t_pq FAILS */
+    pq_end();                             /* the session: the park off, the arena (the SPAKE2 scalar, dk, ss, k, the blobs) wiped */
+#endif
 #ifndef PAIRW_FAULT_REFUSAL_OUTLIVES   /* R-C3: the refusal survives the pairing -> pairwirehost FAILS */
     bpw_pair_refused_clear();             /* the handover refusal ends with the pairing */
 #endif
@@ -936,21 +1203,26 @@ static void pair_fail_attempt(uint8_t fail)
     pwz_finish(0, g_pairst.phase == PAIR_LOCKED ? PWZF_LOCKED : fail);
 }
 
-/* Complete the exchange from a peer element. peer_tag = the joiner's proof (this radio is the initiator), or 0 (it is
- * the joiner: it computes its own proof for the reply). Returns 1 when the exchange's key is agreed: a pairing's root is in
- * use (unsaved), an inviter has admitted (or refused) the joiner, a joiner of a net waits for the root in the CONFIRM. */
-static int pair_complete(const uint8_t peer[PAIR_ELEM_LEN], const uint8_t *peer_tag)
+/* Complete the exchange from a peer element, once the hybrid half is in (pq_try: g_pq->ss, ekh, cth). peer_tag = the
+ * joiner's proof (this radio is the initiator), or 0 (it is the joiner: it computes its own proof for the reply). src =
+ * the frame's sender. Returns 1 when the exchange's key is agreed: a pairing's root is in use (unsaved), an inviter has
+ * admitted (or refused) the joiner, a joiner of a net waits for the root in the CONFIRM. */
+static int pair_complete(const uint8_t peer[PAIR_ELEM_LEN], const uint8_t *peer_tag, uint32_t src)
 {
-    uint8_t root[32];                                    /* the exchange's key: a pairing's new root, or a join's K */
+    uint8_t root[32];                                    /* the exchange's key: a pairing's new root, or a join's */
     int initiator = (g_pake_role == 0);
-    if (g_pake_role < 0) return 0;
-    if (spake2_finish(root, &g_pake, g_pake_role, peer) != 0) {   /* a malformed element */
-        pair_fail_attempt(PWZF_MISMATCH);
-        return 0;
-    }
+    pair_pq *q = g_pq;
+    if (g_pake_role < 0 || !q || !q->kem || !q->k_set) return 0;   /* SPAKE2 (q->k) ran on the frame (pq_try) */
+    /* v4: the exchange's key binds both SPAKE2 elements (T_A the initiator's), H(ek), H(ct), and both secrets. */
+#ifndef PAIRW_FAULT_PQ_ROOT_IGNORES_KEM   /* R-C3: the root is SPAKE2's alone (a recording breaks it) -> pairwirehost t_pq FAILS */
+    aesfh_pair_root_v4(root, initiator ? q->pake.T : peer, initiator ? peer : q->pake.T, q->ekh, q->cth, q->k, q->ss);
+#else
+    { unsigned i; for (i = 0; i < 32u; i++) root[i] = q->k[i]; }
+#endif
+    if (!g_pair_join) { aesfh_wipe(q->k, sizeof q->k); aesfh_wipe(q->ss, sizeof q->ss); }   /* only a join's wrap needs them */
     /* The other radio's DMR ID: the source of the frame that completed the exchange (the joiner's REPLY, the initiator's
-     * OFFER — pair_rx_frame <- ctlm_deliver, so g_ctlb_rx.src). Both proofs bind it with this radio's own. */
-    g_pair_ids[initiator ? 1 : 0] = g_ctlb_rx.src & 0x00FFFFFFu;
+     * OFFER — recorded when it was delivered, pair_rx_frame). Both proofs bind it with this radio's own. */
+    g_pair_ids[initiator ? 1 : 0] = src & 0x00FFFFFFu;
     if (initiator) {
         /* Check the joiner's proof before anything is decided. A different code gives a different key, so the tag cannot
          * verify: the wrong code is caught here, nothing is put in use or admitted, and one guess is spent. */
@@ -967,7 +1239,7 @@ static int pair_complete(const uint8_t peer[PAIR_ELEM_LEN], const uint8_t *peer_
     }
     pair_result(&g_pairst, xch_now(), 1);
     { unsigned i; for (i = 0; i < 32u; i++) g_pair_root[i] = root[i]; }   /* checks the CONFIRM; wiped at the end */
-    pwz_peer(g_ctlb_rx.src);
+    pwz_peer(src);
     g_pwz.found = 1;
     if (initiator) {
         /* Who may be in the net: a new net's two radios (pairing), or the joiner against the registry (a join: admitted
@@ -992,7 +1264,7 @@ static int pair_complete(const uint8_t peer[PAIR_ELEM_LEN], const uint8_t *peer_
             g_pair_join_idx = idx; g_pwz.idx = idx;
             g_pwz.plan_follows = (uint8_t)(bp_plan_ready() > 0 ? 1u : 0u);   /* handed over once the CONFIRM has aired */
             g_pair_conf_flags = (uint8_t)(PAIR_CF_JOIN | (g_pwz.plan_follows ? PAIR_CF_PLAN : 0u));
-            if (aesfh_join_wrap(g_pair_wrap, root, g_pair_session, g_pair_conf_flags, g_pair_ids[1], g_hseed, idx) != 0) {
+            if (aesfh_join_wrap2(g_pair_wrap, q->k, q->ss, g_pair_session, g_pair_conf_flags, g_pair_ids[1], g_hseed, idx) != 0) {
                 /* unreachable: the registry admitted a 24-bit ID; refused all the same rather than airing nothing */
                 g_pair_refusing = AESFH_REG_E_ID; g_pair_conf_ext[0] = g_pair_refusing;
                 g_pair_conf_flags = (uint8_t)(PAIR_CF_REFUSED | PAIR_CF_JOIN); g_pwz.plan_follows = 0u;
@@ -1021,7 +1293,7 @@ static int pair_complete(const uint8_t peer[PAIR_ELEM_LEN], const uint8_t *peer_
              * range or two correctly-paired radios hop apart and neither can tell (measured: 440025 vs 440075). The
              * initiator is master; the handover is addressed to the joiner and runs under ARQ. It is a step of the
              * pairing: PAIRED means it arrived. */
-            g_pwz.plan_follows = (uint8_t)(bpw_pair_master_push(g_ctlb_rx.src) ? 1u : 0u);
+            g_pwz.plan_follows = (uint8_t)(bpw_pair_master_push(src) ? 1u : 0u);
             g_pair_conf_flags = g_pwz.plan_follows;
         } else {
             /* the joiner now belongs to the initiator's net, whose master is the time authority: sync to it now
@@ -1149,6 +1421,8 @@ static void pair_service(void)
 #endif
     switch (g_pwz.step) {
     case PWZ_OFFER: case PWZ_LISTEN:
+        pq_try();                                        /* a frame waiting for its blob (#129): complete it once it is whole */
+        if (g_pwz.step != PWZ_OFFER && g_pwz.step != PWZ_LISTEN) break;   /* it completed (or failed) just now */
         if (left <= 0)
             pwz_finish(0,
 #ifndef PAIRW_FAULT_OLDVER_SILENT
@@ -1219,6 +1493,14 @@ static void pair_wiz_get(pair_wiz_view *v)
     /* the wizard offers "Invite to my net" on a radio that holds a net key and is its master (RAM reads only: the
      * panel's thread); pair_cmd_invite still checks everything else and says why when it refuses */
     v->can_invite = (uint8_t)(nid_member(0, 0, 0) && bp_is_master());
+    /* the key transfer's progress: a RAM read of the park the RX thread fills (a session ending meanwhile wipes it to
+     * len 0, so the count reads 0 — never past the bitmap). 1 % from the first unit, so "arriving" never reads as 0. */
+    {
+        pair_pq *q = g_pq;
+        unsigned have = q ? ctlb_bulk_have(&q->park) : 0u, all = CTLB_BULK_NUNITS(PAIR_PQ_BLOB);
+        unsigned pct = have >= all ? 100u : have * 100u / all;
+        v->key_pct = (uint8_t)(have && !pct ? 1u : pct);
+    }
 }
 
 /* The pairing counters answer the first questions at a bench ("did anything arrive at all?", "was it refused, or
@@ -1293,9 +1575,29 @@ static void pair_wire_report(void)
       puts_(" arq-aborted="); putdec(g_ctlb_arq_aborted); puts_(" held="); putdec(g_ctlb_arq_held);
       if (g_pwz.step == PWZ_OFFER) { puts_(" code="); puts_(g_pwz.code); } }   /* the code the screen shows (bench reads it) */
 #if !defined(MON_HOST_BUILD)
-    if (g_pend.pending) puts_(" AWAITING-CONFIRM");          /* in use, not saved: `pair confirm|reject` */
+    if (g_pend.pending) puts_(" AWAITING-CONFIRM");          /* in use, not saved: the wizard decides (or `pair cancel`) */
     puts_(" confirmed="); putdec(g_pend.n_confirm); puts_(" undone="); putdec(g_pend.n_undo);
 #endif
+    puts_("\n");
+    /* the hybrid half (#129): how much of the peer's blob is parked, whether a frame waits for it, and what went wrong —
+     * a whole blob whose trailer failed (collected again), a key that failed FIPS 203's check, a start refused because the
+     * RF tape held the memory. A pairing stuck at "blob=190/198 waiting" is a weak link; one at 0/198 is no blob at all. */
+    puts_("pair pq: armed="); putdec(g_pq ? 1 : 0);
+    if (g_pq) { puts_(" blob="); putdec(ctlb_bulk_have(&g_pq->park)); puts_("/"); putdec(CTLB_BULK_NUNITS(PAIR_PQ_BLOB));
+                puts_(g_pq->pending ? " waiting" : ""); puts_(g_pq->kem ? " kem-done" : ""); }
+    puts_(" trailer-bad="); putdec(g_pq_trailer_bad);
+    puts_(" kem-bad=");     putdec(g_pq_kembad);
+    puts_(" arena-refused="); putdec(g_pq_arena_refused);
+    puts_("\n");
+    /* the last pairing's timeline (g_pqt): "-" for a step it never reached. frame->whole near one airing (~13 s) = the
+     * blob came whole in the frame's own over; more = a repeat airing filled it. pake = SPAKE2 on the frame, while the
+     * blob arrives; kem + finish = what is left after the blob (the answer's own latency). done->air = how long this
+     * radio's answer waited for the channel after the crypto finished. */
+    puts_("pair pq last: frame->whole="); pqt_put(g_pqt.frame_tk, g_pqt.whole_tk);
+    puts_(" pake=");                     if (g_pqt.pake_ms) { putdec(g_pqt.pake_ms); puts_("ms"); } else puts_("-");   /* SPAKE2, on the frame */
+    puts_(" kem=");                      if (g_pqt.whole_tk) { putdec(g_pqt.kem_ms); puts_("ms"); } else puts_("-");
+    puts_(" finish=");                   if (g_pqt.whole_tk) { putdec(g_pqt.fin_ms); puts_("ms"); } else puts_("-");
+    puts_(" done->air=");                pqt_put(g_pqt.done_tk, g_pqt.air1_tk);
     puts_("\n");
 }
 
@@ -1385,17 +1687,15 @@ static uint8_t pair_invite_refusal(void)
 static void pair_start_offer(int join)
 {
     uint8_t rnd[32]; uint32_t code = 0;
-    /* Not while a manual pairing (pw/fin) is undecided: a failed wizard's pair_decide(0) would undo it silently (a
-     * split pair nobody decided), and a successful one would confirm it on the user's behalf. Nor over an armed manual
-     * exchange (`pair pw a|b` sent, `pair fin` not yet): pair_arm would overwrite g_pake and the peer would finish with
-     * this radio's published element. The refusal reaches the panel too. */
-    if (pwz_active() || pair_pending() || (g_pake_role >= 0 && !g_pair_have_code)) {
+    /* Not while a pairing runs or is undecided (its key in use, unsaved): a second start would arm over it. The refusal
+     * reaches the panel too. */
+    if (pwz_active() || pair_pending()) {
         /* through the wizard when none is live (else the panel sits on "Starting..."); a live wizard is left alone */
 #ifndef PAIRW_FAULT_UNDECIDED_SILENT     /* R-C3 */
         pwz_refuse(PWZ_OFFER, 0, PWZF_UNDECIDED);
 #endif
         ui_notify(UI_WARN, "PAIRING UNDECIDED");
-        puts_("a pairing is already running or undecided — `pair confirm`, `pair reject` or `pair cancel` first\n"); return; }
+        puts_("a pairing is already running or undecided — `pair cancel` first\n"); return; }
     /* An invite only from a radio that can grant: refused before anything is borrowed, through the wizard. */
     if (join) {
         const uint8_t why = pair_invite_refusal();
@@ -1438,7 +1738,7 @@ static void pair_cmd_auto(void)   { pair_start_offer(0); }
 static void pair_cmd_invite(void) { pair_start_offer(1); }
 
 /* `pair offer` — restart the beacon now on the current armed offer (same code, same session, same committed element
- * g_pake.T; re-arming would change T and the joiner's session). It is the beacon, not a single inline airing. */
+ * SPAKE2 element; re-arming would change it and the joiner's session). It is the beacon, not a single inline airing. */
 static void pair_cmd_reoffer(void)
 {
     if (g_pake_role != 0 || !g_pair_have_code) {
@@ -1470,14 +1770,14 @@ static void pair_cmd_join(uint32_t code)
 {
     /* The joiner does not key here: it arms and listens. The first emission on this side is the
      * REPLY, and only after an OFFER has been accepted by the policy. */
-    /* Not while a manual pairing is undecided, nor over an armed manual exchange — as pair_cmd_auto. */
-    if (pwz_active() || pair_pending() || (g_pake_role >= 0 && !g_pair_have_code)) {
+    /* Not while a pairing runs or is undecided — as pair_start_offer. */
+    if (pwz_active() || pair_pending()) {
         /* through the wizard when none is live; a live wizard is left alone */
 #ifndef PAIRW_FAULT_UNDECIDED_SILENT_JOIN     /* R-C3 */
         pwz_refuse(PWZ_LISTEN, 1, PWZF_UNDECIDED);
 #endif
         ui_notify(UI_WARN, "PAIRING UNDECIDED");
-        puts_("a pairing is already running or undecided — `pair confirm`, `pair reject` or `pair cancel` first\n"); return; }
+        puts_("a pairing is already running or undecided — `pair cancel` first\n"); return; }
 #ifndef PAIRW_FAULT_ARMS_OUTSIDE_DMR     /* R-C3 */
     if (g_mode != MODE_DMR) { pair_start_via_dmr(1u, code); return; }   /* switch to DMR first */
 #endif
@@ -1497,23 +1797,6 @@ static void pair_cmd_cancel(void)
     if (g_pair_start.pend) { pair_start_drop(); pair_give_back(); puts_("pairing cancelled before it started — the radio goes back as it was\n"); return; }
 #endif
     if (!pwz_active()) {
-        /* An armed manual SPAKE2 (`pair pw` with no `pair fin`) is a pairing too: the refusals name `pair cancel` as the
-         * way out. Disarmed here: the scalar is wiped, nothing was put in use. */
-#ifndef PAIRW_FAULT_MANUAL_UNCANCELLABLE     /* R-C3 */
-        /* An undecided manual pairing (`pair fin` done, root in use) is undone here too — the refusals name `pair cancel`
-         * as the way out and the front panel's CANCEL is this function. Checked first: with a new `pw` also armed the
-         * disarm below would report "nothing was changed" while the earlier root stayed in use. */
-#ifndef PAIRW_FAULT_CANCEL_KEEPS_PENDING     /* R-C3 */
-        if (pair_pending()) {
-            if (g_pake_role >= 0 && !g_pair_have_code) { g_pake_role = -1; aesfh_wipe(&g_pake, sizeof g_pake); }
-            (void)pair_decide(0); puts_("pairing undone — the previous key, role and plan are back\n"); return;
-        }
-#endif
-        if (g_pake_role >= 0 && !g_pair_have_code) {
-            g_pake_role = -1; aesfh_wipe(&g_pake, sizeof g_pake);
-            puts_("manual pairing disarmed — nothing was changed\n"); return;
-        }
-#endif
         puts_("no pairing running\n"); return;
     }
     pwz_finish(0, PWZF_CANCEL);
@@ -1522,10 +1805,9 @@ static void pair_cmd_cancel(void)
 
 #if !defined(MON_HOST_BUILD)
 /* Confirm or undo — the radio half of pair_pend (pair_policy.inc.c). The one place a pairing answer is acted on. The
- * over-the-air pairing answers it itself (pwz_finish: both radios proved the key and the plan arrived -> 1; anything
- * else -> 0); `pair confirm|reject` remain for the hand-driven pw/fin pairing, which has no key confirmation and
- * still needs the users to compare the SAS. Firmware only — pairwirehost defines its own pair_decide/pair_pending
- * and stubs pair_loaded. */
+ * pairing answers it itself (pwz_finish: both radios proved the key and the plan arrived -> 1; anything else -> 0) —
+ * the hand-driven pw/fin pairing and its `pair confirm|reject` were retired with the hybrid pairing (#129). Firmware
+ * only — pairwirehost defines its own pair_decide/pair_pending and stubs pair_loaded. */
 static int     radio_cfg_store_key(const uint8_t *seed, uint8_t raw_role);   /* radio_cfg.inc.c (later) */
 static uint8_t v3lease_role_raw(void);                                      /* v3lease_store.inc.c (later) */
 static int     v3lease_put_role(uint8_t raw);
@@ -1599,16 +1881,4 @@ static int pair_decide(int yes)
     aesfh_wipe(g_pend.prev_seed, sizeof g_pend.prev_seed);
     return r;
 }
-/* The wizard answers its own pairing. While pwz_active() a hand `pair confirm|reject` would save (or undo) the key
- * mid-exchange but skip pwz_finish — so the initiator's plan handover would keep running under a key a reject had just
- * given back (the joiner adopts + saves it: a split pair), the ARQ exclusivity would never be released, and the wizard
- * would later "finish" a decision already taken. `pair cancel` is the console's way out. */
-static int  pair_cmd_wizard_owns(void)
-{
-    if (!pwz_active()) return 0;
-    puts_("the over-the-air pairing answers itself — `pair cancel` to stop it\n");
-    return 1;
-}
-static void pair_cmd_confirm(void) { if (!pair_cmd_wizard_owns()) (void)pair_decide(1); }
-static void pair_cmd_reject(void)  { if (!pair_cmd_wizard_owns()) (void)pair_decide(0); }
 #endif

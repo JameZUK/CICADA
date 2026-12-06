@@ -49,6 +49,7 @@ static int ctlb_tx_message(const uint8_t*m,unsigned l,uint32_t d,uint32_t s,int 
 static uint32_t g_ctlb_tx_msgs, g_ctlb_tx_bursts, g_ctlb_tx_naks, g_ctlb_tx_aborts, g_ctlb_tx_refused, g_ctlb_bracket_mode_deferred;
 static uint32_t g_ctlb_ptt_held;   /* ctl_burst_tx.inc.c: presses a control over waited behind (`ctl` prints it) */
 static uint32_t g_ctlb_rxheld, g_ctlb_rxheld_expired;   /* the key bracket's open-call holds (ctl_burst_tx.inc.c), printed by `ctl` */
+static uint32_t g_ctlb_burstheld, g_ctlb_burstheld_expired;   /* its received-data-burst holds (#138), printed by `ctl` */
 static uint8_t  g_ctlb_t_ms[1], g_ctlb_t_n;
 static uint16_t g_ctlb_t_key_ms, g_ctlb_t_unkey_ms, g_ctlb_t_rearm_ms;
 static uint32_t g_rearm_tail, g_rearm_full;   /* post-TX re-arm depth (mode_dmr.inc.c) */
@@ -114,6 +115,11 @@ static uint16_t g_cd_0d_tick;   /* stub: every read is a new 0x0d count, so a re
 enum { MODE_OFF = 0, MODE_ANALOG, MODE_DMR, MODE_DPMR };   /* sct.inc.c's personality */
 static uint8_t g_mode = MODE_DMR;
 static int pair_low_power(void) { return 0; }   /* no pairing here: the keyer's hold never engages */
+/* the engine's bulk send (#129): counted and forwarded to the send above */
+static unsigned g_host_bulk_tx; static const struct ctlb_bulk_tail *g_host_bulk_last;
+static int ctlb_tx_message_bulk(const uint8_t *m, unsigned l, uint32_t d, uint32_t s, int g, uint8_t pl1,
+                                const struct ctlb_bulk_tail *bt)
+{ g_host_bulk_tx++; g_host_bulk_last = bt; return ctlb_tx_message_pl1(m, l, d, s, g, pl1); }
 #include "ctl_xch.inc.c"
 static unsigned rb_build(uint8_t *m, uint8_t lvl, uint16_t t) { (void)lvl; (void)t; m[0] = 0x50u; return 45u; }
 static uint16_t g_radio_rssi;   /* stub: ctlb_rx_route77 latches the per-message RSSI (mode_dmr.inc.c) */
@@ -151,6 +157,7 @@ static int bpw_pair_withholds(uint8_t t) { return g_host_bpw_sticky && (t == AES
 static void png_cmd(int c, char *v[]){ (void)c;(void)v; }
 static int echo_rx_ctl(uint8_t t, uint16_t i, const uint8_t *m, unsigned l){ (void)t;(void)i;(void)m;(void)l; return 0; }   /* the range test's handlers (echo_wire.inc.c), stubbed as the Radio Check's are */
 static void echo_cmd(int c, char *v[]){ (void)c;(void)v; }
+static void ctlb_bulk_cmd(int c, char *v[]){ (void)c;(void)v; }   /* `ctl bulk` (ctl_bulk.inc.c) */
 static void reset(void)
 { aesfh_rw_init(&g_ctlm_rw); g_ctlm_dup=0; g_call_rx_n=0; g_ctlm_rej_type=0; g_ctlm_rej_idx=0; g_ctlm_rej_ctr=0; g_ctlm_rej_hw=0; g_ctlm_ok=g_ctlm_reject=g_ctlm_noseed=g_ctlm_nospace=0; g_ctlm_rej_auth=g_ctlm_rej_replay=0; g_ctlm_rej_air=0; g_ctlm_rej_len=0;
   g_ctlm_last_type=0; g_notify=0; g_tx_calls=0; g_ctlm_rej_stale=0; g_rtc_stub=0;

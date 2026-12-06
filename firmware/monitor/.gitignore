@@ -2,3 +2,5 @@
 release/
 release.tmp/
 .ztext/
+.mlkemkat/
+.mlkemobj/

@@ -2252,6 +2252,76 @@ def _t39_bare_resolve(src):
     return out
 
 
+def _t39_delivery(bc, silent_set=None):
+    """RadioMon(...).cmd through benchctl._cmd_delivered, the client stubbed: [] when every case behaves. silent_set=
+    replaces benchctl._SILENT for the run (the fault injection hands in one that forgets)."""
+    import types
+    import mon_client
+    out, calls, script = [], [], []
+    class _Stub:
+        def __init__(self, port):
+            calls.append(port)
+        def cmd(self, command, **kw):
+            step = script.pop(0) if script else bc.SYNC_FAILED + " (the stub: a silent radio stays silent)"
+            if isinstance(step, Exception):
+                raise step
+            return step
+    class _Run:
+        def __init__(self): self.lines = []
+        def log(self, m): self.lines.append(m)
+    saved = (mon_client.Mon, bc.resolve, bc.REENUM_WAIT_S, bc.time, bc._ACTIVE_RUN[0], bc._SILENT)
+    run = _Run()
+    try:
+        bc._SILENT = silent_set if silent_set is not None else set()
+        mon_client.Mon = _Stub
+        bc.time = types.SimpleNamespace(sleep=lambda s_: None, time=saved[3].time)
+        bc._ACTIVE_RUN[0] = run
+        bc.resolve = lambda s_: "/dev/ttyT39"
+        wf = OSError("write failed: [Errno 5] Input/output error")
+        cases = [   # (name, script, REENUM_WAIT_S, want: a reply, or an exception type; Mon opens; a re-send logged)
+            ("a plain reply", ["ok"], 15.0, "ok", 1, False),
+            ("a write that failed, then delivered", [wf, "ok2"], 15.0, "ok2", 2, True),
+            ("no pong, then delivered", [bc.SYNC_FAILED + " (no pong)", "ok3"], 15.0, "ok3", 2, True),
+            ("a write that failed twice", [wf, OSError("write failed: again")], 15.0, OSError, 2, True),
+            ("another error (no second send: it may have arrived)", [OSError("read timeout")], 15.0, OSError, 1, False),
+            ("a write that failed, the port never back", [wf], 0.0, bc.BenchError, 1, False),
+            ("no pong, the port never back (the reply stands)", [bc.SYNC_FAILED + " (x)"], 0.0, bc.SYNC_FAILED + " (x)", 1, False),
+        ]
+        for name, sc, wait, want, opens, logged in cases:
+            bc._SILENT.clear()
+            del calls[:]; script[:] = list(sc); run.lines[:] = []
+            bc.REENUM_WAIT_S = wait
+            if wait == 0.0:
+                bc.resolve = lambda s_, _n=[0]: (_n.__setitem__(0, _n[0] + 1) or "/dev/ttyT39") if _n[0] == 0 else None
+            else:
+                bc.resolve = lambda s_: "/dev/ttyT39"
+            try:
+                got = bc.RadioMon("t39").cmd("id", read_secs=1)
+            except Exception as e:
+                got = e
+            ok = isinstance(got, want) if isinstance(want, type) else got == want
+            if not ok:
+                out.append("T39 delivery: %s -> %r, want %r" % (name, got, want))
+            if len(calls) != opens:
+                out.append("T39 delivery: %s -> %d send(s), want %d" % (name, len(calls), opens))
+            if logged != any("sent once more" in l for l in run.lines):
+                out.append("T39 delivery: %s -> re-send %slogged" % (name, "not " if logged else ""))
+        # a radio that stays silent is not dropping: its re-send also unanswered, it gets ONE send per command until it
+        # answers again (a dead console mid-run doubled every teardown command, 2026-12-05 13:34Z)
+        bc._SILENT.clear(); bc.REENUM_WAIT_S = 15.0; bc.resolve = lambda s_: "/dev/ttyT39"
+        sends = []
+        for sc in ([bc.SYNC_FAILED, bc.SYNC_FAILED], [bc.SYNC_FAILED], ["ok"], [bc.SYNC_FAILED, "ok4"]):
+            del calls[:]; script[:] = list(sc)
+            last = bc.RadioMon("t39").cmd("id", read_secs=1)
+            sends.append(len(calls))
+        if sends != [2, 1, 1, 2] or last != "ok4":
+            out.append("T39 delivery: a silent radio -> sends %s (want [2, 1, 1, 2]: re-sent, then once while silent, then "
+                       "once when it answers, then re-sent again), last reply %r" % (sends, last))
+    finally:
+        mon_client.Mon, bc.resolve, bc.REENUM_WAIT_S, bc.time, bc._ACTIVE_RUN[0], bc._SILENT = saved
+    return out
+
+
 def t39_port_wait(bc):
     """A console client is built on benchctl.port_wait — resolve, the bounded re-enumeration wait mon() uses, and a
     BenchError — never on a bare resolve() that hands the client None (2026-12-02 21:40Z: con's keying preparation
@@ -2264,30 +2334,61 @@ def t39_port_wait(bc):
     for f in files:
         for ln in _t39_bare_resolve(open(f, errors="replace").read()):
             out.append("T39 %s:%d builds a console client on a bare resolve() — use B.port_wait()" % (os.path.basename(f), ln))
-    con_src = open(os.path.join(here, "con.py"), errors="replace").read()
-    if "Mon(B.port_wait(" not in con_src:
-        out.append("T39 SELFTEST BROKEN: the mutant anchor (con.py's Mon(B.port_wait( ) is absent")
-    elif not _t39_bare_resolve(con_src.replace("Mon(B.port_wait(", "Mon(B.resolve(", 1)):
-        out.append("T39 the bare-resolve scan MISSED a mutant (con.py back on Mon(B.resolve( )")
-    # preflight opens a client per check: each must re-resolve (port_wait), or a radio re-enumerating mid-preflight fails
-    # every later check on its old node (2026-12-02 22:11Z: "could not open port /dev/ttyACM1", the qualify refused)
+    anchor_f = os.path.join(here, "ctlqual.py")        # a recipe that still holds its own Mon for a timed exchange
+    a_src = open(anchor_f, errors="replace").read()
+    if "Mon(B.port_wait(" not in a_src:
+        out.append("T39 SELFTEST BROKEN: the mutant anchor (ctlqual.py's Mon(B.port_wait( ) is absent")
+    elif not _t39_bare_resolve(a_src.replace("Mon(B.port_wait(", "Mon(B.resolve(", 1)):
+        out.append("T39 the bare-resolve scan MISSED a mutant (ctlqual.py back on Mon(B.resolve( )")
+    # THE PREFLIGHT AND THE TEARDOWN'S KNOB READ-BACK TALK THROUGH RadioMon: each command re-finds the port, and one that
+    # never reached the radio is sent once more (benchctl._cmd_delivered). A bare Mon there turns a 1-2 s hub drop into a
+    # refused run ("no answer") or an unsafe teardown (2026-12-05: a bench member, "disabled by hub (EMI?)" — operator: "that
+    # radio should still respond"). Checked: no Mon( call inside preflight(), and every knob_check( is handed a RadioMon.
     import ast
-    def _pf_stored(src):
-        for fn in ast.parse(src).body:
+    def _bare_mon(src):
+        """[line, ...]: a Mon( call inside preflight(), or a knob_check( whose connection is not a RadioMon(...)."""
+        t = ast.parse(src)
+        bad, seen_pf = [], False
+        for fn in t.body:
             if isinstance(fn, ast.FunctionDef) and fn.name == "preflight":
-                return [n.lineno for n in ast.walk(fn) if isinstance(n, ast.Call) and getattr(n.func, "id", None) == "Mon"
-                        and not (n.args and isinstance(n.args[0], ast.Call) and getattr(n.args[0].func, "id", None) == "port_wait")]
-        return None
+                seen_pf = True
+                bad += [n.lineno for n in ast.walk(fn) if isinstance(n, ast.Call) and getattr(n.func, "id", None) == "Mon"]
+        for n in ast.walk(t):
+            if isinstance(n, ast.Call) and getattr(n.func, "id", None) == "knob_check" and n.args:
+                a = n.args[0]
+                if not (isinstance(a, ast.Call) and getattr(a.func, "id", None) == "RadioMon"):
+                    bad.append(n.lineno)
+        return bad if seen_pf else None
     bsrc = open(inspect.getsourcefile(bc), errors="replace").read()
-    pf = _pf_stored(bsrc)
+    pf = _bare_mon(bsrc)
     if pf is None:
         out.append("T39 SELFTEST BROKEN: benchctl has no preflight()")
     elif pf:
-        out.append("T39 preflight opens a console client on a stored port at line(s) %s — use Mon(port_wait(sid))" % pf)
-    if "Mon(port_wait(sid))" not in bsrc:
-        out.append("T39 SELFTEST BROKEN: the preflight mutant anchor Mon(port_wait(sid)) is absent")
-    elif not _pf_stored(bsrc.replace("Mon(port_wait(sid))", "Mon(port)", 1)):
-        out.append("T39 the preflight scan MISSED a mutant (a check back on Mon(port))")
+        out.append("T39 a preflight check or a knob read-back talks through a bare Mon at line(s) %s — use RadioMon(sid)" % pf)
+    for anchor, mutant, what in (("RadioMon(sid)", "Mon(port_wait(sid))", "a preflight check back on Mon(port_wait(sid))"),
+                                 ("knob_check(RadioMon(_sid)", "knob_check(Mon(_port)", "the teardown's knob read-back back on Mon(_port)")):
+        if anchor not in bsrc:
+            out.append("T39 SELFTEST BROKEN: the mutant anchor %s is absent" % anchor)
+        elif not _bare_mon(bsrc.replace(anchor, mutant, 1)):
+            out.append("T39 the RadioMon scan MISSED a mutant (%s)" % what)
+    out += _t39_delivery(bc)
+    # FAULT INJECTION: the delivery check must FAIL against a _cmd_delivered that sends once and gives up (the old path)
+    real = bc._cmd_delivered
+    try:
+        def _once(serial, port, command, **kw):
+            from mon_client import Mon
+            return Mon(port).cmd(command, **kw)
+        bc._cmd_delivered = _once
+        if not _t39_delivery(bc):
+            out.append("T39 the delivery check MISSED a mutant (_cmd_delivered without its one re-send)")
+    finally:
+        bc._cmd_delivered = real
+    # FAULT INJECTION: a _SILENT that never remembers (every command re-sent to a dead console) must FAIL it too
+    class _Forgets(set):
+        def add(self, x):
+            pass
+    if not _t39_delivery(bc, silent_set=_Forgets()):
+        out.append("T39 the delivery check MISSED a mutant (a silent radio re-sent on every command)")
     saved = (bc.resolve, bc.REENUM_WAIT_S)
     try:
         seq = [None, "/dev/ttyT39"]

@@ -25,7 +25,7 @@ import os, sys; sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.normpath(os.path.join(HERE, ".."))
 MK = fwsrc.path("Makefile")
-TIMEOUT = 180
+TIMEOUT = 900       # per proof; generous because they now run 8 at a time beside make -j's other gates
 
 # Note: DISPATCH, NOT MENTION. `"--selftest" in src` is a CONTAINMENT test: a gate that carries the string only inside a
 # comment ("self-test hook: --selftest proves...") would count as proven, and running it with an argument it ignores
@@ -37,6 +37,9 @@ def wired_targets():
     mk = open(MK, encoding="utf-8").read()
     m = re.search(r"^monitor\.elf:.*?\|(.*)$", mk, re.M)
     names = set(m.group(1).split()) if m else set()
+    if "$(GATES)" in names:                      # the list lives in GATES := ... since #133 (hotpath-update links without it)
+        g = re.search(r"^GATES\s*:=\s*(.*)$", mk, re.M)
+        names = (names - {"$(GATES)"}) | (set(g.group(1).split()) if g else set())
     bodies = {}
     for mm in re.finditer(r"^([a-zA-Z0-9_]+):\n((?:\t.*\n)+)", mk, re.M):
         bodies[mm.group(1)] = mm.group(2)
@@ -51,7 +54,7 @@ def selftests_only():
     THIS FIXES THE CAUSE: a gate's proof that NOTHING RUNS rots while the gate prints PASS on every build (an injection
     anchor dead since a reformat, a selftest reporting MISSED, a gate blind to 20 slots after a refactor). `make` runs
     the gates; this runs their proofs. A proof nobody runs is not a proof; it is a comment that looks like one."""
-    fails, ran = [], 0
+    fails, todo = [], []
     for g in sorted(f for f in os.listdir(HERE) if f.startswith("check_") and f.endswith(".py")):
         if not HAS_SELFTEST.search(open(os.path.join(HERE, g), encoding="utf-8").read()):
             # a gate with no proof is not SKIPPED SILENTLY (it would pass this audit by having nothing to run): it
@@ -59,14 +62,24 @@ def selftests_only():
             if g not in NO_SELFTEST:
                 fails.append((g, "has no --selftest and is not in audit_gates.NO_SELFTEST (add a proof, or a reason)"))
             continue
-        ran += 1
+        todo.append(g)
+
+    def one(g):
         try:
             r = subprocess.run([sys.executable, g, "--selftest"], cwd=HERE,
                                capture_output=True, timeout=TIMEOUT)
             if r.returncode != 0:
-                fails.append((g, (r.stdout + r.stderr).decode("utf-8", "replace")[-400:]))
+                return (g, (r.stdout + r.stderr).decode("utf-8", "replace")[-400:])
         except subprocess.TimeoutExpired:
-            fails.append((g, "TIMED OUT after %ds" % TIMEOUT))
+            return (g, "TIMED OUT after %ds" % TIMEOUT)
+        return None
+    # ALL CORES (#133, measured 2026-12-04): one at a time these 94 proofs took 20.7 min of a 43-min build, 8 at a time
+    # 4.9 min. Each is its own process on its own scratch copy, so they are independent; results are reported in name
+    # order whatever finishes first, so the output does not depend on the schedule.
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=os.cpu_count() or 2) as ex:
+        fails += [f for f in ex.map(one, todo) if f]
+    ran = len(todo)
     for g, out in fails:
         print("FAIL: %s --selftest does not pass:" % g)
         for ln in out.strip().splitlines()[-6:]:

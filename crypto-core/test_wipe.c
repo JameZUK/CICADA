@@ -18,6 +18,7 @@
 #include "curve25519.h"
 #include "aes256.h"
 #include "control.h"
+#include "pqpair.h"
 
 static const uint8_t IKM[22] = { 0x0b,0x0b,0x0b,0x0b,0x0b,0x0b,0x0b,0x0b,0x0b,0x0b,0x0b,
                                  0x0b,0x0b,0x0b,0x0b,0x0b,0x0b,0x0b,0x0b,0x0b,0x0b,0x0b };
@@ -47,6 +48,10 @@ __attribute__((noinline)) static void run_ctrl_build(void)
 __attribute__((noinline)) static void run_ctrl_open(void)
 { uint8_t t, n; uint16_t ix; uint32_t ct, hw = 99999u;                 /* a replay: the open refuses after the CMAC */
   g_copen = aesfh_ctrl_open(g_cmsg, g_cmlen, g_croot, &t, &ix, &ct, g_cpl, &n, &hw); }
+/* the hybrid pairing root (#129): its stacked ikm = k_spake | ss_kem */
+static uint8_t g_pq_ss[32], g_pq_k[32], g_pq_t[32], g_pq_root[32];
+__attribute__((noinline)) static void run_pqpair(void)
+{ aesfh_pair_root_v4(g_pq_root, g_pq_t, g_pq_t, g_pq_t, g_pq_t, g_pq_k, g_pq_ss); }
 __attribute__((noinline)) static void snap(void)
 {
     volatile uint8_t probe[8192];                       /* the dead stack the call above just used */
@@ -135,6 +140,12 @@ int main(void)
       printf("control build: %s; control open (replay-refused): %s\n", lb ? "subkey FOUND in dead stack (or no message)" : "clean",
              lo ? "subkey FOUND in dead stack (or not refused)" : "clean");
       leak |= lb | lo; }
+    /* the hybrid pairing root: the ML-KEM secret it copied into its ikm must not survive the call */
+    { for (int i = 0; i < 32; i++) { g_pq_ss[i] = (uint8_t)(0x9D ^ (i * 7)); g_pq_k[i] = (uint8_t)(0x33 + i); g_pq_t[i] = (uint8_t)i; }
+      run_pqpair(); snap();
+      int lk = find(g_pq_ss, 16);
+      printf("hybrid pairing root: its stacked ML-KEM secret in dead stack: %s\n", lk ? "FOUND (ikm not wiped)" : "absent");
+      leak |= lk; }
     printf("%s\n", leak ? "SELFTEST FAILED" : "kdf wipe: no PRK residue");
     return leak;
 }

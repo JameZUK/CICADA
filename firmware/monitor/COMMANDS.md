@@ -91,13 +91,12 @@ comment on their declaration.
   chan burst off|1|2|3|6  Burst FH: encrypted calls hop every N bursts
                        (knob steps CW/CCW; the selection persists: settled, or at `cfg save`)
   voice keyup [nonce]|kcv <slot> [iv0] [sender]|rng [n]|health [n]|enc on|off  voice session + encryption (kcv: voice key check value)
-  pair pw a|b <phrase>|fin <hex>  establish the shared root seed (SPAKE2)
-  pair confirm|reject   answer the SAS: confirm saves the new key + plan, reject restores the old
   pair auto|join <code>|cancel  over-the-air pairing (KEYS THE PA; takes the radio over, then gives it back)
   pair invite          the net's master brings another radio into its net (KEYS THE PA; `plan net` = members)
   pair chan [kHz]       the pairing channel (DECIMAL, default 440000; the same on both)
   ctl [send <paylen>]  control messages over DMR data; send KEYS THE PA
   ctl ping [show]      Radio Check (paired radios answer); KEYS THE PA
+  ctl bulk [rx [len]|tx [len] [level|p5..p8]|off]  bulk-transport loss test; tx KEYS THE PA
   ctl echo [go|replay [idx]|replies on|off|default]  range test: paired radios play your last over back; go/replay KEY THE PA
   cfg save|wipe|show      settings on the NAND store (seed sealed)
   cfg idx [<n>]           the net index; <n> (decimal) grants one, unique per radio
@@ -173,7 +172,7 @@ comment on their declaration.
 - **voice_cmds** — `voice`
 - **voice_paths** — `sq`
 
-## Knobs (95, all documented)
+## Knobs (94, all documented)
 
 | knob | purpose |
 |---|---|
@@ -216,7 +215,6 @@ comment on their declaration.
 | `g_km_on` | the driver, not the diagnostic; `keys off` disables |
 | `g_micbias_hold` | P1/R51=0 and HOLDS it (re-applied in the idle loop) so an SCT re-apply cannot win, for a clean bench A/B. */ |
 | `g_micgate_ovr` | bench `mic gate <hex>`: codec P0/R87 over the setting (0 = off), RAM; MICGATE_NOOVR = none |
-| `g_pake_role` | static int parse_hexbuf(const char *h, uint8_t *out, int max); /* defined below */ |
 | `g_pll_probe` | sequence, so leaving them on would add ~20 ms to every key. `rf pllprobe 1`. */ |
 | `g_pllwd` | PLL-unlock watchdog enabled |
 | `g_pllwd_txcal` | watchdog (100 ms, pll_watchdog_tx_tick) re-keys again — stock's own repeat cadence. */ |

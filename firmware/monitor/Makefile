@@ -1,5 +1,9 @@
 # D868/D878 interactive hardware monitor -> monitor.bin, flashed at 0x08004000 (SWD).
 # Reuses the proven startup/clock/linker from ../blink (single source of truth).
+# EVERY CORE, OUTPUT GROUPED PER TARGET (#133, measured 2026-12-04): the ~175 gates in front of the image are
+# independent, and one at a time they took 43 min on an 8-core host. `make -j1` still runs them serially (to debug one
+# gate's output in order); a parallel-safety audit found no two gates sharing a scratch path.
+MAKEFLAGS += -j$(shell nproc 2>/dev/null || echo 2) --output-sync=target
 CROSS  ?= arm-none-eabi-
 CC      = $(CROSS)gcc
 OBJCOPY = $(CROSS)objcopy
@@ -133,12 +137,23 @@ CRYPTO_SRC = $(CRYPTO)/sha256.c $(CRYPTO)/aes256.c $(CRYPTO)/kdf.c $(CRYPTO)/der
              $(CRYPTO)/sha512.c $(CRYPTO)/ed25519.c $(CRYPTO)/spake2.c \
              $(CRYPTO)/control.c $(CRYPTO)/replay_window.c $(CRYPTO)/kex.c $(CRYPTO)/curve25519.c $(CRYPTO)/registry.c \
              $(CRYPTO)/golay24.c $(CRYPTO)/mi.c $(CRYPTO)/voice_session.c $(CRYPTO)/iv_lease.c \
-             $(CRYPTO)/ambe_fec.c   # AESFH in-band session channel + voice TX/RX + AMBE channel coding
+             $(CRYPTO)/ambe_fec.c $(CRYPTO)/pqpair.c   # AESFH in-band session channel + voice TX/RX + AMBE channel coding + the hybrid pairing's root
 # usb_cdc BEFORE main.c: puts the USB CDC code LOW in .text (before main.o's amalgamated .text).
 # Note: the ORIGINAL reason is obsolete — it was "out of the staging-overlap tail @0x08040000",
 # but dfu staging moved to the upper bank @0x08080000 and no longer overlaps the app at
 # all. Kept deliberately (same rationale as .text.dfu_crit in the linker script): the ordering is free,
 # and it is only retired once a full `dfu recv`+`go` is confirmed without it.
+# ML-KEM-1024 (#129), linked into the image for the hybrid pairing: the vendored pqm4 sources and crypto-core's wrapper
+# (mlkem1024.c), compiled with the vendored flags (every global renamed into aesfh_mlkem_ by mlkem_port/ns.h, which must
+# not reach main.c) into objects of their own, through the warning filter the mlkemkat gate proves. mlkemkat runs the
+# NIST ACVP vectors on these same sources under these same CFLAGS.
+MLKEM_DIR   = $(CRYPTO)/mlkem
+MLKEM_SRC   = $(filter-out $(MLKEM_DIR)/kem.c,$(wildcard $(MLKEM_DIR)/*.c)) $(wildcard $(MLKEM_DIR)/*.S) $(CRYPTO)/mlkem1024.c
+MLKEM_FLAGS = -I$(CRYPTO)/mlkem_port -I$(MLKEM_DIR) -include $(CRYPTO)/mlkem_port/ns.h
+# the two known vendored warnings (matacc.h's deliberate redefinitions) pass; anything else is printed (and fails)
+MLKEM_WARNS = grep -E "warning:" | grep -v -E "mlkem/matacc\.h:[0-9]+:[0-9]+: warning: 'matacc_asm(_acc)?' redefined"
+MLKEM_OBJ_DIR = .mlkemobj
+MLKEM_OBJ   = $(patsubst $(CRYPTO)/%,$(MLKEM_OBJ_DIR)/%.o,$(MLKEM_SRC))
 SRC = $(BLINK)/startup_gd32f303.c $(BLINK)/system_gd32f303.c src/platform/usb_cdc.c main.c src/platform/st7735.c $(CRYPTO_SRC)
 # main.c is a single amalgamation unit that #includes every *.inc.c + local *.h — list them so a
 # change to any included fragment (src/platform/kernel.inc.c, src/radio/rf.inc.c, ...) correctly forces a rebuild.
@@ -184,10 +199,14 @@ src/radio/sct_blob.h: tools/gen_sct_blob.py $(wildcard $(STOCK))
 # invisible to `knobs`, and `knobs` is what enforces the standing bench rule "set EVERY relevant knob
 # in EVERY arm": a forgotten knob silently voids an arm. Order-only (|) so it gates the build without
 # making every object depend on the header's timestamp. Add a static, run `make knobs`, commit it.
-monitor.elf: $(SRC) $(INCDEPS) src/radio/sct_blob.h $(BLINK)/gd32f303_app.ld $(BLINK)/hot_path.ld Makefile .buildver ../../tools/ztext.py | toolchaincheck hostcmdcheck provmapcheck privrefcheck benchguardcheck knobscheck rfinitcheck ackcheck panelcheck notationcheck faultcheck controlcheck usbcheck bootordercheck tonecheck localtonecheck sctlatchcheck pllwdcheck helpretiredcheck vocodertonecheck tbstcheck gpiormwcheck panelthreadcheck termrxcheck bandplancheck fhreportcheck wiretypecheck fieldlencheck scttypecheck rawwritecheck txprecheck waitcheck capturecheck rxaudiocheck bandcheck routeordercheck armedcheck elapsedcheck gatefldcheck wdtrawcheck hplcheck dmrentrycheck enhsoundcheck txkeydowncheck rxpostsynccheck rxarmcheck keydowncheck pa7check noncecheck uiparitycheck ackbudgetcheck stampcheck mutantloopcheck fhtimingcheck painterlockcheck sqlevelcheck codecroutecheck usbspincheck macrocheck schedhost dtmfhost hopschedhost lcpi parse ambelayout frames modcal shadow wirehost knobconsumercheck recipecheck undefcheck cpsdisc evttool toolmanifestcheck cmdmanifestcheck identresetcheck danglingcheck gpshost rtcfinehost rtcwiringcheck unitwiringcheck slotgatecheck panelownercheck radioidcheck retiredcmdcheck callopencheck usbstringscheck recipearitycheck drainmaskcheck screenscheck recipeparsecheck recipecmdcheck gateselftests hopslotcheck bthost fhbandhost hopbandshost bindiffselftest cttypecheck tshost pairhost callhost callfsmhost menuhost settingshost menurenderhost uistatushost splashhost bootscreencheck callactioncheck encshadowcheck readmecheck rulescheck txpllcheck menusettercheck counterreadercheck flashmapcheck settingsstorehost bandplanhost planmenuhost radiocfghost mastershiphost bandplanwirehost bandplanwirecheck databurstcheck settingsapplyhost ctlbursthost ctlbursttxhost ctlburstrxhost ctlmsghost pairwirehost burstroutecheck ctlkeyerscheck xchhost pingtshost uptimeclockcheck tgatehost relaystashhost bfhtxclkhost bfhrvhost vberthost keyfunchost v3slothost beephost rxctxcheck rxunderruncheck cryptofwtests varianthost variantcheck analogstockcheck calhost bpwrxhost ctlseqhost literalcommentcheck nvstorehost nandwritecheck subaudiohost fonthost fontcheck aahost nidhost busybackoffhost nreghost
+GATES := toolchaincheck hostcmdcheck mlkemkat provmapcheck privrefcheck benchguardcheck knobscheck rfinitcheck ackcheck panelcheck notationcheck faultcheck controlcheck usbcheck bootordercheck tonecheck localtonecheck sctlatchcheck pllwdcheck helpretiredcheck vocodertonecheck tbstcheck gpiormwcheck panelthreadcheck termrxcheck bandplancheck fhreportcheck wiretypecheck fieldlencheck scttypecheck rawwritecheck txprecheck waitcheck capturecheck rxaudiocheck bandcheck routeordercheck armedcheck elapsedcheck gatefldcheck wdtrawcheck hplcheck dmrentrycheck enhsoundcheck txkeydowncheck rxpostsynccheck rxarmcheck keydowncheck pa7check noncecheck uiparitycheck ackbudgetcheck stampcheck mutantloopcheck fhtimingcheck painterlockcheck sqlevelcheck codecroutecheck usbspincheck macrocheck schedhost dtmfhost hopschedhost lcpi parse ambelayout frames modcal shadow wirehost knobconsumercheck recipecheck undefcheck cpsdisc evttool toolmanifestcheck cmdmanifestcheck identresetcheck danglingcheck gpshost rtcfinehost rtcwiringcheck unitwiringcheck slotgatecheck panelownercheck radioidcheck retiredcmdcheck callopencheck usbstringscheck recipearitycheck drainmaskcheck screenscheck recipeparsecheck recipecmdcheck gateselftests hopslotcheck bthost fhbandhost hopbandshost bindiffselftest cttypecheck tshost pairhost callhost callfsmhost menuhost settingshost menurenderhost uistatushost splashhost bootscreencheck callactioncheck encshadowcheck readmecheck rulescheck txpllcheck menusettercheck counterreadercheck flashmapcheck settingsstorehost bandplanhost planmenuhost radiocfghost mastershiphost bandplanwirehost bandplanwirecheck databurstcheck settingsapplyhost ctlbursthost ctlbursttxhost ctlburstrxhost ctlmsghost pairwirehost burstroutecheck ctlkeyerscheck xchhost pingtshost uptimeclockcheck tgatehost relaystashhost bfhtxclkhost bfhrvhost vberthost keyfunchost v3slothost beephost rxctxcheck rxunderruncheck cryptofwtests varianthost variantcheck analogstockcheck calhost bpwrxhost ctlseqhost literalcommentcheck nvstorehost nandwritecheck subaudiohost fonthost fontcheck aahost nidhost busybackoffhost nreghost
+$(MLKEM_OBJ_DIR)/%.o: $(CRYPTO)/% $(CRYPTO)/mlkem_port/ns.h $(CRYPTO)/mlkem1024.h Makefile
+	@mkdir -p $(dir $@) && $(CC) $(CFLAGS) $(MLKEM_FLAGS) -c $< -o $@ 2> $@.log || { cat $@.log; echo "ML-KEM object $@ FAILED"; exit 1; }
+	@w=$$(cat $@.log | $(MLKEM_WARNS) || true); [ -z "$$w" ] || { echo "$$w"; echo "ML-KEM object $@: a warning beyond the two known matacc.h redefinitions"; rm -f $@; exit 1; }
+monitor.elf: $(SRC) $(MLKEM_OBJ) $(INCDEPS) src/radio/sct_blob.h $(BLINK)/gd32f303_app.ld $(BLINK)/hot_path.ld Makefile .buildver ../../tools/ztext.py | $(GATES)
 	mkdir -p $(ZT_DIR) && $(CC) $(CFLAGS) $(EXTRA) $(FAULTFLAG) -DMON_ZTEXT -E main.c -o $(ZT_DIR)/main.i   # FAULTFLAG: names a fault build
 	$(ZTEXT) build $(ZT_DIR)/main.i $(ZT_DIR)/main.z.i --manifest $(ZT_DIR)/main.zt.json
-	$(CC) $(CFLAGS) $(EXTRA) $(FAULTFLAG) $(LDFLAGS) $(ZT_SRC) -o $@ -lgcc   # -lgcc: __aeabi_uldivmod (64-bit mod in hop)
+	$(CC) $(CFLAGS) $(EXTRA) $(FAULTFLAG) $(LDFLAGS) $(ZT_SRC) $(MLKEM_OBJ) -o $@ -lgcc   # -lgcc: __aeabi_uldivmod (64-bit mod in hop)
 
 # FLASH HEADROOM IS PRINTED ON EVERY BUILD. The app region is 476 KB (gd32f303_app.ld).
 # The linker DOES hard-error on overflow, so this cannot fail silently — but "how much is left"
@@ -259,7 +278,7 @@ toolchaincheck:
 # (~300 "cmp: command not found" a run): ztextcheck failed on two identical images, and the "mutant did not apply"
 # guards of 27 host tests never ran. Listed as command:package. Its proof: a planted missing command must be refused,
 # and the real list must pass. Beside toolchaincheck, first in monitor.elf's order-only list.
-HOST_CMDS ?= cmp:diffutils diff:diffutils python3:python git:git sha256sum:coreutils timeout:coreutils strings:binutils
+HOST_CMDS ?= cmp:diffutils diff:diffutils python3:python git:git sha256sum:coreutils timeout:coreutils strings:binutils qemu-arm:qemu-user openssl:openssl
 hostcmdcheck:
 	@miss=; for p in $(HOST_CMDS); do command -v "$${p%%:*}" >/dev/null 2>&1 || miss="$$miss $${p%%:*} (package $${p#*:})"; done; \
 	 [ -z "$$miss" ] || { echo "hostcmdcheck: missing host command(s):$$miss — the gates call them, and without them a check passes or fails without running (docs/developer/building.md)"; exit 1; }; \
@@ -314,7 +333,7 @@ release: monitor.bin
 	rm -rf release release.tmp monitor-release.elf monitor-release.map && mkdir -p release.tmp
 	$(CC) $(CFLAGS) -DCICADA_RELEASE $(EXTRA) $(FAULTFLAG) -DMON_ZTEXT -E main.c -o $(ZT_DIR)/main-release.i   # = monitor.elf's lines + the flag
 	$(ZTEXT) build $(ZT_DIR)/main-release.i $(ZT_DIR)/main-release.z.i --manifest $(ZT_DIR)/main-release.zt.json --like $(ZT_DIR)/main.zt.json
-	$(CC) $(CFLAGS) -DCICADA_RELEASE $(EXTRA) $(FAULTFLAG) $(RELEASE_LDFLAGS) $(patsubst main.c,$(ZT_DIR)/main-release.z.i,$(SRC)) -o $(RELEASE_ELF) -lgcc
+	$(CC) $(CFLAGS) -DCICADA_RELEASE $(EXTRA) $(FAULTFLAG) $(RELEASE_LDFLAGS) $(patsubst main.c,$(ZT_DIR)/main-release.z.i,$(SRC)) $(MLKEM_OBJ) -o $(RELEASE_ELF) -lgcc   # + ML-KEM's objects, as monitor.elf links them
 	$(OBJCOPY) -O binary $(RELEASE_ELF) release.tmp/monitor.bin
 	@elf=$(RELEASE_ELF); $(NOVFP_SH)
 	@python3 ../../tools/txrx_census.py $(RELEASE_ELF)
@@ -412,8 +431,8 @@ ztextcheck: monitor.elf
 	@[ "$$(grep -c 'LENGTH = [0-9]*K + 64K' $(ZT_ID_LD))" = 1 ] && ! grep -q '^ASSERT(.*LENGTH(FLASH)' $(ZT_ID_LD) \
 	 || { echo "ztextcheck BROKEN: the identity link script was not made (the app script's FLASH line or its two length asserts moved)"; exit 1; }
 	@$(CC) $(CFLAGS) $(EXTRA) $(FAULTFLAG) -E main.c -o $(ZT_DIR)/ident.i \
-	 && $(CC) $(CFLAGS) $(EXTRA) $(FAULTFLAG) $(ZT_ID_LDFLAGS) $(SRC) -o $(ZT_DIR)/ident-c.elf -lgcc > $(ZT_DIR)/ident.log 2>&1 \
-	 && $(CC) $(CFLAGS) $(EXTRA) $(FAULTFLAG) $(ZT_ID_LDFLAGS) $(patsubst main.c,$(ZT_DIR)/ident.i,$(SRC)) -o $(ZT_DIR)/ident-i.elf -lgcc >> $(ZT_DIR)/ident.log 2>&1 \
+	 && $(CC) $(CFLAGS) $(EXTRA) $(FAULTFLAG) $(ZT_ID_LDFLAGS) $(SRC) $(MLKEM_OBJ) -o $(ZT_DIR)/ident-c.elf -lgcc > $(ZT_DIR)/ident.log 2>&1 \
+	 && $(CC) $(CFLAGS) $(EXTRA) $(FAULTFLAG) $(ZT_ID_LDFLAGS) $(patsubst main.c,$(ZT_DIR)/ident.i,$(SRC)) $(MLKEM_OBJ) -o $(ZT_DIR)/ident-i.elf -lgcc >> $(ZT_DIR)/ident.log 2>&1 \
 	 || { tail -20 $(ZT_DIR)/ident.log; echo "ztextcheck FAILED: the identity build does not compile"; exit 1; }
 	@$(OBJCOPY) -O binary $(ZT_DIR)/ident-c.elf $(ZT_DIR)/ident-c.bin && $(OBJCOPY) -O binary $(ZT_DIR)/ident-i.elf $(ZT_DIR)/ident-i.bin
 	@cmp -s $(ZT_DIR)/ident-c.bin $(ZT_DIR)/ident-i.bin || { echo "ztextcheck FAILED: main.c compiled through its preprocessed text is a different image — the rewrite would not be the only change"; exit 1; }
@@ -436,7 +455,10 @@ hotflashcheck: monitor.elf
 	@python3 ../../tools/check_hot_flash.py monitor.elf
 # regenerate the real-time pin list from the built image's call-graph closure (check_hot_flash.py ROOTS /
 # EXCLUDE / CUT decide what is real-time); then relink and commit firmware/blink/hot_path.ld with the change.
-hotpath-update: monitor.elf
+# hotpath-update reads only the linked image, so it links one WITHOUT the gates (GATES=): it used to wait ~40 min of
+# gates for a 2-min link (#133). The gates still run in front of the next `make` (they are phony order-only prerequisites).
+hotpath-update:
+	@$(MAKE) --no-print-directory monitor.elf GATES=
 	@python3 ../../tools/check_hot_flash.py monitor.elf --update
 # The test is one shell command on the ELF named by $$elf, so the bench image (`novfp`) and the release image (`make
 # release`) run the same one.
@@ -577,6 +599,9 @@ gateselftests: compilecheck
 	@python3 ../../tools/check_ramfunc_calls.py --selftest
 	@python3 ../../tools/check_retired_cmds.py --selftest
 	@python3 ../../tools/ztext.py --selftest >/dev/null || { echo "ztext --selftest FAILED (the console-text compressor: tokens, rewrite invariance, codec)"; exit 1; }
+	@# ML-KEM-1024 (#129): the ACVP vector selector, and the OpenSSL cross-check (a wrong secret must be reported FAIL)
+	@python3 ../../tools/gen_mlkem_kat.py --selftest >/dev/null || { echo "gen_mlkem_kat --selftest FAILED (ACVP vector selection)"; exit 1; }
+	@python3 ../../tools/mlkem_xcheck.py --selftest >/dev/null || { echo "mlkem_xcheck --selftest FAILED (a wrong ML-KEM secret passed the OpenSSL cross-check)"; exit 1; }
 	@python3 ../../tools/check_nand_write.py --selftest
 	@python3 ../tools/mon_client.py --selftest >/dev/null || { echo "mon_client --selftest FAILED (reply framing)"; exit 1; }
 	@# the NAND backup / arm / verify + font-load protocol (nandlib: CRC, chunk parser, image loader, arm control, fonts on
@@ -1376,7 +1401,7 @@ nreghost:
 
 radiocfghost:
 	@gcc -O2 $(HOSTW) -Wno-unused-function -std=c11 -I$(CRYPTO) tests/radiocfghost.c $(CRYPTO)/sha256.c -o /tmp/mon_radiocfghost && /tmp/mon_radiocfghost > /dev/null
-	@for m in RC_FAULT_OVERWRITE_UNREADABLE; do \
+	@for m in RC_FAULT_OVERWRITE_UNREADABLE RC_FAULT_PREHYBRID_LOADED RC_FAULT_PREHYBRID_STILL_SEALED; do \
 	  gcc -O2 -w -std=c11 -D$$m -I$(CRYPTO) tests/radiocfghost.c $(CRYPTO)/sha256.c -o /tmp/mon_radiocfghost_mut || { echo "  FAULT-INJECT BROKEN: $$m does not compile"; exit 1; }; \
 	  if /tmp/mon_radiocfghost_mut > /dev/null 2>&1; then echo "  FAULT-INJECT FAILED: $$m passed radiocfghost"; exit 1; fi; done
 
@@ -1468,11 +1493,17 @@ settingsapplyhost:
 	  gcc -O2 -w -std=c11 -I. -D$$m tests/settingsapplyhost.c -o /tmp/mon_settingsapplyhost_mut || { echo "  FAULT-INJECT BROKEN: $$m does not COMPILE"; exit 1; }; \
 	  if /tmp/mon_settingsapplyhost_mut > /dev/null 2>&1; then echo "  FAULT-INJECT FAILED: $$m passed settingsapplyhost"; exit 1; fi; done
 
+# R-C3 (#129): the bulk router keeps a block whose CRC fails / a CRC that ignores the segment (a header-less block lands
+# in the wrong segment) / an armed router that does not try a block outside a train (a lost first header loses a segment)
+CTLB_MUTS = CTLB_FAULT_MISS_COUNTS_SEEN CTLB_FAULT_BULK_NO_CRC CTLB_FAULT_BULK_CRC_NO_SEG CTLB_FAULT_BULK_NO_LONE CTLB_FAULT_BULK_NO_INFLIGHT
 ctlbursthost:
 	@gcc -O2 $(HOSTW) -std=c11 tests/ctlbursthost.c -o /tmp/mon_ctlbursthost && /tmp/mon_ctlbursthost > /dev/null
+	@for d in $(CTLB_MUTS); do gcc -O2 -w -std=c11 -D$$d tests/ctlbursthost.c -o /tmp/mon_ctlbursthost_mut \
+	    || { echo "  FAULT-INJECT BROKEN: -D$$d does not COMPILE"; exit 1; }; \
+	  if /tmp/mon_ctlbursthost_mut > /dev/null 2>&1; then echo "  FAULT-INJECT FAILED: -D$$d passed ctlbursthost"; exit 1; fi; done
 
 # R-C3: during a pairing the ARQ and its ACKs ride the pairing ladder (never a level) — each mutant must FAIL ctlbursttxhost
-CTLBTX_MUTS = CTLB_FAULT_HOLD_OUTLIVES_TRANS CTLB_FAULT_KEYS_OVER_PTT CTLB_FAULT_KEYS_OVER_DATA CTLB_FAULT_HIST_NO_TYPE CTLB_FAULT_BRACKET_KEYS_IN_ANALOG CTLB_FAULT_MODE_UNDER_LOCK CTLB_FAULT_KEYS_IN_ANALOG CTLB_FAULT_FIRST_FAIL_REFUSES CTLB_FAULT_GIVEUP_PROMOTES CTLB_FAULT_EXCL_GIVEUP_PROMOTES CTLB_FAULT_RESP_OVERWRITE CTLB_FAULT_KEYS_OVER_RX_CALL CTLB_FAULT_DUE_FROM_SERVICE CTLB_FAULT_DUE_BASELINE_STALE CTLB_FAULT_DUE_NEVER_EXPIRES CTLB_FAULT_ARQ_NO_CAP CTLB_FAULT_PAIR_ACK_CLIMBS CTLB_FAULT_PAIR_FROM_ZERO PWR_FAULT_PAIR_TRY_RUNG_ONLY CTLB_FAULT_PAIR_ARQ_LEVEL PWR_FAULT_VLOW_DERIVED
+CTLBTX_MUTS = CTLB_FAULT_KEYS_OVER_BURSTS CTLB_FAULT_BULK_UNSTAMPED CTLB_FAULT_HOLD_OUTLIVES_TRANS CTLB_FAULT_KEYS_OVER_PTT CTLB_FAULT_KEYS_OVER_DATA CTLB_FAULT_HIST_NO_TYPE CTLB_FAULT_BRACKET_KEYS_IN_ANALOG CTLB_FAULT_MODE_UNDER_LOCK CTLB_FAULT_KEYS_IN_ANALOG CTLB_FAULT_FIRST_FAIL_REFUSES CTLB_FAULT_GIVEUP_PROMOTES CTLB_FAULT_EXCL_GIVEUP_PROMOTES CTLB_FAULT_RESP_OVERWRITE CTLB_FAULT_KEYS_OVER_RX_CALL CTLB_FAULT_DUE_FROM_SERVICE CTLB_FAULT_DUE_BASELINE_STALE CTLB_FAULT_DUE_NEVER_EXPIRES CTLB_FAULT_ARQ_NO_CAP CTLB_FAULT_PAIR_ACK_CLIMBS CTLB_FAULT_PAIR_FROM_ZERO PWR_FAULT_PAIR_TRY_RUNG_ONLY CTLB_FAULT_PAIR_ARQ_LEVEL PWR_FAULT_VLOW_DERIVED
 ctlbursttxhost:
 	@gcc -O2 $(HOSTW) -std=c11 tests/ctlbursttxhost.c -o /tmp/mon_ctlbursttxhost && /tmp/mon_ctlbursttxhost > /dev/null
 	@for d in $(CTLBTX_MUTS); do gcc -O2 -w -std=c11 -D$$d tests/ctlbursttxhost.c -o /tmp/mon_ctlbursttxhost_mut \
@@ -1515,7 +1546,7 @@ ctlseqhost:
 	  if /tmp/mon_ctlseqhost_mut > /dev/null 2>&1; then echo "  FAULT-INJECT FAILED: -D$$d passed ctlseqhost"; exit 1; fi; done
 
 # R-C3: accepting any proof, or saving before the plan is delivered, must FAIL pairwirehost
-PAIRW_MUTS = PAIRW_FAULT_ARMS_OUTSIDE_DMR PAIR_FAULT_KC_NO_FLAGS PAIR_FAULT_TAG_ANY PAIR_FAULT_COMMIT_EARLY PAIR_FAULT_NOPLAN_NO_QUIET PAIRW_FAULT_PARK_RESAVE PAIR_FAULT_NO_HO_ABORT PAIRW_FAULT_RUNG_RESTARTS PAIRW_FAULT_CONFIRM_RESTARTS PAIRW_FAULT_ANSWER_KEEPS_CLIMBING PAIRW_FAULT_LINGER_NOT_LOW PAIR_FAULT_REFUSAL_IGNORED PAIRW_FAULT_REFUSAL_OUTLIVES PAIR_FAULT_RESTORE_KEYED PAIR_FAULT_RESTORE_NO_BANDMAP PAIRW_FAULT_MANUAL_UNCANCELLABLE PAIRW_FAULT_CANCEL_KEEPS_PENDING PAIR_FAULT_ARM_NO_BANDMAP PAIRW_FAULT_WIZ_SURVIVES_MODE PAIRW_FAULT_UNDECIDED_SILENT PAIRW_FAULT_UNDECIDED_SILENT_JOIN PAIRW_FAULT_MODE_UNDOES_DECIDED PAIRW_FAULT_OFFER_WAITS_QUIET PAIR_FAULT_PARK_RETUNES_OFF_DMR PAIRW_FAULT_REFUSE_ENDS_LINGER PAIRW_FAULT_LINGER_OFF_DMR PAIRW_FAULT_HO_FAIL_AS_MODE PAIRW_FAULT_NOCLOCK_AS_PLAN PAIRW_FAULT_MODE_CHANGE_ALLOWED PAIRW_FAULT_RETUNE_ALLOWED \
+PAIRW_MUTS = PAIRW_FAULT_ARMS_OUTSIDE_DMR PAIR_FAULT_KC_NO_FLAGS PAIR_FAULT_TAG_ANY PAIR_FAULT_COMMIT_EARLY PAIR_FAULT_NOPLAN_NO_QUIET PAIRW_FAULT_PARK_RESAVE PAIR_FAULT_NO_HO_ABORT PAIRW_FAULT_RUNG_RESTARTS PAIRW_FAULT_CONFIRM_RESTARTS PAIRW_FAULT_ANSWER_KEEPS_CLIMBING PAIRW_FAULT_LINGER_NOT_LOW PAIR_FAULT_REFUSAL_IGNORED PAIRW_FAULT_REFUSAL_OUTLIVES PAIR_FAULT_RESTORE_KEYED PAIR_FAULT_RESTORE_NO_BANDMAP PAIR_FAULT_ARM_NO_BANDMAP PAIRW_FAULT_WIZ_SURVIVES_MODE PAIRW_FAULT_UNDECIDED_SILENT PAIRW_FAULT_UNDECIDED_SILENT_JOIN PAIRW_FAULT_MODE_UNDOES_DECIDED PAIRW_FAULT_OFFER_WAITS_QUIET PAIR_FAULT_PARK_RETUNES_OFF_DMR PAIRW_FAULT_REFUSE_ENDS_LINGER PAIRW_FAULT_LINGER_OFF_DMR PAIRW_FAULT_HO_FAIL_AS_MODE PAIRW_FAULT_NOCLOCK_AS_PLAN PAIRW_FAULT_MODE_CHANGE_ALLOWED PAIRW_FAULT_RETUNE_ALLOWED \
   PAIR_FAULT_TAKE_KEEPS_CC PAIR_FAULT_TAKE_KEEPS_TS PAIR_FAULT_GIVEBACK_KEEPS_TAKE PAIR_FAULT_GIVEBACK_STAYS_DMR PAIR_FAULT_TAKE_NO_REARM \
   PAIR_FAULT_PARK_NO_GIVEBACK PAIR_FAULT_SWITCH_NEVER_FAILS PAIR_FAULT_CANCEL_MISSES_SWITCH PAIR_FAULT_CHAN_ANY_BAND
 # the take-over (Cc 1 / Slot 1, the receive follows it, the give-back on every exit, the FM->DMR start and its
@@ -1525,7 +1556,11 @@ PAIRW_MUTS = PAIRW_FAULT_ARMS_OUTSIDE_DMR PAIR_FAULT_KC_NO_FLAGS PAIR_FAULT_TAG_
 # role's index, the inviter "proved" by a message under the joiner's previous key — each must FAIL pairwirehost.
 PAIRW_MUTS += PAIR_FAULT_KC_NO_IDS PAIRW_FAULT_OLDVER_SILENT PAIR_FAULT_JOIN_REROOTS PAIRW_FAULT_REFUSAL_IGNORED \
   PAIRW_FAULT_INVITE_UNCHECKED PAIRW_FAULT_JOIN_NO_BCAST PAIRW_FAULT_JOIN_IDX_NOT_LIVE PAIRW_FAULT_JOIN_PROVED_BY_MSG
-PAIRW_SRC = tests/pairwirehost.c $(CRYPTO)/sha256.c $(CRYPTO)/kdf.c $(CRYPTO)/aes256.c $(CRYPTO)/kex.c $(CRYPTO)/curve25519.c
+PAIRW_SRC = tests/pairwirehost.c $(CRYPTO)/sha256.c $(CRYPTO)/kdf.c $(CRYPTO)/aes256.c $(CRYPTO)/kex.c $(CRYPTO)/curve25519.c $(CRYPTO)/pqpair.c
+# #129 v4: the hybrid half — each mutant must FAIL pairwirehost (t_pq / t_oldver)
+PAIRW_MUTS += PAIRP_FAULT_V3_NOT_OLD PAIRW_FAULT_PQ_NO_TRAILER PAIRW_FAULT_PQ_REPLY_NO_CT PAIRW_FAULT_PQ_PARTIAL \
+              PAIRW_FAULT_PQ_ROOT_IGNORES_KEM PAIRW_FAULT_PQ_OUTLIVES PAIRW_FAULT_REREPLY_FROM_START PAIRW_FAULT_CONFQUIET_FROM_REQUEST \
+              PAIRW_FAULT_REPLY_AFTER_CONFIRM PAIRW_FAULT_PQT_AIR_END PAIRW_FAULT_PAKE_AFTER_BLOB PAIRW_FAULT_HO_STALE
 pairwirehost:
 	@gcc -O2 $(HOSTW) -std=c11 -I$(CRYPTO) $(PAIRW_SRC) -o /tmp/mon_pairwirehost && /tmp/mon_pairwirehost > /dev/null
 	@for d in $(PAIRW_MUTS); do \
@@ -1611,6 +1646,9 @@ xchhost:
 	@gcc -O2 -w -std=c11 -DXCH_FAULT_CLOSE_LATE tests/xchhost.c -o /tmp/mon_xchhost_mut5 || { echo "  FAULT-INJECT BROKEN: XCH_FAULT_CLOSE_LATE does not compile"; exit 1; }; \
 	  if /tmp/mon_xchhost_mut5 > /dev/null 2>&1; then echo "  FAULT-INJECT FAILED: the FM closure behind the quiet wait, xchhost still passed"; exit 1; fi; \
 	  echo "xchhost: OK — mutant (a background job in FM waits for quiet before closing) FAILS"
+	@gcc -O2 -w -std=c11 -DXCH_FAULT_BULK_IGNORED tests/xchhost.c -o /tmp/mon_xchhost_mut9 || { echo "  FAULT-INJECT BROKEN: XCH_FAULT_BULK_IGNORED does not compile"; exit 1; }; \
+	  if /tmp/mon_xchhost_mut9 > /dev/null 2>&1; then echo "  FAULT-INJECT FAILED: a job's bulk tail never aired, xchhost still passed"; exit 1; fi; \
+	  echo "xchhost: OK — mutant (#129: a job's bulk tail never airs) FAILS"
 	@gcc -O2 -w -std=c11 -DXCH_FAULT_DEFERS_OUTSIDE_DMR tests/xchhost.c -o /tmp/mon_xchhost_mut4 || { echo "  FAULT-INJECT BROKEN: XCH_FAULT_DEFERS_OUTSIDE_DMR does not compile"; exit 1; }; \
 	  if /tmp/mon_xchhost_mut4 > /dev/null 2>&1; then echo "  FAULT-INJECT FAILED: a job asked for outside DMR defers (keys on the return), xchhost still passed"; exit 1; fi; \
 	  echo "xchhost: OK — mutant (a job asked for outside DMR waits and keys on the return to DMR) FAILS"
@@ -2154,7 +2192,7 @@ cmdmanifest:
 cmdmanifestcheck:
 	python3 ../../tools/gen_cmd_manifest.py --check
 
-.PHONY: busybackoffhost nidhost nreghost ztextcheck toolchaincheck hostcmdcheck privrefcheck benchguardcheck doclinkcheck hotflashcheck hotpath-update planmenuhost radiocfghost mutantloopcheck aahost fonthost fontcheck hopbandshost bfhtxclkhost bfhrvhost nandwritecheck nvstorehost subaudiohost literalcommentcheck relaystashhost compilecheck ctlseqhost bpwrxhost varianthost variantcheck analogstockcheck tbstcheck gpiormwcheck panelthreadcheck fhbandhost v3slothost beephost rxunderruncheck rxctxcheck tgatehost uptimeclockcheck pingtshost xchhost ctlkeyerscheck txkeydowncheck callopencheck retiredcmdcheck all flash spi flash-serial release clean frames provmapcheck cmdmanifest cmdmanifestcheck toolmanifest toolmanifestcheck undefcheck cpsdisc evttool recipecheck bootcheck knobconsumercheck hplcheck dmrentrycheck enhsoundcheck txkeydowncheck pa7check schedhost dtmfhost hopschedhost gpshost rtcfinehost rtcwiringcheck unitwiringcheck slotgatecheck panelownercheck radioidcheck usbstringscheck recipearitycheck drainmaskcheck screens screenscheck gateselftests recipeparsecheck recipecmdcheck bthost tshost pairhost callhost callfsmhost menuhost settingshost menurenderhost splashhost bootscreencheck callactioncheck encshadowcheck readmecheck rulescheck txpllcheck menusettercheck flashmapcheck settingsstorehost bandplanhost mastershiphost bandplanwirehost bandplanwirecheck databurstcheck settingsapplyhost ctlbursthost ctlbursttxhost ctlburstrxhost ctlmsghost pairwirehost burstroutecheck stampcheck fhtimingcheck painterlockcheck sqlevelcheck codecroutecheck usbspincheck macrocheck ackbudgetcheck noncecheck uiparitycheck keydowncheck rxarmcheck rxpostsynccheck gatefldcheck wdtrawcheck waitcheck capturecheck rxaudiocheck bandcheck routeordercheck armedcheck elapsedcheck usbcheck bootordercheck tonecheck localtonecheck sctlatchcheck pllwdcheck helpretiredcheck vocodertonecheck termrxcheck bandplancheck fhreportcheck wiretypecheck fieldlencheck scttypecheck rawwritecheck txprecheck rfinitcheck ackcheck panelcheck notationcheck faultcheck controlcheck ambelayout lcpi parse modcal novfp paths paths-update shadow knobs knobscheck wirehost wirehost-record wirecheck wirerecord
+.PHONY: busybackoffhost nidhost nreghost ztextcheck toolchaincheck hostcmdcheck mlkemkat privrefcheck benchguardcheck doclinkcheck hotflashcheck hotpath-update planmenuhost radiocfghost mutantloopcheck aahost fonthost fontcheck hopbandshost bfhtxclkhost bfhrvhost nandwritecheck nvstorehost subaudiohost literalcommentcheck relaystashhost compilecheck ctlseqhost bpwrxhost varianthost variantcheck analogstockcheck tbstcheck gpiormwcheck panelthreadcheck fhbandhost v3slothost beephost rxunderruncheck rxctxcheck tgatehost uptimeclockcheck pingtshost xchhost ctlkeyerscheck txkeydowncheck callopencheck retiredcmdcheck all flash spi flash-serial release clean frames provmapcheck cmdmanifest cmdmanifestcheck toolmanifest toolmanifestcheck undefcheck cpsdisc evttool recipecheck bootcheck knobconsumercheck hplcheck dmrentrycheck enhsoundcheck txkeydowncheck pa7check schedhost dtmfhost hopschedhost gpshost rtcfinehost rtcwiringcheck unitwiringcheck slotgatecheck panelownercheck radioidcheck usbstringscheck recipearitycheck drainmaskcheck screens screenscheck gateselftests recipeparsecheck recipecmdcheck bthost tshost pairhost callhost callfsmhost menuhost settingshost menurenderhost splashhost bootscreencheck callactioncheck encshadowcheck readmecheck rulescheck txpllcheck menusettercheck flashmapcheck settingsstorehost bandplanhost mastershiphost bandplanwirehost bandplanwirecheck databurstcheck settingsapplyhost ctlbursthost ctlbursttxhost ctlburstrxhost ctlmsghost pairwirehost burstroutecheck stampcheck fhtimingcheck painterlockcheck sqlevelcheck codecroutecheck usbspincheck macrocheck ackbudgetcheck noncecheck uiparitycheck keydowncheck rxarmcheck rxpostsynccheck gatefldcheck wdtrawcheck waitcheck capturecheck rxaudiocheck bandcheck routeordercheck armedcheck elapsedcheck usbcheck bootordercheck tonecheck localtonecheck sctlatchcheck pllwdcheck helpretiredcheck vocodertonecheck termrxcheck bandplancheck fhreportcheck wiretypecheck fieldlencheck scttypecheck rawwritecheck txprecheck rfinitcheck ackcheck panelcheck notationcheck faultcheck controlcheck ambelayout lcpi parse modcal novfp paths paths-update shadow knobs knobscheck wirehost wirehost-record wirecheck wirerecord
 
 # cryptofwtests (R-C4): the crypto-core tests that exercise code THIS IMAGE ships — control.c
 # (auto-power law + its 3 fault-injection mutants), and the firmware units crypto-core #includes
@@ -2193,3 +2231,54 @@ cryptofwtests:
 	@$(MAKE) -s --no-print-directory -C $(CRYPTO) test_replay_window_faultinject test_ping_faultinject >/dev/null \
 	  || { echo "cryptofwtests: a replay-window or pseudonym fault-inject proof FAILED"; exit 1; }
 	@echo "cryptofwtests: v3 fixtures = their profiles; $(CRYPTOFW_TESTS) + 3 v3 + 7 voice key v2 + the join wrap / registry + 3 time-sync + 3 replay-window + 1 pseudonym fault-inject proofs PASS"
+
+# ML-KEM-1024 (FIPS 203), the post-quantum half of the hybrid pairing (#129): crypto-core/mlkem1024.c over the vendored
+# pqm4 code in crypto-core/mlkem/ (PROVENANCE.md). It is Cortex-M4 assembly and C, so it cannot run on the host as
+# crypto-core's tests do. This gate compiles it with this image's own CFLAGS and runs it under user-mode qemu-arm
+# (tests/mlkem_qemu.c, no libc) against NIST's ACVP vectors (crypto-core/kat/mlkem1024_acvp.txt, written by
+# tools/gen_mlkem_kat.py): key generation, encapsulation, decapsulation of valid AND modified ciphertexts (implicit
+# rejection), and the two FIPS 203 input checks. It also fails if a linked global symbol of these objects escapes the
+# aesfh_mlkem_ namespace (crypto-core/mlkem_port/ns.h), or if they compile with any warning other than the two known
+# ones: matacc.h deliberately redefines matacc_asm / matacc_asm_acc as inline wrappers that tell the compiler which FP
+# registers the assembly clobbers, and a vendored header cannot be shadowed. Its proof: four fault injections, each of
+# which must fail its own ACVP group.
+# (MLKEM_DIR / MLKEM_SRC / MLKEM_FLAGS / MLKEM_WARNS: with the image's sources, near the top — the image links them too)
+MLKEM_KAT   = $(CRYPTO)/kat/mlkem1024_acvp.txt
+MLKEM_OUT   = .mlkemkat
+MLKEM_LINK  = -nostdlib -nostartfiles -static -Wl,-e,_start -Wl,--gc-sections -lgcc
+# mutant:the ACVP group it must fail in
+MLKEM_MUTS  = NO_REJECT:decaps-reject SWAP_DZ:keygen NO_EKCHECK:ekcheck NO_DKCHECK:dkcheck
+# the two other checks, as filters on stdin (a compile log; `nm -g --defined-only` of the ELF) that print what offends, so
+# the gate's own proofs below run exactly these
+MLKEM_ESC   = awk '{print $$3}' | grep -v -E '^(aesfh_|__|_end|_edata|_stack|_bss_end__|_start$$|sha256|memcpy$$|memmove$$|memset$$|memcmp$$|c_main$$|quit$$)'
+mlkemkat:
+	@mkdir -p $(MLKEM_OUT) && $(CC) $(CFLAGS) -Werror=unused-function -Werror=misleading-indentation $(MLKEM_FLAGS) \
+	  $(MLKEM_SRC) $(CRYPTO)/sha256.c tests/mlkem_qemu.c $(MLKEM_LINK) -o $(MLKEM_OUT)/kat.elf 2> $(MLKEM_OUT)/cc.log \
+	  || { cat $(MLKEM_OUT)/cc.log; echo "mlkemkat: the ML-KEM build FAILED"; exit 1; }
+	@w=$$(cat $(MLKEM_OUT)/cc.log | $(MLKEM_WARNS) || true); \
+	 [ -z "$$w" ] || { echo "$$w"; echo "mlkemkat: FAILED — ML-KEM compiles with a warning beyond the two known matacc.h redefinitions"; exit 1; }
+	@w=$$(printf "../../crypto-core/mlkem/poly.c:1:1: warning: probe\n" | $(MLKEM_WARNS) || true); \
+	 [ -n "$$w" ] || { echo "mlkemkat: BROKEN — the warning filter let a planted vendored warning through"; exit 1; }
+	@esc=$$($(CROSS)nm -g --defined-only $(MLKEM_OUT)/kat.elf | $(MLKEM_ESC) || true); \
+	 [ -z "$$esc" ] || { echo "$$esc"; echo "mlkemkat: FAILED — a vendored ML-KEM global escaped the aesfh_mlkem_ namespace (add it to crypto-core/mlkem_port/ns.h)"; exit 1; }
+	@sed '/ aesfh_mlkem_ntt_fast$$/d' $(CRYPTO)/mlkem_port/ns.h > $(MLKEM_OUT)/ns_mut.h && ! cmp -s $(CRYPTO)/mlkem_port/ns.h $(MLKEM_OUT)/ns_mut.h \
+	  || { echo "mlkemkat: BROKEN — the namespace mutant did not remove ntt_fast's mapping"; exit 1; }
+	@$(CC) $(CFLAGS) -w $(subst $(CRYPTO)/mlkem_port/ns.h,$(MLKEM_OUT)/ns_mut.h,$(MLKEM_FLAGS)) $(MLKEM_SRC) $(CRYPTO)/sha256.c \
+	  tests/mlkem_qemu.c $(MLKEM_LINK) -o $(MLKEM_OUT)/ns_mut.elf || { echo "  FAULT-INJECT BROKEN: the namespace mutant does not link"; exit 1; }
+	@esc=$$($(CROSS)nm -g --defined-only $(MLKEM_OUT)/ns_mut.elf | $(MLKEM_ESC) || true); \
+	 [ "$$esc" = "ntt_fast" ] || { echo "mlkemkat: BROKEN — with ntt_fast's mapping removed the escape check found '$$esc'"; exit 1; }
+	@qemu-arm -cpu cortex-a15 $(MLKEM_OUT)/kat.elf kat $(MLKEM_KAT) > $(MLKEM_OUT)/kat.log 2>&1 \
+	  || { cat $(MLKEM_OUT)/kat.log; echo "mlkemkat: FAILED — the ACVP vectors"; exit 1; }
+	@grep -q "^mlkemkat: 21 ACVP ML-KEM-1024 vectors passed, 0 failed$$" $(MLKEM_OUT)/kat.log \
+	  || { cat $(MLKEM_OUT)/kat.log; echo "mlkemkat: BROKEN — the harness did not report 21 passing vectors"; exit 1; }
+	@# an independent implementation, both directions (OpenSSL 3.5+): its selftest runs in gateselftests
+	@python3 ../../tools/mlkem_xcheck.py $(MLKEM_OUT)/kat.elf $(MLKEM_OUT)/xcheck > $(MLKEM_OUT)/xcheck.log 2>&1 \
+	  || { cat $(MLKEM_OUT)/xcheck.log; echo "mlkemkat: FAILED — the OpenSSL cross-check"; exit 1; }
+	@n=0; for mt in $(MLKEM_MUTS); do m=$${mt%%:*}; g=$${mt#*:}; n=$$((n+1)); \
+	  $(CC) $(CFLAGS) -w -DMLKEM_FAULT_$$m $(MLKEM_FLAGS) $(MLKEM_SRC) $(CRYPTO)/sha256.c tests/mlkem_qemu.c $(MLKEM_LINK) \
+	    -o $(MLKEM_OUT)/mut.elf || { echo "  FAULT-INJECT BROKEN: MLKEM_FAULT_$$m does not compile"; exit 1; }; \
+	  if qemu-arm -cpu cortex-a15 $(MLKEM_OUT)/mut.elf kat $(MLKEM_KAT) > $(MLKEM_OUT)/mut.log 2>&1; then \
+	    echo "  FAULT-INJECT FAILED: MLKEM_FAULT_$$m passed the ACVP vectors"; exit 1; fi; \
+	  grep -q "FAIL  $$g:" $(MLKEM_OUT)/mut.log || { echo "  FAULT-INJECT FAILED: MLKEM_FAULT_$$m failed, but not in its own check ($$g)"; exit 1; }; \
+	  done; \
+	 echo "mlkemkat: PASS — 21 ACVP ML-KEM-1024 vectors on this image's objects under qemu-arm (keygen, encaps, valid and modified decaps, ek/dk checks); namespace closed (a removed mapping is caught); $$n mutants (no implicit rejection, d/z swapped, no ek check, no dk check) each FAIL their own group; a planted warning is caught"

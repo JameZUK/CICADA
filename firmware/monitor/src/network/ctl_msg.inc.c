@@ -291,6 +291,7 @@ static int png_rx_ctl (uint8_t type, uint16_t from_idx, const uint8_t *msg, unsi
 static void png_cmd(int argc, char *argv[]);                                                    /* Radio Check console */
 static int echo_rx_ctl(uint8_t type, uint16_t from_idx, const uint8_t *msg, unsigned mlen);   /* echo_wire.inc.c: the range test */
 static void echo_cmd(int argc, char *argv[]);                                                   /* the range test console */
+static void ctlb_bulk_cmd(int argc, char *argv[]);                                              /* `ctl bulk` (ctl_bulk.inc.c) */
 /* the delivered message's RSSI (raw 0x1b), latched per burst by ctlb_rx_route77 and taken here. */
 static uint16_t g_ctlm_rssi;
 
@@ -372,6 +373,7 @@ static void cmd_ctl(int argc, char *argv[])
     if (streq(s, "ping")) { png_cmd(argc, argv); return; }   /* Radio Check — keys the PA */
     if (streq(s, "echo")) { echo_cmd(argc, argv); return; }  /* the range test — `go` / `replay` key the PA */
     if (streq(s, "xch"))  { xch_report(); return; }          /* every control exchange's job + counters */
+    if (streq(s, "bulk")) { ctlb_bulk_cmd(argc, argv); return; }   /* the bulk transport's measurement — `tx` keys the PA */
     /* `ctl rssi`: the last delivered control message's RSSI sampling — every 0x1B read (src 1 = 10 ms RX
      * poll, 2 = service tick) and every burst arrival, ms relative to its first burst, raw 0x1B high byte. */
     if (streq(s, "rssi")) { rssi_trace_print(); return; }   /* the RSSI sampling trace (mode_dmr.inc.c) */
@@ -486,6 +488,8 @@ static void cmd_ctl(int argc, char *argv[])
     puts_(" ptt-held="); putdec((int)g_ctlb_ptt_held);                      /* presses a control over waited behind */
     puts_(" rx-held="); putdec(g_ctlb_rxheld);                  /* bracketed overs held off an open received call (voice or data) */
     puts_(" rx-held-expired="); putdec(g_ctlb_rxheld_expired);  /* ...of which keyed at the bound: a lost end of call */
+    puts_(" burst-held="); putdec(g_ctlb_burstheld);            /* runs of received data bursts a keyer waited out (#138) */
+    puts_(" burst-held-expired="); putdec(g_ctlb_burstheld_expired);   /* ...of which keyed at the bound: a stuck channel */
     puts_(" sct-rdy43="); putdec((int)g_sct_rdy43);      /* inbound `20 43` = the SCT's ready-for-next */
     puts_(" sct-in43-other="); putdec((int)g_sct_in43_other);   /* any other TYPE of inbound 0x43 (05 43 05 = refused) */
     /* Stock's confirmed-data ARQ. SENDER: sent/acked/resends/failed + the live slot (left = attempts

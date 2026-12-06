@@ -121,12 +121,38 @@ static void cbstash_push(const uint8_t *f, int len)
  * Written by the RX service, read+reset by the console thread: a 16-bit aligned store is atomic, and the
  * worst race loses one burst's contribution to the max, never produces a torn value. */
 static volatile uint16_t g_ctlb_rx_rssi;
-static volatile uint32_t g_ctlb_route_tk;   /* k_ticks of the last control burst to arrive (0 = never): a data over */
+static volatile uint32_t g_ctlb_route_tk;   /* k_ticks of the last data burst to arrive (0 = never): a data over */
+/* A data over is a run of data bursts, one per 60 ms slot. A run ends when CTLB_RX_QUIET_MS passes with none: five slots,
+ * so a few bursts lost on a weak link do not split one over into two, and the quiet after an over is long enough for its
+ * sender, now receiving, to have re-armed before anything keys back at it. g_ctlb_route_t0 is where the current run
+ * began: the key bracket's bound for a run that never ends (ctlb_key_begin). */
+#define CTLB_RX_QUIET_MS 300u
+static volatile uint32_t g_ctlb_route_t0;
+static ctlb_bulk_rx g_bulk_rx = { .cur = CTLB_BULK_CUR_NONE };
+static void ctlb_route_stamp(void)
+{
+    const uint32_t now = k_ticks ? k_ticks : 1u;
+    if (!g_ctlb_route_tk || (uint32_t)(now - g_ctlb_route_tk) >= CTLB_RX_QUIET_MS) g_ctlb_route_t0 = now;
+    g_ctlb_route_tk = now;
+}
 static void ctlb_rx_route77(const uint8_t *b, int n)
 {
     if (n < 2) return;
+    /* Every data burst is stamped, a bulk segment's included (#138): the stamp is what the key bracket stands off, and a
+     * v4 pairing over is a message followed by four bulk segments, ~13.6 s of data bursts in one key-down. Stamped only
+     * after the bulk route, a bulk burst left no trace, so between segments the channel looked idle and a joiner keyed
+     * its REPLY over the rest of the OFFER (S5, 2026-12-05). The two-band hold and the roger read the same stamp: a
+     * bulk over is an over in progress, and a received data call, for both. */
+#ifndef CTLB_FAULT_BULK_UNSTAMPED     /* R-C3: the old order (stamped after the bulk route) -> ctlbursttxhost FAILS */
+    if (ctlb_classify(b[1], 0) != CTLB_C_OTHER) ctlb_route_stamp();
+#endif
+    /* a bulk segment (#129) is parked here, on this thread, and never reaches the stash (ctl_burst.inc.c, BULK RX);
+     * b[2] is the DataLength byte, the body follows */
+    if (ctlb_bulk_route(&g_bulk_rx, b[1], n > 3 ? b + 3 : b, n > 3 ? (unsigned)(n - 3) : 0u, k_ticks)) return;
     if (ctlb_classify(b[1], 0) == CTLB_C_OTHER) return;
-    g_ctlb_route_tk = k_ticks ? k_ticks : 1u;
+#ifdef CTLB_FAULT_BULK_UNSTAMPED
+    ctlb_route_stamp();
+#endif
     if (g_radio_rssi > g_ctlb_rx_rssi) g_ctlb_rx_rssi = g_radio_rssi;
     rssi_trace_burst();                                 /* when each burst arrived */
     cbstash_push(b, n);
@@ -207,9 +233,8 @@ static ctlb_resp_evt g_ctlb_resp_cand;
 static uint8_t  g_ctlb_resp_cand_sap;
 static uint32_t g_ctlb_resp_withheld;                /* candidates dropped because the CMAC failed */
 
-/* FrameProperty bit 6 on receive = the SCT's "failed validation" mark (as stock reads it). Headers carrying it are
- * refused (as stock); blocks are accepted (as stock) and recorded. */
-#define CTLB_FP_FAILED 0x40u
+/* CTLB_FP_FAILED (ctl_burst.inc.c): headers carrying it are refused (as stock); blocks are accepted (as stock) and
+ * recorded. */
 static uint32_t g_ctlb_rx_hdr_flagged;               /* headers refused for bit 6 */
 static unsigned ctlb_rx_pump(ctlb_rx *r)
 {

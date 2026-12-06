@@ -209,13 +209,17 @@ def main():
     need(not re.search(r"\bbp_set_\w*\s*\(|\bg_bp\b", chs),
          "channels.inc.c writes the band plan — a channel must never replace the net's shared plan in RAM "
          "under the same version (the link dies; a later save persists it). Hopping is Freq Hop on the plan.")
-    # the console's confirm/reject may not answer a pairing the wizard is running (pwz_finish is THE finish)
-    for fn, yes in (("pair_cmd_confirm", 1), ("pair_cmd_reject", 0)):
-        need(re.search(r"static void %s\(void\)\s*\{\s*if \(!pair_cmd_wizard_owns\(\)\) \(void\)pair_decide\(%d\);\s*\}" % (fn, yes), pw),
-             "%s() answers the pairing without asking pair_cmd_wizard_owns() — a hand answer mid-wizard "
-             "skips pwz_finish (the handover keeps running under a given-back key: a split pair)" % fn)
-    need(re.search(r"static int\s+pair_cmd_wizard_owns\(void\)\s*\{\s*if \(!pwz_active\(\)\) return 0;", pw),
-         "pair_cmd_wizard_owns() does not test pwz_active()")
+    # pwz_finish is THE finish: nothing else answers a pairing (the console's `pair confirm|reject` were retired with the
+    # hybrid pairing, #129 — a hand answer skipped pwz_finish, so the handover kept running under a given-back key)
+    calls = [m.start() for m in re.finditer(r"\bpair_decide\s*\(", pw)]
+    pf = re.search(r"static void pwz_finish\([^)]*\)\s*\{.*?\n\}", pw, re.S)
+    pdd = re.search(r"static int pair_decide\(int yes\)\s*\{", pw)
+    decl = re.search(r"static int\s+pair_decide\(int yes\);", pw)
+    stray = [c for c in calls if not (pf and pf.start() <= c < pf.end()) and not (pdd and c == pdd.start() + len("static int "))
+             and not (decl and decl.start() <= c < decl.end())]
+    need(pf and pdd and not stray,
+         "pair_decide() is called outside pwz_finish (%d stray call(s)) — a pairing answered anywhere else skips the wizard's "
+         "finish (the handover keeps running under a given-back key: a split pair)" % len(stray))
     pd = re.search(r"static int pair_decide\(int yes\)\s*\{(.*?)\n\}", pw, re.S)
     need(pd and re.search(r"\}\s*else\s*\{[^}]*\bbpw_pair_restore\s*\(\s*\)", pd.group(1), re.S),
          "pair_decide()'s undo no longer restores the plan + mastership (bandplan_load is a no-op on a blank page)")
@@ -276,11 +280,9 @@ def selftest():
          "        if (!bandplan_save()) ui_notify(UI_WARN, \"FH MASTER NOT SAVED\"); }", "        }"),
         ("a channel replaces the net plan", "channels.inc.c",
          "static void chan_step(int dir){ int s = chan_next(dir);", "static void chan_step(int dir){ bp_set_single(0u, 0u, 0u); int s = chan_next(dir);"),
-        ("a hand confirm mid-wizard", "pair_wire.inc.c",
-         "static void pair_cmd_confirm(void) { if (!pair_cmd_wizard_owns()) (void)pair_decide(1); }",
-         "static void pair_cmd_confirm(void) { (void)pair_decide(1); }"),
-        ("the owner test never refuses", "pair_wire.inc.c",
-         "    if (!pwz_active()) return 0;\n    puts_(\"the over-the-air", "    if (1) return 0;\n    puts_(\"the over-the-air"),
+        ("a hand answer outside the wizard's finish", "pair_wire.inc.c",
+         "static int  pair_pending(void) { return g_pend.pending; }",
+         "static int  pair_pending(void) { return g_pend.pending; }\nstatic void pair_cmd_confirm(void) { (void)pair_decide(1); }"),
         # --- the adopted plan's save verdict ---
         ("an adopted plan's save verdict dropped", "bandplan_wire.inc.c",
          "        saved = bandplan_save();", "        saved = 1; (void)bandplan_save();"),

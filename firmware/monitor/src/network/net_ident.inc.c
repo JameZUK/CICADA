@@ -87,7 +87,7 @@ static int nid_stored(nid_rec_t *r){
 /* Derive the identity from the stored key (see the top of this file). 1 = a stored key holds one. */
 static int nid_sync(void){
     rc_cfg_t f;
-    if(!rc_cfg_stored(&f) || !f.have_seed){ aesfh_wipe(&f, sizeof f); g_nid.valid = 0; return 0; }
+    if(!rc_cfg_stored(&f) || !rc_seed_ok(&f)){ aesfh_wipe(&f, sizeof f); g_nid.valid = 0; return 0; }
     const uint32_t kcv = seed_kcv(f.seed);
     /* the role stored with the key; a record saved before roles were stored has none: the live role then */
     const uint16_t idx = (uint16_t)(((f.seed_role & 0x80u) ? f.seed_role : v3lease_role_raw()) & 1u);

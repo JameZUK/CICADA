@@ -5,6 +5,7 @@ This product is licensed under the Apache License, Version 2.0 (see LICENSE).
 
 It includes material from third parties under their own terms; see THIRD-PARTY.md:
   - X25519 / Ed25519 adapted from TweetNaCl (public domain)
+  - ML-KEM-1024 from pqm4 and mupq (Apache-2.0 or CC0), and NIST ACVP test vectors (US Government work)
   - the Chakra Petch typeface, Copyright 2018 The Chakra Petch Project Authors, SIL Open Font License 1.1
   - the SCT3258 baseband's first-stage boot loader, copied from the manufacturer's stock firmware and NOT
     covered by the Apache License

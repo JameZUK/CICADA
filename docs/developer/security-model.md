@@ -24,7 +24,8 @@ channel, so one captured key opens every call; CICADA's key moves with time and 
 | A barrage jammer | transmit across many channels | must cover the whole hop set; its power per channel falls with the number of channels |
 | An active attacker with a radio | transmit, replay, inject control messages, attempt to pair | control messages authenticated and replay-checked; pairing is a password-authenticated exchange with a guess limit |
 | Someone holding one of the radios | everything | **not defended** — see [Limits](#limits) |
-| A recorder who can later compute discrete logarithms on edwards25519 (a large quantum computer) | record a pairing or a join now, recover its key later | **not defended** — see [Limits](#limits); pair where the exchange cannot be received |
+| A recorder who can later compute discrete logarithms on edwards25519 (a large quantum computer) | record a pairing or a join now, try to recover its key later | the pairing is a hybrid of SPAKE2 and ML-KEM-1024: the recording gives up the code, but the root also needs ML-KEM-1024 broken |
+| An attacker who can compute discrete logarithms on edwards25519 *during* a pairing, and transmits on its channel | impersonate a radio in that pairing | **not defended** — see [Limits](#limits); pair where the exchange cannot be received |
 
 ## Hard to find
 
@@ -67,11 +68,13 @@ channel, so one captured key opens every call; CICADA's key moves with time and 
   the bench, four radios deriving for one time slot and one IV gave four different keys). A radio that has no role,
   or cannot record its counter, refuses to transmit encrypted, and so does one whose DMR ID is not the one frozen
   with its net key.
-- **Key material never crosses the air in the clear.** Pairing uses SPAKE2 with a six-digit code. A passive observer
-  cannot recover the key while discrete logarithms on edwards25519 stay hard (not against a quantum computer: see
-  [Limits](#limits)); an active attacker gets one guess per attempt, five attempts per window, then a five-minute
-  lockout. A radio joining an existing net receives the net's root wrapped (SIV) under the key that exchange agreed,
-  bound to the joiner's DMR ID: it opens for that joiner of that exchange only.
+- **Key material never crosses the air in the clear.** Pairing is a hybrid: SPAKE2 with a six-digit code, and
+  ML-KEM-1024 (FIPS 203) in the same exchange, with the root derived from both secrets and the whole transcript. A
+  passive observer cannot recover the key unless they break both — discrete logarithms on edwards25519 *and*
+  ML-KEM-1024 — so a recording is safe against a quantum computer too. An active attacker gets one guess per attempt,
+  five attempts per window, then a five-minute lockout. A radio joining an existing net receives the net's root wrapped
+  (SIV) under a key derived from both secrets of that exchange, bound to the joiner's DMR ID: it opens for that joiner
+  of that exchange only.
 - **A sender's identity is never reused under one key.** The net's member registry admits a DMR ID once (not again
   even after a join that did not complete), never two IDs sharing their low 16 bits, and hands each member index out
   once; the master stores a grant before it airs. Independently, the IV counter survives `cfg wipe`, so a wiped radio
@@ -118,18 +121,17 @@ These are not oversights to be discovered; they are what the design does not do.
   split) can each admit a joiner; the registries then disagree. That is detected and reported when the registries meet,
   not prevented.
 - **No forward secrecy.** Anyone who later obtains the root can decrypt recorded calls whose times they know.
-- **Pairing is not post-quantum.** Everything after pairing is symmetric: AES-256 voice, HKDF-SHA256 key and hop
-  derivation, AES-CMAC control messages. A quantum computer halves their strength (Grover) and leaves about 128 bits,
-  which is still sound. Pairing and joining are not: the root is the output of SPAKE2 on edwards25519, run over the air,
-  and a joiner's root is wrapped under the key of such an exchange. SPAKE2's blinding points M and N are public
-  constants, so an attacker who can compute discrete logarithms on the curve takes the logarithms of M, N and the two
-  recorded elements once, then tries all 10⁶ six-digit codes offline against the recorded key confirmation. That gives
-  the code and the root. With no forward secrecy, the root opens every call of the net before and after, its hop
-  schedule, and its control channel. A pairing is short and airs on a known channel (440.000 MHz unless chosen
-  otherwise), which makes it the natural thing to record now and break later. Mitigation today: pair and join where
-  the exchange cannot be received, and pair the net again (every member) after any pairing or join that could have
-  been recorded. A hybrid pairing that adds ML-KEM is being planned, so that recovering the root would need both
-  exchanges broken.
+- **Pairing resists a recording, not a live quantum attacker.** Everything after pairing is symmetric: AES-256 voice,
+  HKDF-SHA256 key and hop derivation, AES-CMAC control messages. A quantum computer halves their strength (Grover) and
+  leaves about 128 bits, which is still sound. Since v1.2.0 pairing and joining are a hybrid: the root (and a joiner's
+  wrapping key) comes from both a SPAKE2 secret and an ML-KEM-1024 secret, and the ML-KEM messages are part of the
+  transcript both radios confirm. An attacker who records a pairing and can later compute discrete logarithms on
+  edwards25519 still recovers the six-digit code offline (SPAKE2's blinding points M and N are public constants), but
+  not the root: that also needs ML-KEM-1024 broken. What stays undefended is an attacker who can break the curve
+  **during** the pairing and transmits on its channel at that moment: SPAKE2 is what authenticates the radios to each
+  other, so such an attacker could sit in the middle with keys of their own. Pair and join where the exchange cannot be
+  received. Keys made by the SPAKE2-only pairing of v1.1.0 and earlier are removed when a radio first starts v1.2.0, so
+  every net pairs again after the update.
 - **A captured radio is a lost key.** There is no secure element. The root is stored on the NAND only sealed (AES-256
   + CMAC) under a key held in the MCU's internal flash and bound to its unique ID, so the NAND alone opens nothing.
   But the USB console is not authenticated and can read any memory, and the firmware is unsigned: anyone holding the
@@ -145,7 +147,9 @@ These are not oversights to be discovered; they are what the design does not do.
   out of anyone else's range, and close the window when done.
 - **Implementation limits.** The AES implementation is table-based and not constant-time (the Cortex-M4 here has no
   data cache). SPAKE2 is a SPAKE2-style construction on edwards25519 using RFC 9382's constants, verified by
-  round-trip and negative tests; it is not interoperable with RFC 9382 test vectors. The pairing channel is public and
+  round-trip and negative tests; it is not interoperable with RFC 9382 test vectors. ML-KEM-1024 is pqm4's Cortex-M4
+  implementation, checked against NIST's ACVP vectors and OpenSSL; no claim is made about its resistance to side
+  channels (timing, power) on this hardware. The pairing channel is public and
   fixed by the operators; it gives the radios a place to meet, not secrecy.
 - **It does not interoperate with stock encryption.** A stock radio demodulates CICADA's bursts and recovers noise.
 - **It has not been reviewed.** The primitives pass published test vectors and the protocols have host tests with

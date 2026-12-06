@@ -56,6 +56,11 @@ static uint16_t          g_cd_0d_n;           /* the 0x0d end-of-call count (voi
 enum { MODE_OFF = 0, MODE_ANALOG, MODE_DMR, MODE_DPMR };   /* sct.inc.c's personality */
 static int g_host_pairing;                 /* pair_wire's pair_low_power(): a pairing exchange is running */
 static int pair_low_power(void) { return g_host_pairing; }
+/* the engine's bulk send (#129): counted and forwarded to the send above */
+static unsigned g_host_bulk_tx; static const struct ctlb_bulk_tail *g_host_bulk_last;
+static int ctlb_tx_message_bulk(const uint8_t *m, unsigned l, uint32_t d, uint32_t s, int g, uint8_t pl1,
+                                const struct ctlb_bulk_tail *bt)
+{ g_host_bulk_tx++; g_host_bulk_last = bt; return ctlb_tx_message_pl1(m, l, d, s, g, pl1); }
 #ifndef XCH_SRC
 #define XCH_SRC "ctl_xch.inc.c"
 #endif
@@ -400,10 +405,36 @@ static void t_pairing_holds(void)
        g_xch_st[XCH_TIMEREQ].sent, g_xch_st[XCH_PING].sent);
 }
 
+/* #129: a job's bulk hook is asked at EACH airing; a tail goes to the bulk send, none (0) to the plain one */
+static const struct ctlb_bulk_tail *g_hook_ret; static unsigned g_hook_calls;
+static const struct ctlb_bulk_tail *hook(void) { g_hook_calls++; return g_hook_ret; }
+static void t_bulk_hook(void)
+{
+    static const int marker = 7;                  /* any address stands in for a tail: the engine never reads it */
+    xch_spec s = spec(3u, 0u);
+    reset(); g_host_bulk_tx = 0u; g_host_bulk_last = 0; g_hook_calls = 0u;
+    g_hook_ret = (const struct ctlb_bulk_tail *)(const void *)&marker;
+    s.bulk = hook;
+    xch_request(XCH_PAIR_OFFER, &s);
+    run_for(20000u);
+    CK(g_tx == 3 && g_hook_calls == 3u, "the hook is asked at every airing (%u of %u)", g_hook_calls, g_tx);
+    CK(g_host_bulk_tx == 3u && g_host_bulk_last == g_hook_ret, "★ each airing went out with the job's tail (%u)", g_host_bulk_tx);
+    reset(); g_host_bulk_tx = 0u; g_hook_ret = 0;
+    s = spec(2u, 0u); s.bulk = hook;
+    xch_request(XCH_PAIR_OFFER, &s);
+    run_for(20000u);
+    CK(g_tx == 2 && g_host_bulk_tx == 0u, "a hook that returns 0 airs the message alone (%u bulk)", g_host_bulk_tx);
+    reset(); g_host_bulk_tx = 0u;
+    s = spec(1u, 0u);
+    xch_request(XCH_PAIR_OFFER, &s);
+    run_for(20000u);
+    CK(g_tx == 1 && g_host_bulk_tx == 0u, "no hook: the plain send");
+}
+
 int main(void)
 {
     t_request_keys_nothing(); t_delay_gap_tries(); t_stop(); t_ptt_defers(); t_power(); t_pair_climb();
-    t_replace_cancel_nil(); t_one_over_per_tick(); t_background(); t_after_eoc(); t_outside_dmr(); t_pairing_holds();
+    t_replace_cancel_nil(); t_one_over_per_tick(); t_background(); t_after_eoc(); t_outside_dmr(); t_pairing_holds(); t_bulk_hook();
     if (fails) { printf("xchhost: %d FAILED\n", fails); return 1; }
     printf("xchhost: all checks passed (%u owners)\n", (unsigned)XCH__N);
     return 0;

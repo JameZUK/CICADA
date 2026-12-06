@@ -13,6 +13,13 @@ CICADA encrypts DMR voice with **AES-256**. The radio's baseband chip compresses
 encrypts those frames on their way to the transmitter and decrypts them on their way back, so the signal on the air is an
 ordinary DMR transmission of the usual width, and an encrypted call reaches as far as a clear one.
 
+**It is post-quantum.** The secret every key comes from is agreed when the radios are paired, by a hybrid key exchange:
+SPAKE2, authenticated by the six-digit code, together with ML-KEM-1024 (NIST FIPS 203, its highest security level). The
+keys made from it are AES-256 keys, derived with HKDF-SHA256, and a quantum computer leaves symmetric cryptography of that
+size with about 128 bits of strength, still out of reach. So a recording of a pairing or of a call gives nothing away,
+even to someone who later has a quantum computer. What is not defended is an attacker who can break the curve *during* a
+pairing and transmit on its channel then ([security model](../developer/security-model.md)).
+
 What makes it different from the encryption in AnyTone's own firmware is that **the key is never the same for long**:
 
 - Every key is derived from the **root seed** the two radios agreed when they were paired ([pairing](pairing.md)). The
@@ -78,7 +85,7 @@ decrypted, although every over was received.
 |---|---|
 | What is said: the voice. | That a transmission is happening, when, for how long, and roughly where from. |
 | Radio names, which travel encrypted with time sync. | The DMR call information sent outside the voice: this radio's DMR ID and the talk group or ID it calls. |
-| The key itself: it never goes on the air, and pairing reveals nothing usable to someone who records it with today's computers (a future quantum computer could recover it: [pair where no one can listen](pairing.md#what-pairing-does)). | Unencrypted channels, FM, and anything sent with Encryption off. |
+| The key itself: it never goes on the air, and a recorded pairing reveals nothing usable, even to a future quantum computer ([pair where no one can listen](pairing.md#what-pairing-does): the code still proves the radios to each other). | Unencrypted channels, FM, and anything sent with Encryption off. |
 | A captured key's usefulness: it is tied to one channel and moves on with time. | A radio someone holds: the seed is stored sealed and **Wipe Keys** erases it, but a radio that is taken can still be used. |
 
 Frequency hopping makes transmissions hard to find and follow; encryption is what protects their content

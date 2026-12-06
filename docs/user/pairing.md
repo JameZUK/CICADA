@@ -7,12 +7,22 @@ and how to bring another radio into a net that already exists.
 > and every CICADA development transmission went into a dummy load, with the radios inside a shielded box. Pairing transmits. Read the
 > [disclaimer](../../DISCLAIMER.md) and [legal and safety](../legal-and-safety.md) first.
 
+## After updating from v1.1.0 or earlier
+
+The first time a radio starts v1.2.0 it removes a key stored by older firmware, because that key came from a pairing that
+a recording could later break. It shows **OLD KEY REMOVED - PAIR** for a moment. The radio keeps its name, DMR ID,
+channels and hop plans; only the key and the net membership that came with it go. Pair the radios of the net again
+before an encrypted call: until then, pressing PTT on an encrypted channel shows **NO KEY: PAIR FIRST**.
+
+<img src="../../assets/screens/main_oldkey.png" width="320" alt="OLD KEY REMOVED - PAIR on the main screen">
+
 ## What pairing does
 
 Pairing gives two radios the same 32-byte secret, the **root seed**, without ever sending it. One radio shows a six-digit
 code, you type it into the other, and the two radios run a password-authenticated key exchange (SPAKE2) over the air
-with that code as the password. Each radio then proves to the other that it arrived at the same secret, so a mistyped
-code is caught by the radios themselves; there is nothing for you to compare.
+with that code as the password, together with a post-quantum key exchange (ML-KEM-1024). The secret comes from both.
+Each radio then proves to the other that it arrived at the same secret, so a mistyped code is caught by the radios
+themselves; there is nothing for you to compare.
 
 When it finishes:
 
@@ -26,15 +36,17 @@ If the starting radio has no hop plan, mastership does not change. Make sure one
 **Hopping > Take Master** on the starting radio before you pair (it transmits nothing): the net needs a master for its
 time even if you never hop.
 
-The code is the only secret in the exchange. Someone who records the whole pairing learns nothing they can use with
-today's computers, and someone who joins in gets one guess per attempt. After five wrong codes the radio refuses to
-pair for five minutes.
+The code is the only secret you handle. Someone who records the whole pairing learns nothing they can use, even with a
+quantum computer later: recovering the secret would need both exchanges broken. Someone who joins in gets one guess
+per attempt. After five wrong codes the radio refuses to pair for five minutes.
 
-> **Pair where no one can listen.** The exchange is built on elliptic curves, which a large enough quantum computer
-> would break. Someone who records a pairing, or an invitation to join, and can break the curve later, recovers the
-> net's secret from the recording, and with it every call of that net, past and future. Pair and invite where the
-> exchange cannot be received: the bench radios are paired inside a shielded box. If an earlier pairing could have
-> been recorded, pair the net again. [Security model](../developer/security-model.md#limits) has the details.
+Pairing takes longer than it did before v1.2.0: each radio's part of the post-quantum exchange is about 1.5 KB, which
+takes about 13 seconds to send, and on a weak link a second or third try. The radios repeat by themselves.
+
+> **Pair where no one can listen.** The code is still what proves the radios to each other. An attacker who could
+> break elliptic curves *while* you pair, and transmitted on the pairing channel at that moment, could put themselves
+> between the radios. Pair and invite where the exchange cannot be received: the bench radios are paired inside a
+> shielded box. [Security model](../developer/security-model.md#limits) has the details.
 
 **Pairing makes a new net of two.** To add a third radio (and more) to a net that already exists, its master
 **invites** it ([below](#adding-a-radio-to-your-net)): the new radio receives the net's existing secret, and the radios
@@ -82,15 +94,24 @@ Starting transmits: the starting radio repeats its offer at low power until a ra
 
 ### 3. The starting radio shows its code
 
-Read the code to whoever holds the other radio. It is valid for **three minutes**; the countdown shows what is left.
+Read the code to whoever holds the other radio. It is valid for **five minutes**; the countdown shows what is left.
 
 <img src="../../assets/screens/pair_code.png" width="320" alt="The starting radio shows a six-digit code">
+
+When the joining radio answers, its share of the key arrives in pieces and **Receiving key** counts up to 100 %. On a weak
+link that can take a second or third airing; the radios repeat by themselves, and the pieces already received are kept.
+
+<img src="../../assets/screens/pair_code_key.png" width="320" alt="The starting radio receiving the joining radio's key, 45 %">
 
 ### 4. The joining radio types it
 
 Type the six digits (**\*** deletes one) and press **GREEN** (JOIN). The radio starts listening for the starting radio.
 
 <img src="../../assets/screens/pair_enter.png" width="320" alt="Typing the code on the joining radio"> <img src="../../assets/screens/pair_listening.png" width="320" alt="The joining radio looks for the code">
+
+The joining radio counts the starting radio's key arriving in the same way.
+
+<img src="../../assets/screens/pair_listening_key.png" width="320" alt="The joining radio has received the starting radio's key, 100 %">
 
 ### 5. Connecting, then paired
 
@@ -141,7 +162,7 @@ plan and role are still in use. **GREEN** tries again; **RED** leaves.
 | The screen says | What it means, and what to do |
 |---|---|
 | Pairing was cancelled. | Someone pressed RED. |
-| No radio joined in time. | (Starting radio.) Nobody joined within three minutes. Start again and join sooner. |
+| No radio joined in time. | (Starting radio.) Nobody joined within five minutes. Start again and join sooner. |
 | No radio was found showing that code. | (Joining radio.) Check both radios are on the same pairing channel and the starter is still showing its code. |
 | A radio is pairing with a different code. | (Joining radio.) A radio was heard, with another code. Check the digits. |
 | The code didn't match. Check it and try again. | The two radios derived different secrets: a mistyped code. |

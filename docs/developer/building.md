@@ -18,6 +18,7 @@ change leaves the image byte-identical.
 | `python3` with `numpy` and `Pillow` | the gates and host tools | numpy for one signal-level test, Pillow for the font renderer; a few optional checks also need `scipy`, say so and are skipped when it is absent |
 | `zstd` | one host test reads a compressed test corpus | |
 | `cmp` and `diff` (`diffutils`) | the gates | not in a bare Arch Linux image; the build refuses to start without them (`hostcmdcheck`) |
+| `qemu-arm` (`qemu-user`) and OpenSSL 3.5 or newer | `mlkemkat`, the ML-KEM-1024 check | the ML-KEM code is Cortex-M4 assembly, so the build runs it under user-mode `qemu-arm` against NIST's test vectors and against OpenSSL's ML-KEM; the build refuses to start without either command (`hostcmdcheck`) |
 | `openocd` + an ST-Link | only for SWD flashing | optional — the USB bootloader needs nothing but a cable |
 
 Nothing else is required. crypto-core has no dependencies at all. On Arch Linux the whole list is one command — the
@@ -25,7 +26,7 @@ same one CI runs (`.github/workflows/build.yml`):
 
 ```sh
 sudo pacman -S --needed make gcc git arm-none-eabi-gcc arm-none-eabi-binutils arm-none-eabi-newlib \
-    python python-numpy python-pillow zstd diffutils
+    python python-numpy python-pillow zstd diffutils qemu-user openssl
 ```
 
 Where the distribution's `arm-none-eabi-gcc` is older than 16 (Debian and Ubuntu ship 14), build in a container
@@ -34,7 +35,7 @@ instead; from the top of the checkout:
 ```sh
 docker run --rm -v "$PWD":/src -w /src archlinux:latest sh -c \
   'pacman -Syu --noconfirm --needed make gcc git arm-none-eabi-gcc arm-none-eabi-binutils arm-none-eabi-newlib \
-     python python-numpy python-pillow zstd diffutils && git config --global --add safe.directory /src && \
+     python python-numpy python-pillow zstd diffutils qemu-user openssl && git config --global --add safe.directory /src && \
    make -C crypto-core && make -C firmware/monitor'
 ```
 
@@ -53,6 +54,10 @@ proven on the host before it reaches a radio. See [crypto-core.md](crypto-core.m
 ```sh
 make -C firmware/monitor            # -> firmware/monitor/monitor.bin
 ```
+
+The build runs every check in front of the image on every core of the machine (the Makefile sets `-j` to the core
+count; on an 8-core host a full build takes about 13 minutes). `make -C firmware/monitor -j1` runs them one at a time,
+which keeps one check's output in order while you debug it.
 
 One build produces one image, `monitor.bin`, linked at the app base `0x08004000`. It runs on the AT-D878UV and the
 AT-D878UVII Plus; the image tells them apart at run time (see [hardware.md](hardware.md)).

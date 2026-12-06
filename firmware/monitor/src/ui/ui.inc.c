@@ -1360,6 +1360,22 @@ static void pairwiz_on(uint16_t y, const pair_wiz_view *v)
     *q = 0;
     pairwiz_line(y, w, UI_DIM);
 }
+/* the other radio's key arriving (#129 S4): "Receiving key  45%", blank until the first unit is parked. Painted on the
+ * partial repaint too (it moves while the page stands), padded so a shorter figure leaves nothing behind. */
+static void pairwiz_keybar(uint16_t y, uint8_t pct)
+{
+    char row[UI_COLS + 1], *q = row; const char *t = "Receiving key ";
+    if (pct) {
+        while (*t) *q++ = *t++;
+        if (pct < 100u) *q++ = ' ';
+        if (pct < 10u)  *q++ = ' ';
+        q = ui_u32(q, pct);
+        *q++ = '%';
+    }
+    while (q < row + 20) *q++ = ' ';
+    *q = 0;
+    pairwiz_line(y, row, pct >= 100u ? UI_HI : UI_WHT);
+}
 static void pairwiz_paint(int full)
 {
     pair_wiz_view v;
@@ -1451,6 +1467,7 @@ static void pairwiz_paint(int full)
             pairwiz_line(70, "and type this code.", UI_WHT);
             pairwiz_keys("", "CANCEL");
         }
+        pairwiz_keybar(81, v.key_pct);              /* the joiner's reply carries its key: the share in so far */
         pairwiz_left(92, "Waiting", v.left_ms);
         if (full) pairwiz_on(104, &v);
         return;
@@ -1464,6 +1481,7 @@ static void pairwiz_paint(int full)
             pairwiz_line(30, w, UI_WHT);
             pairwiz_keys("", "CANCEL");
         }
+        pairwiz_keybar(42, v.key_pct);              /* the offer carries the initiator's key: the share in so far */
         pairwiz_left(54, "Searching", v.left_ms);
         if (full) pairwiz_on(70, &v);
         return;

@@ -327,6 +327,7 @@ static void iocap_note_hpi_rx(uint8_t len_hi, uint8_t len_lo, uint8_t type,
 #include "ctl_burst_tx.inc.c"  /* emission. after mode_dmr.inc.c: it uses DMR_DRIVER. */
 #include "ctl_xch.inc.c"       /* the one keyer for control exchanges (pairing, Radio Check, time
                                 * sync). After ctl_burst_tx (key bracket), before its clients. */
+#include "ctl_bulk.inc.c"      /* `ctl bulk`: the bulk transport's loss measurement (#129). After ctl_burst_tx + rf (arena) */
 #include "call_accept.inc.c" /* whose voice is opened. Pure; before ctl_msg. */
 #include "call_fsm.inc.c"    /* the private-call state machine: a pure decision function,
                               * returns an action bitmask, touches no device. */

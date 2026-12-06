@@ -105,13 +105,12 @@ static void cmd_help(void)
     puts_("  chan burst off|1|2|3|6  Burst FH: encrypted calls hop every N bursts\n");
     puts_("                       (knob steps CW/CCW; the selection persists: settled, or at `cfg save`)\n");   /* stored on the NAND */
     puts_("  voice keyup [nonce]|kcv <slot> [iv0] [sender]|rng [n]|health [n]|enc on|off  voice session + encryption (kcv: voice key check value)\n");
-    puts_("  pair pw a|b <phrase>|fin <hex>  establish the shared root seed (SPAKE2)\n");
-    puts_("  pair confirm|reject   answer the SAS: confirm saves the new key + plan, reject restores the old\n");
     puts_("  pair auto|join <code>|cancel  over-the-air pairing (KEYS THE PA; takes the radio over, then gives it back)\n");
     puts_("  pair invite          the net's master brings another radio into its net (KEYS THE PA; `plan net` = members)\n");
     puts_("  pair chan [kHz]       the pairing channel (DECIMAL, default 440000; the same on both)\n");
       puts_("  ctl [send <paylen>]  control messages over DMR data; send KEYS THE PA\n");
       puts_("  ctl ping [show]      Radio Check (paired radios answer); KEYS THE PA\n");
+      puts_("  ctl bulk [rx [len]|tx [len] [level|p5..p8]|off]  bulk-transport loss test; tx KEYS THE PA\n");
       puts_("  ctl echo [go|replay [idx]|replies on|off|default]  range test: paired radios play your last over back; go/replay KEY THE PA\n");
     puts_("  cfg save|wipe|show      settings on the NAND store (seed sealed)\n");
     puts_("  cfg idx [<n>]           the net index; <n> (decimal) grants one, unique per radio\n");

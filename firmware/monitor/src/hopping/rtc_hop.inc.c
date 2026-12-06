@@ -906,19 +906,19 @@ static void cmd_hop(int argc, char *argv[])
         return;
     }
     /* No hand-set or restored key while a pairing is undecided. pair_decide(1) stores whatever is in g_hseed at the
-     * confirm — not the root the exchange agreed — so `hop seed <hex>` or `hop seed stored` between `pair fin` and
-     * `pair confirm` (or mid-wizard) would save the wrong key as "pairing CONFIRMED", and the wizard's initiator could
+     * confirm — not the root the exchange agreed — so `hop seed <hex>` or `hop seed stored` mid-pairing would save the
+     * wrong key as "pairing CONFIRMED", and the wizard's initiator could
      * save the old key while the joiner saved the new root: a split pair. */
     if (streq(s,"seed") && argc>2 && (pair_pending() || pwz_active())){
-        puts_("hop seed REFUSED: a pairing is undecided — `pair confirm`, `pair reject` or `pair cancel` first\n");
+        puts_("hop seed REFUSED: a pairing is undecided — it finishes by itself, or `pair cancel`\n");
         return;
     }
-    /* ...and the hopset editors (as `plan load` / `plan save`): `pair confirm` saves the plan the handover installed
+    /* ...and the hopset editors (as `plan load` / `plan save`): the pairing's confirm saves the plan the handover installed
      * under its version, so an edit in between would store a different plan under the same version — an FH PLAN MISMATCH
      * nothing resolves */
 #ifndef HOP_FAULT_EDIT_WHILE_PENDING     /* R-C3 */
     if ((streq(s,"range") || streq(s,"add") || streq(s,"clear")) && (pair_pending() || pwz_active())){
-        puts_("hop: REFUSED — a pairing is undecided (`pair confirm`, `pair reject` or `pair cancel` first)\n"); return;
+        puts_("hop: REFUSED — a pairing is undecided (it finishes by itself, or `pair cancel`)\n"); return;
     }
 #endif
     if (streq(s,"seed") && argc>2 && streq(argv[2],"stored")){

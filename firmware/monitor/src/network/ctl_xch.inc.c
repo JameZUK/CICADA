@@ -118,6 +118,8 @@ typedef struct {
                                * lands ~0.3 s after the asker un-keyed, inside its re-arm: measured 0/5 PONGs taken by
                                * one radio (5/5 by another), and the same PONGs delayed 2 s: 5/5. TIMERESP likewise:
                                * 13/13 aired CRC-intact on the HackRF, 0 assembled. */
+    const struct ctlb_bulk_tail *(*bulk)(void);   /* may be 0: a blob aired after the message in the same over, asked
+                               * for at each airing (#129: the hybrid pairing's ML-KEM key or ciphertext); 0 back = none */
 } xch_spec;
 
 #define XCH_EOC_MAX_MS 30000u   /* a reply waits this long for its asker's end of call, then is dropped */
@@ -311,7 +313,12 @@ static void xch_service(void)
         if (!n || n > CTLB_MAX_MSG) { ctlb_key_end(); j->active = 0; st->buildnil++; continue; }
         t0 = xch_now();
         pl1 = xch_pl1(j->s.pwr, (uint16_t)(j->s.rung0 + j->done));
-        ok = ctlb_tx_message_pl1(msg, n, j->s.dst, g_dmr_id, j->s.group, pl1);
+        {   const struct ctlb_bulk_tail *bt = 0;
+#ifndef XCH_FAULT_BULK_IGNORED          /* R-C3: the job's bulk tail never airs -> xchhost FAILS */
+            if (j->s.bulk) bt = j->s.bulk();
+#endif
+            ok = bt ? ctlb_tx_message_bulk(msg, n, j->s.dst, g_dmr_id, j->s.group, pl1, bt)
+                    : ctlb_tx_message_pl1(msg, n, j->s.dst, g_dmr_id, j->s.group, pl1); }
         air = xch_now() - t0;
         ctlb_key_end();
         /* the history keeps what was keyed: a level, or the pairing rung's code (PL1_PAIR|e8, printed E..H) */

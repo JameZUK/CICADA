@@ -363,7 +363,11 @@ def check_wiring():
          and re.search(r"if\(g_roger_rx_own\) g_roger_theirs_dropped\+\+;", t),
          "tones.inc.c: a received call that rose during/just after MY over must not fire the THEIR-over roger\n"
          "    (a tapped PTT played the roger twice on the sending radio)")
-    need(re.search(r"g_ctlb_route_tk = k_ticks", open(fwsrc.path("ctl_burst_rx.inc.c")).read())
+    # the stamp lives in ctlb_route_stamp() and ctlb_rx_route77 calls it for EVERY data burst, a bulk segment's included
+    # (#138: the key bracket stands off the same stamp) — the call is anchored as written, not under its fault macro
+    cbrx = open(fwsrc.path("ctl_burst_rx.inc.c")).read()
+    need(re.search(r"static void ctlb_route_stamp\(void\)\s*\{[^}]*\bg_ctlb_route_tk = now;", cbrx)
+         and re.search(r"static void ctlb_rx_route77\([^)]*\)\s*\{[^}]*?\n    if \(ctlb_classify\(b\[1\], 0\) != CTLB_C_OTHER\) ctlb_route_stamp\(\);", cbrx)
          and re.search(r"else if\(data\) g_roger_data_dropped\+\+;", t),
          "tones.inc.c: a received DATA over (a control burst arrived, ctlb_rx_route77 stamps g_ctlb_route_tk) must\n"
          "    not fire the THEIR-over roger (every background burst played it)")
@@ -596,6 +600,9 @@ def selftest():
          "      tone_unkey_note();", "      tone_unkey_note(); tone_roger();"),
         ("a received DATA over fires the THEIR-over roger", "tones.inc.c",
          "        else if(data) g_roger_data_dropped++;\n", ""),
+        ("a data burst no longer stamped on arrival (a received data over rogers; #138's bracket sees an idle channel)",
+         "ctl_burst_rx.inc.c",
+         "    if (ctlb_classify(b[1], 0) != CTLB_C_OTHER) ctlb_route_stamp();\n", ""),
         ("the RX edge never sampled from tone_poll", "tones.inc.c",
          "    tone_roger_rx();\n", ""),
         # ★ the subtle one: sampling the edge AFTER the early-out. It still compiles, still runs,

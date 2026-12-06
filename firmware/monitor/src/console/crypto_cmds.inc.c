@@ -70,7 +70,7 @@ static void health_sample(uint8_t s)
     }
 }
 /* The pool is never the output. If the pool kept the secret it had just produced, then after `pair auto|join` wiped
- * g_pake the pool would still hold the SPAKE2 scalar x, and with x and the public element T a RAM read brute-forces the
+ * the pairing's SPAKE2 context the pool would still hold the scalar x, and with x and the public element T a RAM read brute-forces the
  * 6-digit code offline. So the conditioned hash h is split under two domain tags (the next pool = SHA-256(
  * "aesfh/ent/pool" | h), the draw = SHA-256("aesfh/ent/out" | h)) so neither reveals the other, and h (and the raw
  * buffer) are wiped. One function, both draws (noncecheck rule 5: g_ent_pool is written nowhere else). */
@@ -145,17 +145,12 @@ static int gen_scalar32(uint8_t out[32]){
 }
 
 /* ===================== pairing — shared root-seed establishment ==============
- * Two radios derive the SAME 32-byte root with NO typed key, then load it as the
- * hop/voice seed (g_hseed). The operators confirm the 4-byte SAS matches.
- *   passphrase (eavesdrop-safe): `pair pw a <phrase>` / `pair pw b <phrase>` print an
- *     element each; exchange, then `pair fin <peer>` -> shared root (SPAKE2).
- * The X25519 public-key commands (`pair pub` / `pair x`) are retired: the over-the-air pairing replaced them, and
- * nothing else in the image uses X25519 (crypto-core keeps it for its host tests). */
-static int parse_hexbuf(const char *h, uint8_t *out, int max);   /* defined below */
-static spake2_ctx g_pake; static int g_pake_role=-1;
-static int v3lease_set_role(uint8_t role);   /* v3lease_store.inc.c — included later in the amalgamation */
-static int slen(const char*s){ int n=0; while(s[n])n++; return n; }
-static void ph32(const uint8_t *b){ for(int i=0;i<32;i++) puthex(b[i],2); }
+ * Two radios derive the SAME 32-byte root with NO typed key, over the air (pair_wire.inc.c: the 6-digit code, SPAKE2 +
+ * ML-KEM-1024, key confirmation), then load it as the hop/voice seed (g_hseed).
+ * Retired: the X25519 public-key commands (`pair pub` / `pair x`), and — with the hybrid pairing (#129, 2026-12-05) —
+ * the hand-driven SPAKE2 pairing (`pair pw` / `pair fin`) with its SAS answer (`pair confirm` / `pair reject`): it could
+ * only make a SPAKE2-only root, which a recording of its two elements gives up to whoever can take discrete logarithms.
+ * The SPAKE2 context lives in the pairing's arena now (pair_wire.inc.c pair_pq). */
 static void pair_hold(const uint8_t sas[4]);   /* pair_wire.inc.c: keep the previous key until answered */
 static void pair_loaded(const uint8_t root[32]){
     /* The SAS is a hash of the root, not its first 4 bytes. Operators read it aloud and it lands in every
@@ -169,11 +164,8 @@ static void pair_loaded(const uint8_t root[32]){
     memcpy(g_hseed, root, 32);
     puts_("paired: 32-byte root IN USE as hop/voice seed. SAS=");
     for(int i=0;i<4;i++) puthex(h[i],2);
-    /* the over-the-air pairing finishes by itself (both radios prove the key, then the plan); only the hand-driven
-     * pw/fin pairing has no proof and still needs the operators to compare this SAS. */
-    puts_("\n  over the air: finishes by itself (`pair` shows the step). pw/fin: both radios must read the\n"
-          "  SAME SAS — `pair confirm` saves it, `pair reject` undoes it. Nothing is saved until then; a power-off\n"
-          "  keeps the previous key.\n");
+    /* the pairing finishes by itself: both radios prove the key, then the plan (`pair` shows the step) */
+    puts_("\n  finishes by itself (`pair` shows the step); nothing is saved until then, and a power-off keeps the previous key\n");
     aesfh_wipe(buf, sizeof buf);
 }
 /* The automatic over-the-air flow lives in pair_wire.inc.c, which the amalgamation includes after
@@ -186,8 +178,6 @@ static void pair_cmd_auto(void);
 static void pair_cmd_reoffer(void);
 static void pair_cmd_beacon(uint32_t secs);
 static void pair_cmd_join(uint32_t code);
-static void pair_cmd_confirm(void);
-static void pair_cmd_reject(void);   /* the SAS did not match */
 static void pair_cmd_cancel(void);   /* the wizard's CANCEL, from the console */
 static void pair_cmd_invite(void);   /* the net's master invites another radio into its net (the wizard's "Invite to my net") */
 static void pair_cmd_chan(int has_arg, uint32_t khz);   /* the pairing channel (shown + editable; the wizard's page too) */
@@ -208,32 +198,7 @@ static void pair_chan_console(int argc, char *argv[])
 static void cmd_pair(int argc, char *argv[]){
     if(argc<2){ pair_wire_report(); }   /* bare `pair` answers "did anything arrive?" */
     const char *m = argc>1 ? argv[1] : "?";
-    /* The manual key writers wait for an undecided pairing (as `hop seed` does): `fin` replaces g_hseed and the v3
-     * role, and pair_decide(1) would then store that as "pairing CONFIRMED" while the peer stores the exchange's root
-     * (a split pair); `pw` would overwrite the g_pake the over-the-air exchange is still using. */
-    if ((streq(m,"pw") || streq(m,"fin")) && (pair_pending() || pwz_active())) {
-#ifndef PAIR_FAULT_MANUAL_MIDPAIR     /* fault injection (R-C3): a manual key write runs mid-pairing */
-        puts_("pair: REFUSED — a pairing is undecided: `pair confirm`, `pair reject` or `pair cancel` first\n"); return;
-#endif
-    }
-    if (streq(m,"pw") && argc>3){
-        int role = streq(argv[2],"b") ? 1 : 0;
-        uint8_t x[32]; if(!gen_scalar32(x)) return;
-        spake2_start(&g_pake, role, (const uint8_t*)argv[3], (size_t)slen(argv[3]), x);
-        aesfh_wipe(x, sizeof x);   /* the scalar is spent */
-        g_pake_role=role;
-        puts_("SPAKE2 role "); puts_(role?"B":"A"); puts_("; send this element to the peer:\n  ");
-        ph32(g_pake.T); puts_("\n  then run: pair fin <peer-element>\n");
-    } else if (streq(m,"fin") && argc>2){
-        if(g_pake_role<0){ puts_("no pairing in progress (run `pair pw a|b <phrase>` first)\n"); return; }
-        uint8_t pt[32]; if(parse_hexbuf(argv[2],pt,32)!=32){ puts_("need 64 hex chars (peer element)\n"); return; }
-        uint8_t root[32];
-        if(spake2_finish(root,&g_pake,g_pake_role,pt)!=0){ puts_("bad peer element\n"); g_pake_role=-1; aesfh_wipe(&g_pake, sizeof g_pake); return; }   /* wipe the scalar */
-        pair_loaded(root);
-        v3lease_set_role((uint8_t)(g_pake_role == 0 ? 0u : 1u));   /* as the OTA flow does: a vs b = distinct v3 IVs */
-        g_pake_role=-1; aesfh_wipe(&g_pake, sizeof g_pake);   /* the scalar is spent: wipe it */
-        aesfh_wipe(root, sizeof root);                        /* pair_loaded took its copy */
-    } else if (streq(m,"auto")){
+    if (streq(m,"auto")){
         pair_cmd_auto();                       /* keys the PA */
     } else if (streq(m,"invite")){
         pair_cmd_invite();                     /* keys the PA: the master's offer, flagged JOIN */
@@ -256,10 +221,6 @@ static void cmd_pair(int argc, char *argv[]){
         while (*d) { if (*d < '0' || *d > '9' || ++nd > 6) { ok = 0; break; } code = code*10u + (uint32_t)(*d-'0'); d++; }
         if (!ok || code >= 1000000u) { puts_("usage: pair join <6-digit DECIMAL code>\n"); return; }
         pair_cmd_join(code);
-    } else if (streq(m,"confirm")){
-        pair_cmd_confirm();
-    } else if (streq(m,"reject")){
-        pair_cmd_reject();                 /* the SAS did not match: previous key, role and plan back */
     } else if (streq(m,"cancel")){
         pair_cmd_cancel();                 /* stop an over-the-air pairing; anything it put in use comes back out */
     } else if (streq(m,"chan")){
@@ -269,9 +230,6 @@ static void cmd_pair(int argc, char *argv[]){
         puts_("       invite = the net's MASTER brings another radio into this net (it keeps this net's key; `plan net`)\n");
         puts_("       offer  = re-air the armed offer so a joiner that armed after `auto` can catch it\n");
         puts_("       beacon = air the offer + warm-listen for the REPLY in a loop until the root loads\n");
-        puts_("       pair pw a|b <passphrase> | fin <peerHex64>\n");
-        puts_("  pw/fin = SPAKE2 passphrase pairing (eavesdrop-safe)\n");
-        puts_("  pw/fin: the shared 32B root is IN USE; compare the SAS, then `pair confirm` (saves) or `pair reject` (undoes)\n");
     }
 }
 

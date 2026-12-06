@@ -85,6 +85,10 @@ CUT = (
     (r"_(report|print|show)(\.|$)", "a console report, printed after the radio work and bound by the USB drain"),
     (r"^(lcd|menu|home|pairwiz)_|^ui_paint", "a panel painter: runs on t_ui (R-U3)"),
     (r"^(cmd_|dispatch$|repl$|wait_key$|main$)", "the console"),
+    # ML-KEM-1024 (#129): once per pairing, on the console thread (pair_wire.inc.c pq_arm: keygen; pq_try: encaps /
+    # decaps), between the listen's polls, with no radio deadline — the RX service runs on its own thread. Its vendored
+    # assembly keeps two routines per plain .text (matacc_asm.S, poly_asm.S), which no script line can pin alone.
+    (r"^aesfh_mlkem_(keygen|encaps|decaps)$", "ML-KEM-1024: once per pairing, console thread, no radio deadline"),
 )
 # Must be IN the closure — each is a place the old prefix list or a broken call-graph parse would lose.
 ANCHORS = ("aes256_encrypt_block", "hmac_sha256", "dmr_listen", "v3_rx_subframe", "ctlm_deliver", "pair_complete",

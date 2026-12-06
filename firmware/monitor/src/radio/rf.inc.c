@@ -149,6 +149,37 @@ static uint16_t g_iocap_dup_mask[5];          /* ... and the last pin suppressed
 static uint32_t g_iocap_rd;        /* stream cursor, in ABSOLUTE record seq (not a ring index)      */
 static uint32_t g_iocap_lost;      /* records the writer lapped before they were sent               */
 static uint8_t  g_iocap_stream;    /* 1 = drain continuously to the host; the ring stops freezing   */
+/* ── THE PAIRING ARENA (#129) ─────────────────────────────────────────────────────────────────────────────────────
+ * The hybrid pairing needs ~6 KB for one session (an ML-KEM-1024 key, a blob being reassembled) and the image has a few
+ * hundred bytes of static RAM left before the main-stack floor. The RF tape's buffer is a debug instrument that is idle
+ * unless `rf tape` arms it, so the two share it: one owner at a time. A claim is refused while the tape records or
+ * streams, and `rf tape` is refused while a claim holds it (so a dump can never print what a pairing left there).
+ * The first claim and the release both wipe it. */
+#define ARENA_FREE 0u
+#define ARENA_BULK 1u                     /* the `ctl bulk` measurement (ctl_bulk.inc.c) */
+#define ARENA_PAIR 2u                     /* a hybrid pairing's session (pair_wire.inc.c pair_pq) */
+static uint8_t g_arena_owner;
+static void *arena_claim(uint8_t who, unsigned need)
+{
+#ifndef ARENA_FAULT_IGNORES_TAPE          /* R-C3: a claim taken while the tape records -> arenahost FAILS */
+    if (g_rftape_on || g_iocap_stream) return 0;
+#endif
+    if (need > sizeof g_rftape || who == ARENA_FREE) return 0;
+    if (g_arena_owner != ARENA_FREE && g_arena_owner != who) return 0;
+    if (g_arena_owner == ARENA_FREE) {    /* a new hold starts clean; the holder claiming again keeps its contents */
+        aesfh_wipe(g_rftape, sizeof g_rftape);
+        g_arena_owner = who;
+    }
+    return g_rftape;
+}
+static void arena_release(uint8_t who)
+{
+    if (g_arena_owner != who || who == ARENA_FREE) return;
+#ifndef ARENA_FAULT_NO_WIPE               /* R-C3: the arena released unwiped -> noncecheck FAILS */
+    aesfh_wipe(g_rftape, sizeof g_rftape);
+#endif
+    g_arena_owner = ARENA_FREE;
+}
 
 static void rf_tape_init(void){
     uint32_t *h = (uint32_t *)(void *)g_rftape;
@@ -4110,6 +4141,11 @@ static void cmd_rf(int argc, char *argv[])
         return; }
     if (streq(s,"tape")){
         uint32_t *h = (uint32_t *)(void *)g_rftape;
+#ifndef ARENA_FAULT_TAPE_IGNORES_OWNER    /* R-C3: `rf tape` runs while the arena is held -> arenahost FAILS */
+        if (g_arena_owner != ARENA_FREE) {   /* its buffer holds a pairing's state (the arena, above): no tape, no dump */
+            puts_("rf tape: refused — the buffer is in use (a pairing or `ctl bulk`); `ctl bulk off` frees a test hold\n");
+            return; }
+#endif
         if (argc>2 && streq(argv[2],"on")){
             if(h[0]!=RFTAPE_MAGIC) rf_tape_init();
             g_rftape_on=1; puts_("rf tape ON (freezes at AT1846S tx_on)\n"); return; }

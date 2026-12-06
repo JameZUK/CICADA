@@ -28,7 +28,12 @@ READING THE OUTPUT
     the fallback carried the call; that is a legitimate pass, but it is a DIFFERENT result from
     private=N and the two must never be conflated.
 
-Args: what=call|pb|ts|tsnet|tsauto|tsstage|plan|ping|tsramp|tsback|arq|flag|conover|apclock|aplaw|tsair|voice|all (default all)
+Args: what=call|pb|ts|tsnet|tsauto|tsstage|plan|ping|tsramp|tsback|arq|flag|conover|apclock|aplaw|tsair|bulk|voice|all (default all)
+        bulk [levels=p6,vlow n=3 pair=tx,rx seeds=0 airings=2] = #129: a 1,584-B blob aired `airings` times per trial,
+          both directions between the two radios of pair= (any bench tags, e.g. tx,m3), each level (p<n> = n/8 of Very
+          Low) and each pattern seed; blocks lost per airing and WHICH units are missing (#139), complete within the
+          airings, parked blocks checked against the pattern; control (armed, nothing keyed) first and last. seeds=0,7:
+          a unit missing at the same index under both seeds is a position on the air, one that moves is the bytes
         tsair = both parked, slave asks 4x, HackRF records the master's replies (capqual, CRC-32 per message,
           served/aired/taken)
         apclock = Auto Power holds its level on a clock fault (control, peer skewed, own clock bad, control)
@@ -1898,6 +1903,10 @@ def run(ctx, args):
 
     def _phase_conover_n(c, st):       # carries n; named so the results line reads `_phase_conover_n`
         return _phase_conover(c, st, n)
+
+    def _phase_bulk_l(c, st):          # carries n= (default 3 here) and levels=; named so the results line reads `_phase_bulk_l`
+        return _phase_bulk(c, st, int(args.get("n", "3")), args.get("levels", "p6,vlow"), args.get("pair", "tx,rx"),
+                           args.get("seeds", "0"), int(args.get("airings", "2")))
     phases = {"call": [_phase_call], "pb": [_phase_pb], "ts": [_phase_ts], "tsnet": [_phase_tsnet], "tsstage": [_phase_tsstage],
               "tsauto": [_phase_tsauto_a],
               "plan": [_phase_plan_e], "voice": [_phase_voice],
@@ -1909,9 +1918,10 @@ def run(ctx, args):
               "apclock": [_phase_apclock],                             # Auto Power holds on a clock fault
               "aplaw": [_phase_aplaw],                                 # Auto Power does not ratchet (peer deaf)
               "tsair": [_phase_tsair_g],                                 # the reply leg on air (HackRF SOP)
+              "bulk": [_phase_bulk_l],                                 # #129: long-train loss per airing
               "all": [_phase_call, _phase_pb, _phase_ts, _phase_plan]}.get(what)
     if phases is None:
-        ctx.log("what= must be call, pb, ts, tsnet, tsstage, tsauto, plan, ping, tsramp, tsback, arq, flag, conover, apclock, aplaw, tsair, voice (the control arm) or all "
+        ctx.log("what= must be call, pb, ts, tsnet, tsstage, tsauto, plan, ping, tsramp, tsback, arq, flag, conover, apclock, aplaw, tsair, bulk, voice (the control arm) or all "
                 "(got %r)" % what)
         return 1
 
@@ -2350,6 +2360,139 @@ def _phase_tsair(ctx, settle, lna=None, vga=None, slave_pwr=None):
     return True
 
 
+# BULK TRANSPORT LOSS (#129 S2a). The hybrid pairing airs an ML-KEM-1024 key or ciphertext (1,568 B + a 16-B trailer)
+# as ~160 rate-1/2 blocks after its frame, where a control message is at most 8; whether a long train survives decides
+# how many airings a pairing needs. Each trial arms the receiver's bulk park (`ctl bulk rx`), airs the test blob TWICE
+# from the sender (`ctl bulk tx <len> <level>`: a bulk-only over, a known pattern), and reads the park after each
+# airing: what the FIRST airing delivered, and whether the two together hold every block (the park accumulates, as the
+# pairing will). Every parked unit is checked against the pattern (`bad` = a block whose CRC-16 passed but is wrong — it
+# must stay 0; `crcbad` = blocks the CRC rejected).
+# Both directions, each level (`levels=p6,vlow`: p<n> = n/8 of Very Low, the pairing ladder's window 0), n trials each,
+# interleaved. The control, first and last: the receiver armed through the same window with NOTHING keyed must park
+# nothing (an instrument that counts without a sender is no instrument). The plan's gate: a pairing-power level
+# completes within 2 airings in every trial.
+BULK_LEN = 1584
+_BULK_TX = re.compile(r"bulk tx: ok=(\d+) over_ms=(\d+) key_ms=(\d+) unkey_ms=(\d+) rearm_ms=(\d+) naks=\+(\d+) "
+                      r"pl1=0x([0-9a-fA-F]+)(?: khz=(\d+))?")
+_BULK_RX = re.compile(r"bulk rx: armed=(\d) hdr=(\d+) hdrflag=(\d+) hdrbad=(\d+) parked=(\d+) dup=(\d+) crcbad=(\d+) "
+                      r"tail=(\d+) moved=(\d+) lone=(\d+) conflict=(\d+) flag=(\d+) span_ms=(\d+)")
+_BULK_BLK = re.compile(r"units=(\d+)/(\d+) missing=(\d+) bad=(\d+) complete=(\d)")
+# #139: WHICH units the armed park lacks (ctl_bulk.inc.c, ctlb_bulk_list: "N units [a,b,...]"); absent on older firmware
+_BULK_LACK = re.compile(r"armed park lacks (\d+) units?(?: \[([0-9,.]*)\])?")
+_BULK_KEYS = ("armed", "hdr", "hdrflag", "hdrbad", "parked", "dup", "crcbad", "tail", "moved", "lone", "conflict", "flag",
+              "span")
+
+
+def bulk_parse(text):
+    """The receiver's `ctl bulk` report as a dict, or None when it did not answer with one."""
+    a = _BULK_RX.search(text or "")
+    if not a:
+        return None
+    d = dict(zip(_BULK_KEYS, (int(x) for x in a.groups())))
+    b = _BULK_BLK.search(text)
+    if b:
+        d.update(zip(("got", "want", "missing", "bad", "complete"), (int(x) for x in b.groups())))
+    k = _BULK_LACK.search(text)
+    if k:
+        d["lack"] = int(k.group(1))
+        d["lacklist"] = [int(x) for x in (k.group(2) or "").split(",") if x.isdigit()]
+    return d
+
+
+def _bulk_trial(ctx, tx, rx, lvl, tag, airings=2, key=True, seed=0):
+    """One trial: arm, `airings` overs (or the same window unkeyed), read after each. Returns [(tx, rx)] or None.
+    seed= picks the measurement pattern on both radios (0 = the pattern every earlier run used): a unit lost every airing
+    that stays at its index under another seed is a position on the air; one that moves is the bytes (#139)."""
+    r = B.mon(rx, "ctl bulk rx %d %d" % (BULK_LEN, seed), read_secs=8) or ""
+    if "ARMED" not in r:
+        ctx.log("     %s  receiver did not arm — VOID: %s" % (tag, " ".join(r.split())[:80]))
+        return None
+    out = []
+    try:
+        if not key:                                       # the arena refuses the RF tape while the park holds it
+            t = B.mon(rx, "rf tape", read_secs=6) or ""
+            ctx.log("     %s  `rf tape` while armed: %s" % (tag, "REFUSED (ok)" if "refused" in t else "⛔ " + " ".join(t.split())[:70]))
+            if "refused" not in t:
+                return None
+        for a in range(airings):
+            m = None
+            if key:
+                # the over is ~12 s of SILENCE on the console between "KEYING" and the result line: the read must outlast
+                # it (idle_gap), or it ends early, the result is lost, and the next command lands mid-over — a console
+                # byte aborts an over (#240). Measured 2026-12-04: every trial VOID until this.
+                m = _BULK_TX.search(B.mon(tx, "ctl bulk tx %d %s %d" % (BULK_LEN, lvl, seed), read_secs=60, idle_gap=40) or "")
+            else:
+                time.sleep(16)                            # one over's length, nothing keyed
+            time.sleep(2)
+            d = bulk_parse(B.mon(rx, "ctl bulk", read_secs=8))
+            if d is None or (key and m is None):
+                ctx.log("     %s  airing %d: a radio did not answer — VOID" % (tag, a + 1))
+                return None
+            out.append((m, d))
+            ctx.log("     %s  airing %d: %s  ->  units %d/%d missing %d  bad %d  crcbad %d  tail %d  moved %d lone %d  dup %d  "
+                    "hdr %d (flag %d)  span %d ms%s"
+                    % (tag, a + 1,
+                       ("tx ok=%s %s ms naks+%s @%s kHz" % (m.group(1), m.group(2), m.group(6), m.group(8) or "?")) if m else "nothing keyed",
+                       d.get("got", -1), d.get("want", -1), d.get("missing", -1), d.get("bad", -1), d["crcbad"], d["tail"],
+                       d["moved"], d["lone"], d["dup"], d["hdr"], d["hdrflag"], d["span"],
+                       "  COMPLETE" if d.get("complete") else
+                       ("  lacks %s" % d["lacklist"] if d.get("lacklist") else "")))
+    finally:
+        B.mon(rx, "ctl bulk off", read_secs=6)
+    return out
+
+
+def _phase_bulk(ctx, settle, n=3, levels="p6,vlow", pair="tx,rx", seeds="0", airings=2):
+    """pair= names the two bench radios (tx,rx by default; e.g. tx,m3 for #139's join leg); both directions run.
+    seeds= the measurement patterns to cycle through (0 = the original); airings= the overs per trial."""
+    import _common as C
+    lv = [x.strip() for x in levels.split(",") if x.strip()]
+    tags = [x.strip() for x in pair.split(",") if x.strip()]
+    sids = [C.by_tag(t) for t in tags]
+    if len(tags) != 2 or None in sids or sids[0] == sids[1]:
+        ctx.log("   => NOT RUN — pair= must name two different bench radios (got %r)" % pair); return False
+    sd = [int(x) for x in seeds.split(",") if x.strip().isdigit()] or [0]
+    a, b = sids
+    ctx.log("── BULK TRANSPORT LOSS: %d-B blob, %d airings per trial, levels %s, seeds %s, %s<->%s, n=%d per level per "
+            "direction per seed ──" % (BULK_LEN, airings, "/".join(lv), sd, tags[0], tags[1], n))
+    c0 = _bulk_trial(ctx, a, b, None, "control-first", key=False)
+    rows = []                                             # (dir, level, airing-1 got, want, flag, bad, complete-in-2)
+    for i in range(n):
+        for l in lv:
+          for seed in sd:
+            for tx, rx, dname in ((a, b, "%s->%s" % (tags[0], tags[1])), (b, a, "%s->%s" % (tags[1], tags[0]))):
+                t = _bulk_trial(ctx, tx, rx, l, "%s %s s%d #%d" % (dname, l, seed, i + 1), airings=airings, seed=seed)
+                if t is None:
+                    rows.append((dname, l, None)); continue
+                d1, d2 = t[0][1], t[-1][1]
+                rows.append((dname, l, (d1.get("got", 0), d1.get("want", 0), d2["crcbad"], d2.get("bad", 0),
+                                        d1.get("complete", 0), d2.get("complete", 0), d2["moved"] + d2["lone"],
+                                        d2["conflict"])))
+    c1 = _bulk_trial(ctx, a, b, None, "control-last", key=False)
+    ctl_ok = all(c is not None and all(d["hdr"] == 0 and d["parked"] == 0 and d["crcbad"] == 0 for _, d in c) for c in (c0, c1))
+    ctx.log("   => controls (armed, nothing keyed, first and last): %s" %
+            ("PASSED — nothing parked" if ctl_ok else "⛔ FAILED — the park moved with no sender (or a control was VOID)"))
+    gate = True
+    for l in lv:
+        for dname in ("%s->%s" % (tags[0], tags[1]), "%s->%s" % (tags[1], tags[0])):
+            rs = [r[2] for r in rows if r[0] == dname and r[1] == l]
+            ok = [r for r in rs if r is not None]
+            if not ok:
+                ctx.log("   %-7s %-5s VOID (no trial answered)" % (dname, l)); gate = False; continue
+            lost1 = [w - g for g, w, *_ in ok]
+            ctx.log("   %-7s %-5s n=%d/%d  airing 1: complete %d/%d, units lost %s (of %d)  |  after all: complete %d/%d  "
+                    "|  CRC-rejected %d, wrong-but-parked %d, placed without their header %d, conflicts %d"
+                    % (dname, l, len(ok), len(rs), sum(r[4] for r in ok), len(ok), lost1, ok[0][1],
+                       sum(r[5] for r in ok), len(ok), sum(r[2] for r in ok), sum(r[3] for r in ok),
+                       sum(r[6] for r in ok), sum(r[7] for r in ok)))
+            if l.startswith("p") and not (len(ok) == len(rs) and all(r[5] for r in ok)):
+                gate = False
+            if any(r[3] for r in ok):
+                ctx.log("   ⛔ %s %s: a parked unit differs from the pattern — a CRC-16 passed a wrong block" % (dname, l))
+    ctx.log("   => GATE (every pairing-power trial complete within %d airings): %s" % (airings, "MET" if gate else "NOT MET"))
+    return ctl_ok and all(r[2] is not None for r in rows)
+
+
 def _run_phases(ctx, phases, settle):
     results = []
     for fn in phases:
@@ -2602,6 +2745,31 @@ def selftest():
     if not _tn or "_tsnet_presync(ctx, slave, settle)" not in _tn.group(0) or \
             _tn.group(0).find("_tsnet_presync(") > _tn.group(0).find('master_asks("control-first")'):
         print("  _phase_tsnet: the net must be brought into step (_tsnet_presync) BEFORE control-first"); ok = False
+    # the bulk report parser on the firmware's own lines (ctl_bulk.inc.c): an armed park with its blob line, an unarmed
+    # one without, and a reply that is not a bulk report at all must read as None (absence is not zero)
+    armed = ("bulk rx: armed=1 hdr=8 hdrflag=0 hdrbad=0 parked=198 dup=190 crcbad=3 tail=8 moved=2 lone=1 conflict=0 flag=402 "
+             "span_ms=9876\n  blob len=1584 seg0=63/63 seg1=63/63 seg2=63/63 seg3=9/9\n  units=198/198 missing=0 bad=0 complete=1\n")
+    d = bulk_parse(armed)
+    if not d or d["parked"] != 198 or d["got"] != 198 or d["want"] != 198 or d["complete"] != 1 or d["crcbad"] != 3 or \
+            d["span"] != 9876 or d["moved"] != 2 or d["lone"] != 1 or d["tail"] != 8 or d["flag"] != 402:
+        print("  bulk_parse: the armed report misread: %r" % (d,)); ok = False
+    d = bulk_parse("bulk rx: armed=0 hdr=4 hdrflag=1 hdrbad=0 parked=0 dup=0 crcbad=0 tail=0 moved=0 lone=0 conflict=0 "
+                   "flag=0 span_ms=0\n")
+    if not d or d["armed"] != 0 or "got" in d or d["hdr"] != 4:
+        print("  bulk_parse: the unarmed report misread: %r" % (d,)); ok = False
+    d = bulk_parse(armed.replace("span_ms=9876\n", "span_ms=9876\n  armed park lacks 2 units [17,140]\n"))
+    if not d or d.get("lack") != 2 or d.get("lacklist") != [17, 140]:
+        print("  bulk_parse: #139 the missing-unit line misread: %r" % (d,)); ok = False
+    d = bulk_parse(armed.replace("span_ms=9876\n", "span_ms=9876\n  armed park lacks 9 units [1,2,3,4,5,6,7,8,...]\n"))
+    if not d or d.get("lack") != 9 or d.get("lacklist") != [1, 2, 3, 4, 5, 6, 7, 8]:
+        print("  bulk_parse: #139 a truncated missing list misread: %r" % (d,)); ok = False
+    if "lack" in (bulk_parse(armed) or {"lack": 1}):
+        print("  bulk_parse: #139 no missing-unit line must leave no 'lack' (older firmware)"); ok = False
+    if bulk_parse("ctl: unknown subcommand\n") is not None or bulk_parse(None) is not None:
+        print("  bulk_parse: a non-report must be None, never zeros"); ok = False
+    m = _BULK_TX.search("bulk tx: ok=1 over_ms=12345 key_ms=40 unkey_ms=120 rearm_ms=32 naks=+0 pl1=0x86 khz=440000")
+    if not m or m.group(1) != "1" or m.group(7).lower() != "86" or m.group(8) != "440000":
+        print("  _BULK_TX: the transmit line misread"); ok = False
     print("ctlqual selftest:", "PASS" if ok else "FAIL")
     return 0 if ok else 1
 

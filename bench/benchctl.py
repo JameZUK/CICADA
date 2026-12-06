@@ -717,18 +717,90 @@ def _note_cmd(serial, command):
 REENUM_WAIT_S = 15.0
 
 
-def _await_reenumeration(serial):
+def _await_reenumeration(serial, say=True):
     t0 = time.time()
     while time.time() - t0 < REENUM_WAIT_S:
         time.sleep(1.0)
         port = resolve(serial)
         if port is not None:
             r = _ACTIVE_RUN[0]
-            if r is not None:
+            if r is not None and say:
                 r.log("  ⚠ USB: %s was not enumerated; it came back on %s after %.1f s (transient drop — check the cable/hub)"
                       % (serial, port, time.time() - t0))
             return port
     return None
+
+
+SYNC_FAILED = "!! SYNC FAILED"     # mon_client's reply when its ping got no pong: the command itself was NOT sent
+_SILENT = set()                    # serials whose re-send also went unanswered: no more re-sends until one answers
+
+
+def _cmd_delivered(serial, port, command, **kw):
+    """THE ONE way a command reaches a bench radio: mon() and every RadioMon go through it.
+
+    A command that never reached the radio is sent ONCE more, on the port as it is after a bounded wait
+    (REENUM_WAIT_S). Never reaching it means the write failed (EIO: the hub disabled the port under it) or the client's
+    ping got no pong (`!! SYNC FAILED`: the client sends nothing after a failed sync), so the second send cannot execute
+    anything twice. Any other error propagates and any other reply is returned as it is; a second failure is returned
+    or raised as before — a radio that stays gone is still refused, or its PA UNKNOWN. Operator 2026-12-05, after the
+    hub dropped a bench member's port for 1-2 s again and again ("disabled by hub (EMI?)") while the radios keyed their own
+    background traffic: "that radio should still respond". It did, within 2 s; the preflight refused the run ("no
+    answer") and the teardown called it unsafe because a read landed in the gap, outside mon()'s retry.
+    A radio that stays silent is not dropping: once a re-send to it also goes unanswered, it gets ONE send per command
+    (_SILENT) until it answers again, so a dead console costs a run one wasted re-send, not one per command (2026-12-05
+    13:34Z: a console that died mid-run doubled every command of the teardown)."""
+    from mon_client import Mon
+    try:
+        r = Mon(port).cmd(command, **kw)
+        if not (isinstance(r, str) and r.startswith(SYNC_FAILED)):
+            _SILENT.discard(serial)
+            return r
+        why = "no pong"
+    except Exception as e:
+        if "write failed" not in str(e):
+            raise
+        why, r = str(e), None
+    if serial in _SILENT:                    # it did not answer the last re-send either: this one stands as it is
+        if r is None:
+            raise BenchError("radio %s: `%s` not delivered (%s) — silent since an earlier re-send" % (serial, command, why))
+        return r
+    port2 = _await_reenumeration(serial, say=False)
+    if port2 is None:
+        if r is None:
+            raise BenchError("radio %s: `%s` not delivered (%s) and the port did not come back" % (serial, command, why))
+        return r
+    run = _ACTIVE_RUN[0]
+    if run is not None:
+        run.log("  ⚠ USB: `%s` to %s not delivered (%s) — sent once more on %s" % (command, serial, why, port2))
+    try:
+        r2 = Mon(port2).cmd(command, **kw)
+    except Exception as e:
+        if "write failed" in str(e):
+            _SILENT.add(serial)
+        raise
+    if isinstance(r2, str) and r2.startswith(SYNC_FAILED):
+        _SILENT.add(serial)
+        if run is not None:
+            run.log("  ⚠ USB: %s did not answer the re-send either — one send per command until it answers" % serial)
+    else:
+        _SILENT.discard(serial)
+    return r2
+
+
+class RadioMon:
+    """A console to ONE bench radio, named by its SERIAL, for the helpers that take a connection object (knob_check,
+    sct_version, sct_reinit, fh_clear_home, ts_quiet). Each cmd() finds the port NOW (port_wait) and goes through
+    _cmd_delivered, the one retry mon() has — so a 1-2 s hub drop costs one re-send, not a refused preflight or an
+    unsafe teardown. close() is a no-op: no port is held between commands. selftest T39 holds the preflight, the
+    teardown and the recipes to it."""
+    def __init__(self, serial):
+        self.serial = serial
+
+    def cmd(self, command, **kw):
+        return _cmd_delivered(self.serial, port_wait(self.serial), command, **kw)
+
+    def close(self):
+        pass
 
 
 def port_wait(serial):
@@ -752,13 +824,12 @@ def mon(serial, command, read_secs=12, idle_gap=None):
     after the delta check shipped: codecack clears faults between phases (by design, to count them
     per phase), so a correct run was flagged SUSPECT. A guard that cannot tell a deliberate clear
     from a reset is a false-alarm generator, and this is the only place that sees every command."""
-    from mon_client import Mon
     port = port_wait(serial)
     if is_fault_clear(command) and serial in _FAULT_BASE:
         _FAULT_BASE[serial] = 0
     if is_fh_enable_write(command) and serial not in _FH_EN0:
         # read the persisted FH enable BEFORE this run's first `hop on|off` changes it (teardown restores it)
-        mm = FH_EN_RE.search(Mon(port).cmd("hop", read_secs=10) or "")
+        mm = FH_EN_RE.search(_cmd_delivered(serial, port, "hop", read_secs=10) or "")
         if mm:
             _FH_EN0[serial] = mm.group(1); journal_save()
         else:
@@ -766,33 +837,20 @@ def mon(serial, command, read_secs=12, idle_gap=None):
             if r is not None:
                 r.log("  ⚠ FH enable of %s UNREADABLE before `%s` (firmware without fh= in `hop`?) — the teardown cannot "
                       "restore it" % (serial, command))
-    _pwr_note(serial, command, lambda: Mon(port).cmd("cfg show", read_secs=12, idle_gap=5))   # the saved Tx Power
-    _cc_note(serial, command, lambda: Mon(port).cmd("dmr2 cc", read_secs=6))                  # the saved colour code
+    _pwr_note(serial, command, lambda: _cmd_delivered(serial, port, "cfg show", read_secs=12, idle_gap=5))  # saved Tx Power
+    _cc_note(serial, command, lambda: _cmd_delivered(serial, port, "dmr2 cc", read_secs=6))   # the saved colour code
     _note_cmd(serial, command)                            # what the teardown must put back
     if is_wipe(command):                                  # save the ring BEFORE it is destroyed
         _note_wipe(serial, save_fault_ring(serial, "reset" if "reset" in str(command).lower() else "dfu")[0])
-    m = Mon(port)
     kw = {"read_secs": read_secs}
     if idle_gap:
         kw["idle_gap"] = idle_gap
     # No `cfg save` guard here: the run's time-sync pause is `rtc sync pause`, a RAM-only flag the settings store never
     # reads, so no save — the console's or the firmware's own auto-save (armed by any console setter, `chan tone`,
     # `audio ste`) — can persist it. (A pause that was the operator's saved Time Sync itself was persisted that way.)
-    try:
-        return m.cmd(command, **kw)
-    except Exception as e:
-        # the port vanished under a WRITE (EIO: "write failed") — the bytes never reached the radio,
-        # so one retry on the re-enumerated port cannot double-execute anything. Reads, timeouts and every other error
-        # still propagate. Logged like the not-enumerated case (REENUM_WAIT_S).
-        if "write failed" not in str(e):
-            raise
-        port = _await_reenumeration(serial)
-        if port is None:
-            raise
-        r = _ACTIVE_RUN[0]
-        if r is not None:
-            r.log("  ⚠ USB: write to %s failed (%s) — retried once on %s" % (serial, e, port))
-        return Mon(port).cmd(command, **kw)
+    # A command that never reached the radio (the port vanished under the write, or the sync got no pong) is sent once
+    # more by _cmd_delivered — the one retry, shared with every RadioMon.
+    return _cmd_delivered(serial, port, command, **kw)
 
 
 class BenchError(RuntimeError):
@@ -1603,7 +1661,6 @@ def preflight(run, rx_required=True, stock_role=None, keep_ts=False, all_members
     otherwise prepared like the others (FH cleared, time sync paused, knobs, clock), because its own transmissions would
     land in the run's measurement. A remote radio that cannot be reached is refused, whatever the recipe."""
     import benchlib as B
-    from mon_client import Mon
     ok, info = True, {}
     _DIGESTS = {}                         # each radio's plan digest, compared once every radio is read
     _LIVE_IDS = {}                        # each radio's DMR ID, as it reports it
@@ -1648,7 +1705,7 @@ def preflight(run, rx_required=True, stock_role=None, keep_ts=False, all_members
                 continue
             run.log("  PREFLIGHT %s (%s): NOT ENUMERATED" % (role, sid)); ok = False; continue
         try:
-            r = Mon(port_wait(sid)).cmd("id", read_secs=12)
+            r = RadioMon(sid).cmd("id", read_secs=12)
         except Exception as e:
             run.log("  PREFLIGHT %s (%s): no answer (%s)" % (role, sid, e)); ok = False; continue
         build = ""
@@ -1667,14 +1724,14 @@ def preflight(run, rx_required=True, stock_role=None, keep_ts=False, all_members
         info[role] = {"serial": sid, "port": port, "build": build}
         run.log("  PREFLIGHT %s (%s) %s build=%s%s" % (role, sid, port, build, "  (a member this run does not use)" if spare else ""))
         try:
-            _dm = DMRID_RE.search(Mon(port_wait(sid)).cmd("dmrid", read_secs=8) or "")
+            _dm = DMRID_RE.search(RadioMon(sid).cmd("dmrid", read_secs=8) or "")
         except Exception:
             _dm = None
         _LIVE_IDS[sid] = int(_dm.group(1)) if _dm else None
         # FAULT BASELINE — see parse_faults(). Without this, teardown cannot tell a
         # fault raised by THIS run from one left over from a previous one.
         try:
-            _fc, _fl = parse_faults(Mon(port_wait(sid)).cmd("fault", read_secs=10))
+            _fc, _fl = parse_faults(RadioMon(sid).cmd("fault", read_secs=10))
         except Exception:
             _fc, _fl = None, ""
         _FAULT_BASE[sid] = _fc
@@ -1693,7 +1750,7 @@ def preflight(run, rx_required=True, stock_role=None, keep_ts=False, all_members
         # per-call guard tripped. Check it up front, name
         # the radio, and refuse — a run that cannot produce an admissible call should not start.
         try:
-            v = B.sct_version(Mon(port_wait(sid)))
+            v = B.sct_version(RadioMon(sid))
             if v == B.SCT_REQUIRED:
                 run.log("  PREFLIGHT %s SCT %s — OK" % (role, v))
             elif v is None and role == "rx" and not rx_required:
@@ -1714,7 +1771,7 @@ def preflight(run, rx_required=True, stock_role=None, keep_ts=False, all_members
                 # Try the free, non-destructive thing before condemning a working baseband.
                 run.log("  PREFLIGHT %s (%s): SCT boot-0 bank did not answer — re-initialising"
                         " (bank cycle, NOT a reflash)" % (role, sid))
-                v = B.sct_reinit(Mon(port_wait(sid)))
+                v = B.sct_reinit(RadioMon(sid))
                 if v == B.SCT_REQUIRED:
                     run.log("  PREFLIGHT %s SCT %s — recovered by re-init" % (role, v))
                 else:
@@ -1738,18 +1795,18 @@ def preflight(run, rx_required=True, stock_role=None, keep_ts=False, all_members
         # (fhrejoin/fhreboot/hopauto/hopidle) arms its OWN `hop range` in its body — so a clear here
         # only drops a stale arm they were about to overwrite. Mirrors the require_sct guardrail.
         try:
-            if not fh_clear_home(Mon(port_wait(sid)), run.log, "PREFLIGHT %s" % role, sid):
+            if not fh_clear_home(RadioMon(sid), run.log, "PREFLIGHT %s" % role, sid):
                 ok = False
         except Exception as _fe:
             run.log("  PREFLIGHT %s (%s): FH check failed (%s)" % (role, sid, _fe)); ok = False
         try:
-            _pd = PLAN_DIGEST.search(Mon(port_wait(sid)).cmd("plan", read_secs=10) or "")
+            _pd = PLAN_DIGEST.search(RadioMon(sid).cmd("plan", read_secs=10) or "")
             _DIGESTS[sid] = _pd.group(1) if _pd else None
         except Exception:
             _DIGESTS[sid] = None
         if not keep_ts:
             try:
-                if not ts_quiet(Mon(port_wait(sid)), run.log, "PREFLIGHT %s" % role, sid):
+                if not ts_quiet(RadioMon(sid), run.log, "PREFLIGHT %s" % role, sid):
                     ok = False
             except Exception as _te:
                 run.log("  PREFLIGHT %s (%s): time-sync pause failed (%s)" % (role, sid, _te)); ok = False
@@ -1763,7 +1820,7 @@ def preflight(run, rx_required=True, stock_role=None, keep_ts=False, all_members
     for role, _sid in bench_ids():
         if role not in info:
             continue
-        if not knob_check(Mon(port_wait(_sid)), run.log, "PREFLIGHT %s" % role, role=role):
+        if not knob_check(RadioMon(_sid), run.log, "PREFLIGHT %s" % role, role=role):
             ok = False
     if len(_DIGESTS) >= 2:
         info["plan_net"] = plan_net_check(dict(_DIGESTS), run.log)     # a warning, never a refusal
@@ -1905,8 +1962,7 @@ def cmd_run(ns):
                 # a knob left off its default is not the radio the operator had — the same
                 # verdict make_safe gives an unconfirmed time-sync or test-tone restore. It used to be logged and dropped.
                 try:
-                    from mon_client import Mon as _M
-                    if not knob_check(_M(_port), run.log, "teardown %s" % _role, role=_role):
+                    if not knob_check(RadioMon(_sid), run.log, "teardown %s" % _role, role=_role):
                         safe = False
                         run.log("  ⚠ teardown %s: a sticky knob is NOT confirmed at its default — run not safe" % _role)
                 except Exception as _e:
@@ -2038,7 +2094,6 @@ def cmd_knobs(ns):
     Read-only by default and it never keys the PA, so it is safe to run any time - including while
     deciding whether earlier numbers are trustworthy. Reports only; use --fix to restore.
     """
-    from mon_client import Mon
     bad = 0
     for role, sid in bench_ids():
         port = resolve(sid)
@@ -2046,7 +2101,7 @@ def cmd_knobs(ns):
             print("  %s (%s): NOT ENUMERATED" % (role, sid)); bad += 1; continue
         print("  %s (%s) %s" % (role, sid, port))
         n = len([k for k in RF_KNOB_DEFAULTS if k[3] in (role, "both")])
-        if not knob_check(Mon(port), lambda m: print(m), role, restore=ns.fix, role=role):
+        if not knob_check(RadioMon(sid), lambda m: print(m), role, restore=ns.fix, role=role):
             bad += 1
         elif n:
             print("      all %d sticky knobs at their firmware defaults" % n)

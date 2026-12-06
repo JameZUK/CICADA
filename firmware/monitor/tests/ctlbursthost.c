@@ -7,6 +7,9 @@
 #include <stdio.h>
 #include <string.h>
 
+/* every route records whether it said it was inside (inflight) while it held the park: ctlb_bulk_disarm waits on it */
+static unsigned g_probe_n, g_probe_out;
+#define CTLB_BULK_ROUTE_PROBE(b) (g_probe_n++, g_probe_out += (b)->inflight ? 0u : 1u)
 #include "ctl_burst.inc.c"
 
 static int fails;
@@ -255,9 +258,165 @@ static void t_response(void)
     CK(!ctlb_resp_parse(h, &d, &s, &c, &t), "a Response parse refuses a data header");
 }
 
+/* 9. BULK (#129): self-checked units, the segment header, and the receive router that places a block by its CRC */
+static uint8_t g_blob[CTLB_BULK_MAX];
+#define SESS 0x3Cu
+static uint8_t bulk_pat(unsigned i) { return (uint8_t)(i * 37u + (i >> 8) * 11u + 0x5Au); }
+static void t_bulk_hdr(void)
+{
+    uint8_t h[CTLB_HDR_LEN], blk[CTLB_BLK_LEN];
+    ctlb_bulk_tail bt = { g_blob, 1584u, SESS };
+    unsigned i;
+    for (i = 0; i < CTLB_BULK_MAX; i++) g_blob[i] = bulk_pat(i);
+    CK(CTLB_BULK_NUNITS(1584u) == 198u && CTLB_BULK_NSEG(1584u) == 4u, "1584 B = 198 units in 4 segments");
+    CK(ctlb_bulk_seg_units(1584u, 0) == 63u && ctlb_bulk_seg_units(1584u, 3) == 9u && ctlb_bulk_seg_units(1584u, 4) == 0u,
+       "63 + 63 + 63 + 9 units");
+    CK(ctlb_blocks_for(ctlb_bulk_seg_len(1584u, 0)) == 64u, "a full segment is 63 unit blocks + the SCT's CRC-32 block");
+    CK(ctlb_bulk_bursts(&bt) == 4u + 64u * 3u + 10u, "bursts = 4 headers + 202 blocks (%u)", ctlb_bulk_bursts(&bt));
+    CK(ctlb_bulk_bursts(0) == 0u, "no tail, no bursts");
+    ctlb_bulk_hdr_build(h, 0x000009u, 0x107A8Bu, ctlb_bulk_seg_len(1584u, 3), 3u, 1);
+    CK((h[0] & 0x0Fu) == CTLB_DPF_CONFIRMED && (h[0] & CTLB_HDR_A) == 0u, "confirmed data, A = 0");
+    CK((h[1] & 0xF0u) == CTLB_SAP_BULK && (h[8] & 0x7Fu) == 10u && ((h[9] >> 4) & 7u) == 3u, "SAP 9, 10 blocks, N(S) 3");
+    /* a unit block: DBSN, the 8 blob bytes, the CRC-16 over (session, segment, index, unit) */
+    ctlb_bulk_block_fill(blk, &bt, 2u, 5u);
+    CK(blk[0] == (5u << 1) && blk[1] == 0u, "DBSN 5, CRC-9 slot zero");
+    CK(memcmp(blk + 2, g_blob + (2u * 63u + 5u) * 8u, 8) == 0, "unit 2*63+5 carries its 8 blob bytes");
+    CK((((unsigned)blk[10] << 8) | blk[11]) == ctlb_bulk_crc(SESS, 2u, 5u, blk + 2), "its CRC-16 follows");
+    CK(ctlb_bulk_crc(SESS, 2u, 5u, blk + 2) != ctlb_bulk_crc(SESS, 1u, 5u, blk + 2), "the CRC depends on the segment");
+    CK(ctlb_bulk_crc(SESS, 2u, 5u, blk + 2) != ctlb_bulk_crc(SESS ^ 1u, 2u, 5u, blk + 2), "... and on the session");
+    ctlb_bulk_block_fill(blk, &bt, 3u, 9u);
+    { int z = 1; for (i = 2; i < CTLB_BLK_LEN; i++) z &= blk[i] == 0u; CK(z && blk[0] == (9u << 1), "past the units: the CRC-32 block, zeros"); }
+    /* the last unit is zero-padded past the blob */
+    { ctlb_bulk_tail t2 = { g_blob, 1583u, SESS };
+      ctlb_bulk_block_fill(blk, &t2, 3u, 8u);
+      CK(blk[2 + 7] == 0u && blk[2] == g_blob[197u * 8u], "the last unit is padded with zeros past the blob"); }
+}
+
+/* feed one burst the way lc77_note hands it: FrameProperty + body */
+static ctlb_bulk_rx g_b;
+static ctlb_bulk_park g_park;
+static int feed(uint8_t fp, const uint8_t *body, unsigned len) { return ctlb_bulk_route(&g_b, fp, body, len, 1000u); }
+static void bulk_reset(int armed, unsigned len)
+{ memset(&g_b, 0, sizeof g_b); g_b.cur = CTLB_BULK_CUR_NONE; memset(&g_park, 0, sizeof g_park);
+  g_park.len = (uint16_t)len; g_park.sess = SESS; g_b.park = armed ? &g_park : 0; }
+/* air segment s: its header (unless lost), then blocks 0..units (the last is the CRC-32 block), except [lose_lo, lose_hi);
+ * `hit` corrupts one byte of block `hit_i` (or none when hit_i is -1) */
+static void air_seg(unsigned s, unsigned len, uint8_t sess, int hdr, unsigned lose_lo, unsigned lose_hi, int hit_i, unsigned hit_byte)
+{
+    uint8_t h[CTLB_HDR_LEN], blk[CTLB_BLK_LEN];
+    ctlb_bulk_tail bt = { g_blob, len, sess };
+    unsigned nb = ctlb_blocks_for(ctlb_bulk_seg_len(len, s)), i;
+    ctlb_bulk_hdr_build(h, 9u, 0x107A8Bu, ctlb_bulk_seg_len(len, s), s, 1);
+    if (hdr) CK(feed(CTLB_FP_HEADER, h, CTLB_HDR_LEN) == 1, "a bulk header is the router's");
+    for (i = 0; i < nb; i++) {
+        if (i >= lose_lo && i < lose_hi) continue;
+        ctlb_bulk_block_fill(blk, &bt, s, i);
+        if ((int)i == hit_i) blk[hit_byte] ^= 0x04u;
+        (void)feed((uint8_t)(CTLB_FP_RATE12 | CTLB_FP_FAILED), blk, CTLB_BLK_LEN);   /* marked, like the bench: no verdict */
+    }
+}
+static void air_all(unsigned len, uint8_t sess) { unsigned s; for (s = 0; s < CTLB_BULK_NSEG(len); s++) air_seg(s, len, sess, 1, 0, 0, -1, 0); }
+static int park_is_blob(unsigned len)
+{   /* every parked unit holds the blob's bytes (zeros past its end) */
+    unsigned u, j;
+    for (u = 0; u < CTLB_BULK_NUNITS(len); u++) {
+        if (!ctlb_bulk_seen(&g_park, u)) continue;
+        for (j = 0; j < CTLB_BULK_UNIT; j++)
+            if (g_park.unit[u][j] != (u * 8u + j < len ? g_blob[u * 8u + j] : 0u)) return 0;
+    }
+    return 1;
+}
+static void t_bulk_route(void)
+{
+    const unsigned L = 1584u;
+    uint8_t ch[CTLB_HDR_LEN], cb[CTLB_BLK_LEN], term[9] = {0}, msg[20];
+    unsigned i;
+    for (i = 0; i < 20u; i++) msg[i] = (uint8_t)(0xC0u + i);
+
+    /* unarmed: a train's blocks are the router's (never the stash's), a block outside a train goes to the stash */
+    bulk_reset(0, L);
+    air_all(L, SESS);
+    CK(g_b.hdr == 4u && g_b.blk == 0u, "unarmed: 4 headers seen, nothing parked (hdr %u blk %u)", g_b.hdr, g_b.blk);
+    CK(feed(CTLB_T_TERM, term, 9u) == 0 && g_b.cur == CTLB_BULK_CUR_NONE, "the terminator ends the train");
+    ctlb_block_fill(cb, msg, 20u, 0u);
+    CK(feed(CTLB_FP_RATE12, cb, CTLB_BLK_LEN) == 0, "unarmed, outside a train: a block is the stash's");
+
+    /* one whole airing parks every unit, in order: the park IS the blob */
+    bulk_reset(1, L);
+    air_all(L, SESS);
+    CK(ctlb_bulk_have(&g_park) == 198u && g_b.blk == 198u && park_is_blob(L), "one airing: 198 units, the blob (have %u)", ctlb_bulk_have(&g_park));
+    CK(g_b.tail == 4u && g_b.crcbad == 0u, "each segment's CRC-32 block counted as tail (%u), none bad (%u)", g_b.tail, g_b.crcbad);
+    CK(g_b.flag == 202u, "the SCT's mark counted on every block (%u) and judged nothing", g_b.flag);
+    CK(g_probe_n >= 206u && g_probe_out == 0u && g_b.inflight == 0u,
+       "★ every route is marked inside while it holds the park (%u routes, %u unmarked) and clears it after (%u)",
+       g_probe_n, g_probe_out, g_b.inflight);
+    air_seg(1, L, SESS, 1, 0, 0, -1, 0);
+    CK(g_b.dup == 63u && g_b.conflict == 0u, "a repeat airing of a segment is all duplicates (dup %u)", g_b.dup);
+
+    /* a damaged block is dropped, not kept, and a later airing fills its place */
+    bulk_reset(1, L);
+    air_seg(0, L, SESS, 1, 0, 0, 7, 5);                     /* a payload byte of block 7 */
+    air_seg(1, L, SESS, 1, 0, 0, 11, 10);                   /* a CRC byte of block 11 */
+    air_seg(2, L, SESS, 1, 0, 0, 20, 0);                    /* the DBSN of block 20: it reads as block 18 */
+    CK(g_b.crcbad == 3u, "★ three damaged blocks rejected (crcbad %u)", g_b.crcbad);
+    CK(!ctlb_bulk_seen(&g_park, 7u) && !ctlb_bulk_seen(&g_park, 63u + 11u) && !ctlb_bulk_seen(&g_park, 126u + 20u) && park_is_blob(L),
+       "★ none of them parked, everything parked is right");
+    CK(ctlb_bulk_seen(&g_park, 126u + 21u), "the block after a wrong DBSN still lands: one block lost, not the segment");
+    air_all(L, SESS);
+    CK(ctlb_bulk_have(&g_park) == 198u && park_is_blob(L), "the next airing fills the three places");
+
+    /* a lost segment header costs no block: the CRC finds the segment */
+    bulk_reset(1, L);
+    air_seg(0, L, SESS, 1, 0, 0, -1, 0);
+    air_seg(1, L, SESS, 0, 0, 0, -1, 0);                    /* segment 1's header lost: the train still names 0 */
+    CK(ctlb_bulk_have(&g_park) == 126u && park_is_blob(L) && g_b.moved == 63u, "★ segment 1 placed under segment 0's name (have %u, moved %u)", ctlb_bulk_have(&g_park), g_b.moved);
+    CK(feed(CTLB_T_TERM, term, 9u) == 0, "the train ends");
+    air_seg(2, L, SESS, 0, 0, 0, -1, 0);                    /* a header lost with no train open: armed, still placed */
+    CK(ctlb_bulk_have(&g_park) == 189u && g_b.lone == 63u && park_is_blob(L), "★ a block outside any train is placed when armed (lone %u)", g_b.lone);
+
+    /* control traffic is untouched: a control header + blocks go to the stash, before and after a bulk train */
+    bulk_reset(1, L);
+    ctlb_hdr_build(ch, 9u, 0x107A8Bu, 2u, 1);
+    CK(feed(CTLB_FP_HEADER, ch, CTLB_HDR_LEN) == 0, "a control header is the stash's");
+    ctlb_block_fill(cb, msg, 20u, 0u);
+    CK(feed(CTLB_FP_RATE12, cb, CTLB_BLK_LEN) == 0, "a control block is the stash's (its CRC checks nowhere)");
+    air_seg(0, L, SESS, 1, 0, 0, -1, 0);
+    CK(feed(CTLB_FP_HEADER, ch, CTLB_HDR_LEN) == 0 && g_b.cur == CTLB_BULK_CUR_NONE, "a control header ends the train");
+    CK(feed(CTLB_FP_RATE12, cb, CTLB_BLK_LEN) == 0, "and its blocks go to the stash again");
+    { uint8_t rh[CTLB_HDR_LEN]; ctlb_resp_build(rh, 1, 2, 4, CTLB_RESP_ACK_CLS, CTLB_RESP_ACK_TYP, 0u);
+      CK(feed(CTLB_FP_HEADER, rh, CTLB_HDR_LEN) == 0, "a Response header is not bulk"); }
+
+    /* another session's blob is never mixed in */
+    bulk_reset(1, L);
+    air_all(L, (uint8_t)(SESS ^ 0x81u));
+    CK(ctlb_bulk_have(&g_park) == 0u && g_b.crcbad == 198u, "★ another session's 198 units all rejected (crcbad %u)", g_b.crcbad);
+
+    /* accumulation: two airings that each lose different blocks complete the blob */
+    bulk_reset(1, L);
+    for (i = 0; i < 4u; i++) air_seg(i, L, SESS, 1, 10, 30, -1, 0);
+    CK(ctlb_bulk_have(&g_park) == 198u - 20u * 3u - 0u, "airing 1 loses blocks 10..29 of each segment (have %u)", ctlb_bulk_have(&g_park));
+    /* #139: WHICH units — the count and the first indices, in order (segment 0's 10..17 first) */
+    { uint8_t m[8]; unsigned n = ctlb_bulk_missing(&g_park, m, sizeof m), k, inorder = 1;
+      for (k = 0; k < 8u; k++) inorder = inorder && m[k] == (uint8_t)(10u + k);
+      CK(n == 60u && inorder, "★ #139 the park lists what it lacks: %u units, first %u..%u", n, m[0], m[7]);
+      CK(ctlb_bulk_missing(&g_park, m, 0u) == 60u, "a zero-length list still counts them"); }
+    for (i = 0; i < 4u; i++) air_seg(i, L, SESS, 1, 40, 64, -1, 0);
+    CK(ctlb_bulk_have(&g_park) == 198u && park_is_blob(L), "★ airing 2, losing others, completes it");
+    { uint8_t m[8]; CK(ctlb_bulk_missing(&g_park, m, sizeof m) == 0u, "a whole park lacks nothing"); }
+
+    /* a flagged or impossible header still opens a train (its N(S) is not trusted) */
+    bulk_reset(1, L);
+    { uint8_t h[CTLB_HDR_LEN]; ctlb_bulk_hdr_build(h, 9u, 0x107A8Bu, ctlb_bulk_seg_len(L, 0), 0u, 1);
+      CK(feed((uint8_t)(CTLB_FP_HEADER | CTLB_FP_FAILED), h, CTLB_HDR_LEN) == 1 && g_b.hdr_flag == 1u && g_b.cur == CTLB_BULK_CUR_ANY, "flagged header: a train, segment unknown");
+      air_seg(0, L, SESS, 0, 0, 0, -1, 0);
+      CK(ctlb_bulk_have(&g_park) == 63u && g_b.moved == 63u, "its blocks still land by CRC (have %u)", ctlb_bulk_have(&g_park));
+      ctlb_bulk_hdr_build(h, 9u, 0x107A8Bu, ctlb_bulk_seg_len(L, 0), 6u, 1);
+      CK(feed(CTLB_FP_HEADER, h, CTLB_HDR_LEN) == 1 && g_b.hdr_bad == 1u, "N(S) 6 is no segment of a 1600-B blob"); }
+}
+
 int main(void)
 {
-    t_constants(); t_header(); t_segment(); t_burst(); t_reassembly(); t_roundtrip(); t_classify(); t_response();
+    t_constants(); t_header(); t_segment(); t_burst(); t_reassembly(); t_roundtrip(); t_classify(); t_response(); t_bulk_hdr(); t_bulk_route();
     if (fails) { printf("ctlbursthost: %d FAILED\n", fails); return 1; }
     printf("ctlbursthost: all checks passed (hdr %u B, block %u B, max %u B / %u blocks)\n",
            CTLB_HDR_LEN, CTLB_BLK_LEN, CTLB_MAX_MSG, CTLB_MAX_BLOCKS);

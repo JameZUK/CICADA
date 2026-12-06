@@ -14,10 +14,13 @@
  * exists to establish. Sending them plaintext is correct PAKE usage, not a shortcut. */
 #define MON_UNIT_PAIRPOL 1
 
-/* 180 s: a person reads the code out, walks to the other radio, opens the menu and types six digits — a scripted panel
- * test took 41 s, and a 60 s window left the joiner one last offer and no time to answer it. The window only bounds
- * exposure; PAIR_MAX_ATTEMPTS is what makes a 6-digit code safe. */
-#define PAIR_WINDOW_MS    180000u    /* a user-opened window; not a standing service          */
+/* 300 s: a person reads the code out, walks to the other radio, opens the menu and types six digits — a scripted panel
+ * test took 41 s, and a 60 s window left the joiner one last offer and no time to answer it. v4 (#129) then carries the
+ * ML-KEM key and ciphertext as ~13 s bulk overs (measured 13.1 s, 2026-12-04), and a weak link needs up to three airings
+ * of each (S2b: 3/3 within one airing on the strong leg, 2-3 units short after two at Very Low): ~50 s per beacon
+ * iteration, four iterations, plus the typing — 180 s no longer held it. The window only bounds exposure;
+ * PAIR_MAX_ATTEMPTS is what makes a 6-digit code safe. */
+#define PAIR_WINDOW_MS    300000u    /* a user-opened window; not a standing service          */
 #define PAIR_MAX_ATTEMPTS      5u    /* the control on online guessing                          */
 #define PAIR_LOCKOUT_MS   300000u    /* after exhausting attempts                               */
 
@@ -184,8 +187,12 @@ static int pair_pend_answer(pair_pend *p, int confirm, int *owed)
  * Radios of different versions do not pair. A v3 radio recognises a v2 frame (pair_frame_old: magic, version 2, the v2
  * length and checksum), refuses it and says so ("OLD VERSION"), so a mixed pairing fails with its reason instead of
  * reading as "no radio answered". The frame stays seven confirmed data blocks (pair_wire.inc.c asserts it), so v3 costs
- * no airtime. */
-#define PAIR_VER      3u
+ * no airtime.
+ * v4 (#129) = the hybrid pairing. The frame's layout is v3's; what changes is what airs with it and what the key is made
+ * of: the OFFER's over carries the initiator's ML-KEM-1024 encapsulation key and the REPLY's the joiner's ciphertext, as
+ * bulk segments after the frame (ctl_burst.inc.c BULK), and the root is derived from the SPAKE2 key AND the ML-KEM
+ * secret over the whole transcript (crypto-core pqpair.c). A v4 radio refuses v2 and v3 frames as OLD VERSION. */
+#define PAIR_VER      4u        /* v4 (#129): the hybrid pairing — OFFER carries an ML-KEM-1024 key, REPLY its ciphertext */
 #define PAIR_KIND_OFFER   0x01u
 #define PAIR_KIND_REPLY   0x02u
 #define PAIR_KIND_CONFIRM 0x03u   /* initiator -> joiner: its proof (or the join wrap); flags below */
@@ -259,11 +266,18 @@ static int pair_frame_parse(const uint8_t *in, uint32_t len, uint8_t *kind_out,
 static int pair_frame_old(const uint8_t *in, uint32_t len)
 {
     uint8_t want[PAIR_SUM_LEN];
-    if (len < PAIR_V2_FRAME_LEN || in[0] != PAIR_MAGIC0 || in[1] != PAIR_MAGIC1 || in[2] != 2u) return 0;
+    /* v2 (61 B) and v3 (63 B, today's layout with the classical-only key) are both older than this radio */
+    uint32_t n;
+    if (len < PAIR_V2_FRAME_LEN || in[0] != PAIR_MAGIC0 || in[1] != PAIR_MAGIC1) return 0;
+    if (in[2] == 2u) n = PAIR_V2_FRAME_LEN;
+#ifndef PAIRP_FAULT_V3_NOT_OLD       /* R-C3: a v3 radio's frame not recognised as old -> pairwirehost t_oldver FAILS */
+    else if (in[2] == 3u && len >= PAIR_FRAME_LEN) n = PAIR_FRAME_LEN;
+#endif
+    else return 0;
     if (in[3] != PAIR_KIND_OFFER && in[3] != PAIR_KIND_REPLY && in[3] != PAIR_KIND_CONFIRM) return 0;
-    pair_sum(want, in, PAIR_V2_FRAME_LEN - PAIR_SUM_LEN);
+    pair_sum(want, in, n - PAIR_SUM_LEN);
     for (unsigned i = 0; i < PAIR_SUM_LEN; i++)
-        if (want[i] != in[PAIR_V2_FRAME_LEN - PAIR_SUM_LEN + i]) return 0;
+        if (want[i] != in[n - PAIR_SUM_LEN + i]) return 0;
     return 1;
 }
 

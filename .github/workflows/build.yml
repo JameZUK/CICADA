@@ -9,7 +9,8 @@
 # complete for a bare image: zstd for the settings-store corpus, git for the history the build stamp and the README
 # freshness gate read, diffutils for cmp (the image has none: until 2026-12-04 every run printed ~300 "cmp: command not
 # found", one check failed on two identical images and the "mutant applied" guards never ran). The build's
-# hostcmdcheck now refuses to start without a command it calls.
+# hostcmdcheck now refuses to start without a command it calls. qemu-user and openssl for mlkemkat (ML-KEM-1024 under
+# qemu-arm against NIST's vectors and OpenSSL).
 name: build
 
 on:
@@ -28,7 +29,7 @@ jobs:
       - name: Install the toolchain
         run: |
           pacman -Syu --noconfirm --needed make gcc git arm-none-eabi-gcc arm-none-eabi-binutils arm-none-eabi-newlib \
-            python python-numpy python-pillow zstd diffutils
+            python python-numpy python-pillow zstd diffutils qemu-user openssl
           arm-none-eabi-gcc --version | head -1
 
       - uses: actions/checkout@v4

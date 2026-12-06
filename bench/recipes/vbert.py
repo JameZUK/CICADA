@@ -28,6 +28,8 @@ per-poll time series (t_s, khz, sf, ok, muted, unmatched, lost, dup, biterr, rss
 
 Args: arms=clear-fixed,enc-fixed,clear-fh,enc-fh,clear-fixed  dir=both|rx2tx|tx2rx|matrix  secs=290 (< MP_PA_INTERLOCK_S)
       (dir=c2d / d2c, the older names, are accepted as rx2tx / tx2rx)
+      members=tx,rx,m2 (dir=matrix: only these bench radios — a net that is not every radio on the bench; joinota
+      passes the radios that hold the net's key. Default: every member)
       overs=1 (per arm+direction)  poll=5  freq=440000  txpat=6 (0 = the NEGATIVE CONTROL: real AMBE, the receiver
       must report ~all unmatched)  txapc=link  rxcap=1 (dump the receiver's raw delivered sub-frames of each over to
       rxcap_<arm>_<dir>.txt — 256 sub-frames, PRE-decrypt: on a clear arm, shows what the non-carried positions hold)
@@ -240,6 +242,24 @@ def _dirs(dmode, rxr, txr, aliases=DIR_ALIASES, members=None):
     of `members` (default the pair)."""
     return {"rx2tx": [(rxr, txr)], "tx2rx": [(txr, rxr)], "both": [(rxr, txr), (txr, rxr)],
             "matrix": C.pairs(members or [txr, rxr])}.get(aliases.get(dmode, dmode))
+
+
+def members_of(spec, ids=None):
+    """members= (dir=matrix) -> [serial] in the bench's order, or None when not given: a comma list of bench names (tx, rx,
+    m2, ...). A name that is not a radio of this bench raises BenchError, so a misspelling cannot silently shrink the
+    matrix; fewer than two radios is refused for the same reason. `ids`: [(tag, serial)], default benchctl.bench_ids()."""
+    if not spec:
+        return None
+    ids = list(C.B.bench_ids() if ids is None else ids)
+    want = [t.strip() for t in str(spec).split(",") if t.strip()]
+    bad = [t for t in want if C.by_tag(t, ids) is None]
+    if bad:
+        raise C.B.BenchError("members=: %s %s not a radio of this bench (%s)" % (", ".join(bad), "is" if len(bad) == 1 else "are",
+                                                                            ", ".join(t for t, _ in ids)))
+    out = [sid for tag, sid in ids if tag in want]
+    if len(out) < 2:
+        raise C.B.BenchError("members=: a matrix needs two radios, got %s" % (", ".join(want) or "none"))
+    return out
 
 
 ALL_MEMBERS = lambda args: DIR_ALIASES.get(args.get("dir", "both"), args.get("dir", "both")) == "matrix"   # matrix drives every member
@@ -2408,13 +2428,18 @@ def run(ctx, args):
             return _stock_tx_ref(ctx, txr, rxr, freq, max(10, min(secs, 60)), overs, int(args.get("rxcap_at", "8")))
         fl = [int(x) for x in args.get("freqs", "").split(",") if x.strip()]   # DECIMAL kHz, like freq=
         return _stock_rx_steps(ctx, txr, freq, secs, caps, max(5, int(args.get("gap", "15"))), int(args.get("arm", "60")), fl or None)
-    dirs = _dirs(dmode, rxr, txr, members=C.members())
+    try:
+        mem = members_of(args.get("members")) if dmode == "matrix" else None
+    except C.B.BenchError as e:
+        ctx.log("%s" % e); return 1
+    mem = mem or C.members()
+    dirs = _dirs(dmode, rxr, txr, members=mem)
     if not dirs:
         ctx.log("dir= must be both, rx2tx, tx2rx or matrix (or the older c2d / d2c)"); return 1
     for a in arms:
         if a not in ("clear-fixed", "enc-fixed", "clear-fh", "enc-fh"):
             ctx.log("unknown arm %r" % a); return 1
-    sids = tuple(C.members()) if dmode == "matrix" else (C.B.TX_ID, C.B.RX_ID)
+    sids = tuple(mem) if dmode == "matrix" else (C.B.TX_ID, C.B.RX_ID)
     global PACHECK, AMPCHECK, RXFG, TXCAP, TXTAPE, TXTAIL, KEYAT, KEY, BFH, SCREEN, REKEY, REKEY_HOLD, CONCEAL, CLPARK, NET2, TAPS, TAPS_EDGE, DUEL, BUSY, NIBGUARD
     if "net2" in args:
         NET2 = net2_of(args["net2"])
@@ -3366,6 +3391,21 @@ def _selftest():
           and _dirs("d2c", "R", "T") == _dirs("tx2rx", "R", "T") and _dirs("x2y", "R", "T") is None,
           [("an older script's dir=c2d refused", _dirs("c2d", "R", "T", aliases={}) is not None),
            ("c2d and d2c swapped", _dirs("c2d", "R", "T", aliases={"c2d": "tx2rx"}) == [("R", "T")])])
+    # members= (dir=matrix): a net that is not every radio on the bench (joinota passes the radios holding the net's key)
+    _ids = [("tx", "T"), ("rx", "R"), ("m2", "M"), ("m3", "N")]
+    def _refused(*a):
+        try: members_of(*a)
+        except C.B.BenchError: return True
+        return False
+    _want = lambda r: r == ["T", "R", "M"]
+    _drop = lambda spec, ids: [sid for tag, sid in ids if tag in spec.split(",")]    # the mutant: filters, never refuses
+    check("members=: only the named radios, in the bench's order; an unknown name or fewer than two refused",
+          _want(members_of("m2,tx,rx", _ids)) and members_of(None, _ids) is None and members_of("", _ids) is None
+          and _refused("tx,m9", _ids) and _refused("tx", _ids),
+          [("no filter (every bench radio)", _want([s for _, s in _ids])),
+           ("the names' order instead of the bench's", _want(["M", "T", "R"])),
+           ("an unknown name dropped silently, no refusal",
+            _want(_drop("m2,tx,rx", _ids)) and _drop("tx,m9", _ids) is None)])
     _mx = [("T", "R"), ("T", "M"), ("R", "T"), ("R", "M"), ("M", "T"), ("M", "R")]
     check("dir=matrix = every ordered pair of the members (three radios: six directions); with no members, the pair",
           _dirs("matrix", "R", "T", members=["T", "R", "M"]) == _mx and _dirs("matrix", "R", "T") == [("T", "R"), ("R", "T")]

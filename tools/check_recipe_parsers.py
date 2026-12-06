@@ -80,7 +80,7 @@ CASES = [
  ("_common.py", "SEEDID", "seed restored from flash  seedkcv=0x0123ABCD\n", ("kcv", "0123ABCD"),
   "radio_cfg.inc.c", 'puts_("seed restored from flash  seedkcv="); puthex32(seed_kcv(g_hseed));'),
  ("_common.py", "SEEDID", "  LIVE: freq=440000kHz mode=DMR enc=AES cc=1 pwr=0 keyid=1 seedcrc=0x40c10040\n", ("crc", "40c10040"),
-  "radio_cfg.inc.c", 'if(f->have_seed){ puts_(" seedkcv="); puthex32(seed_kcv(f->seed)); }'),
+  "radio_cfg.inc.c", 'if(rc_seed_ok(f)){ puts_(" seedkcv="); puthex32(seed_kcv(f->seed)); }'),
  # painterlock counts NEW E-0501 entries by their timestamp (the ring is 16 deep; a line count stays flat once full)
  ("painterlock.py", "FAULT_LINE", "faults this session: 3   last=E-0501\n  newest first:   when        code    context   errcode  meaning  <- caller\n"
   "    123456ms  E-0501  2c/00  0x00     PA ran past the key-down cap\n", ("123456", "0501"),

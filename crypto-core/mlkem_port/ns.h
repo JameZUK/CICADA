@@ -1,0 +1,125 @@
+/* mlkem_port/ns.h — the aesfh_mlkem_ namespace for the vendored ML-KEM-1024 (mlkem/, see mlkem/PROVENANCE.md).
+ * Force-included (-include) into every vendored .c and .S and into mlkem1024.c, so the vendored files stay unmodified
+ * and their generic global names (poly_*, ntt, verify, shake128, ...) cannot collide with the firmware's. Only
+ * #defines: the assembler's preprocessor reads it too. The firmware gate `mlkemkat` fails if a linked global symbol of
+ * these objects lacks the prefix, so a new upstream symbol cannot slip past this list. */
+#ifndef AESFH_MLKEM_NS_H
+#define AESFH_MLKEM_NS_H
+/* pqm4's randomised API (it calls randombytes) is renamed and never called: CICADA uses the derandomised entry
+ * points through mlkem1024.c and supplies its own health-tested entropy. */
+#define crypto_kem_keypair aesfh_mlkem_unused_keypair
+#define crypto_kem_enc     aesfh_mlkem_unused_enc
+#define crypto_kem_dec     aesfh_mlkem_kem_dec
+#define randombytes        aesfh_mlkem_randombytes_trap
+/* cmov is the constant-time select behind implicit rejection (MLKEM_FAULT_NO_REJECT, in mlkem1024.c, replaces it for
+ * kem.c's call only, so a modified ciphertext would decapsulate to the wrong value) */
+#define cmov aesfh_mlkem_cmov
+#define asm_barrett_reduce aesfh_mlkem_asm_barrett_reduce
+#define asm_fromplant aesfh_mlkem_asm_fromplant
+#define basemul_asm aesfh_mlkem_basemul_asm
+#define basemul_asm_acc aesfh_mlkem_basemul_asm_acc
+#define cbd aesfh_mlkem_cbd
+#define cmov_int16 aesfh_mlkem_cmov_int16
+#define cmp_poly_compress aesfh_mlkem_cmp_poly_compress
+#define cmp_poly_packcompress aesfh_mlkem_cmp_poly_packcompress
+#define cshake128_simple aesfh_mlkem_cshake128_simple
+#define cshake128_simple_absorb aesfh_mlkem_cshake128_simple_absorb
+#define cshake128_simple_squeezeblocks aesfh_mlkem_cshake128_simple_squeezeblocks
+#define cshake256_simple aesfh_mlkem_cshake256_simple
+#define cshake256_simple_absorb aesfh_mlkem_cshake256_simple_absorb
+#define cshake256_simple_squeezeblocks aesfh_mlkem_cshake256_simple_squeezeblocks
+#define frombytes_mul_asm aesfh_mlkem_frombytes_mul_asm
+#define frombytes_mul_asm_acc aesfh_mlkem_frombytes_mul_asm_acc
+#define indcpa_dec aesfh_mlkem_indcpa_dec
+#define indcpa_enc aesfh_mlkem_indcpa_enc
+#define indcpa_enc_cmp aesfh_mlkem_indcpa_enc_cmp
+#define indcpa_keypair_derand aesfh_mlkem_indcpa_keypair_derand
+#define invntt aesfh_mlkem_invntt
+#define invntt_fast aesfh_mlkem_invntt_fast
+#define KeccakF1600_Initialize aesfh_mlkem_KeccakF1600_Initialize
+#define KeccakF1600_StateExtractBytes aesfh_mlkem_KeccakF1600_StateExtractBytes
+#define KeccakF1600_StatePermute aesfh_mlkem_KeccakF1600_StatePermute
+#define KeccakF1600_StateXORBytes aesfh_mlkem_KeccakF1600_StateXORBytes
+#define kyber_shake128_absorb aesfh_mlkem_kyber_shake128_absorb
+#define kyber_shake256_prf aesfh_mlkem_kyber_shake256_prf
+#define kyber_shake256_rkprf aesfh_mlkem_kyber_shake256_rkprf
+#define matacc aesfh_mlkem_matacc
+#define matacc_asm aesfh_mlkem_matacc_asm
+#define matacc_asm_acc aesfh_mlkem_matacc_asm_acc
+#define ntt aesfh_mlkem_ntt
+#define ntt_fast aesfh_mlkem_ntt_fast
+#define pointwise_add aesfh_mlkem_pointwise_add
+#define pointwise_sub aesfh_mlkem_pointwise_sub
+#define poly_add aesfh_mlkem_poly_add
+#define poly_basemul aesfh_mlkem_poly_basemul
+#define poly_basemul_acc aesfh_mlkem_poly_basemul_acc
+#define poly_compress aesfh_mlkem_poly_compress
+#define poly_decompress aesfh_mlkem_poly_decompress
+#define poly_frombytes aesfh_mlkem_poly_frombytes
+#define poly_frombytes_mul aesfh_mlkem_poly_frombytes_mul
+#define poly_frombytes_mul_acc aesfh_mlkem_poly_frombytes_mul_acc
+#define poly_frommsg aesfh_mlkem_poly_frommsg
+#define poly_fromplant aesfh_mlkem_poly_fromplant
+#define poly_invntt aesfh_mlkem_poly_invntt
+#define poly_noise aesfh_mlkem_poly_noise
+#define poly_ntt aesfh_mlkem_poly_ntt
+#define poly_packcompress aesfh_mlkem_poly_packcompress
+#define poly_reduce aesfh_mlkem_poly_reduce
+#define poly_sub aesfh_mlkem_poly_sub
+#define poly_tobytes aesfh_mlkem_poly_tobytes
+#define poly_tomsg aesfh_mlkem_poly_tomsg
+#define poly_unpackdecompress aesfh_mlkem_poly_unpackdecompress
+#define polyvec_add aesfh_mlkem_polyvec_add
+#define polyvec_compress aesfh_mlkem_polyvec_compress
+#define polyvec_decompress aesfh_mlkem_polyvec_decompress
+#define polyvec_frombytes aesfh_mlkem_polyvec_frombytes
+#define polyvec_invntt aesfh_mlkem_polyvec_invntt
+#define polyvec_ntt aesfh_mlkem_polyvec_ntt
+#define polyvec_reduce aesfh_mlkem_polyvec_reduce
+#define polyvec_tobytes aesfh_mlkem_polyvec_tobytes
+#define poly_zeroize aesfh_mlkem_poly_zeroize
+#define sha3_256 aesfh_mlkem_sha3_256
+#define sha3_256_inc_absorb aesfh_mlkem_sha3_256_inc_absorb
+#define sha3_256_inc_ctx_clone aesfh_mlkem_sha3_256_inc_ctx_clone
+#define sha3_256_inc_ctx_release aesfh_mlkem_sha3_256_inc_ctx_release
+#define sha3_256_inc_finalize aesfh_mlkem_sha3_256_inc_finalize
+#define sha3_256_inc_init aesfh_mlkem_sha3_256_inc_init
+#define sha3_384 aesfh_mlkem_sha3_384
+#define sha3_384_inc_absorb aesfh_mlkem_sha3_384_inc_absorb
+#define sha3_384_inc_ctx_clone aesfh_mlkem_sha3_384_inc_ctx_clone
+#define sha3_384_inc_ctx_release aesfh_mlkem_sha3_384_inc_ctx_release
+#define sha3_384_inc_finalize aesfh_mlkem_sha3_384_inc_finalize
+#define sha3_384_inc_init aesfh_mlkem_sha3_384_inc_init
+#define sha3_512 aesfh_mlkem_sha3_512
+#define sha3_512_inc_absorb aesfh_mlkem_sha3_512_inc_absorb
+#define sha3_512_inc_ctx_clone aesfh_mlkem_sha3_512_inc_ctx_clone
+#define sha3_512_inc_ctx_release aesfh_mlkem_sha3_512_inc_ctx_release
+#define sha3_512_inc_finalize aesfh_mlkem_sha3_512_inc_finalize
+#define sha3_512_inc_init aesfh_mlkem_sha3_512_inc_init
+#define shake128 aesfh_mlkem_shake128
+#define shake128_absorb aesfh_mlkem_shake128_absorb
+#define shake128_ctx_clone aesfh_mlkem_shake128_ctx_clone
+#define shake128_ctx_release aesfh_mlkem_shake128_ctx_release
+#define shake128_inc_absorb aesfh_mlkem_shake128_inc_absorb
+#define shake128_inc_ctx_clone aesfh_mlkem_shake128_inc_ctx_clone
+#define shake128_inc_ctx_release aesfh_mlkem_shake128_inc_ctx_release
+#define shake128_inc_finalize aesfh_mlkem_shake128_inc_finalize
+#define shake128_inc_init aesfh_mlkem_shake128_inc_init
+#define shake128_inc_squeeze aesfh_mlkem_shake128_inc_squeeze
+#define shake128_squeezeblocks aesfh_mlkem_shake128_squeezeblocks
+#define shake256 aesfh_mlkem_shake256
+#define shake256_absorb aesfh_mlkem_shake256_absorb
+#define shake256_ctx_clone aesfh_mlkem_shake256_ctx_clone
+#define shake256_ctx_release aesfh_mlkem_shake256_ctx_release
+#define shake256_inc_absorb aesfh_mlkem_shake256_inc_absorb
+#define shake256_inc_ctx_clone aesfh_mlkem_shake256_inc_ctx_clone
+#define shake256_inc_ctx_release aesfh_mlkem_shake256_inc_ctx_release
+#define shake256_inc_finalize aesfh_mlkem_shake256_inc_finalize
+#define shake256_inc_init aesfh_mlkem_shake256_inc_init
+#define shake256_inc_squeeze aesfh_mlkem_shake256_inc_squeeze
+#define shake256_squeezeblocks aesfh_mlkem_shake256_squeezeblocks
+#define verify aesfh_mlkem_verify
+#define zetas aesfh_mlkem_zetas
+#define zetas_asm aesfh_mlkem_zetas_asm
+#define zetas_inv_CT_asm aesfh_mlkem_zetas_inv_CT_asm
+#endif

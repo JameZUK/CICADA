@@ -103,48 +103,76 @@ static int ctlb_tx_one(uint8_t fp, const uint8_t *body, uint8_t len, const char 
     return 1;
 }
 
-/* Air preambles + header + blocks. Note: assumes TX is already keyed — this function cannot key or
- * un-key. Returns the number of bursts aired, or -1 if the message was refused before anything
- * went out. */
-static int ctlb_tx_bursts(const uint8_t *msg, unsigned len, uint32_t dst, uint32_t src, int group, uint8_t ns)
+/* One data message's header and blocks: the control message (bt 0), or segment `seg` of a bulk tail. Returns the bursts aired;
+ * *whole = 1 only when every one went out. */
+static int ctlb_tx_data_msg(const uint8_t hdr[CTLB_HDR_LEN], const uint8_t *msg, unsigned len, unsigned nb,
+                            const ctlb_bulk_tail *bt, unsigned seg, uint32_t *t_prev, int *whole)
 {
-    uint8_t hdr[CTLB_HDR_LEN], blk[CTLB_BLK_LEN], pre[CTLB_CSBK_LEN];
-    unsigned nb, i;
+    uint8_t blk[CTLB_BLK_LEN];
+    unsigned i;
     int sent = 0;
+    *whole = 0;
+    if (!ctlb_tx_one(CTLB_FP_HEADER, hdr, CTLB_HDR_LEN, "ctlbh", t_prev)) return sent;
+    sent++;
+    for (i = 0; i < nb; i++) {
+        if (ctlb_stop_requested()) { g_ctlb_tx_aborts++; return sent; }   /* a console stop still wins */
+        if (bt) ctlb_bulk_block_fill(blk, bt, seg, i);      /* a bulk segment: self-checked units */
+        else    ctlb_block_fill(blk, msg, len, i);
+        if (!ctlb_tx_one(CTLB_FP_RATE12, blk, CTLB_BLK_LEN, "ctlbb", t_prev)) return sent;
+        sent++;
+        wdt_kick();
+    }
+    *whole = 1;
+    return sent;
+}
+
+/* Air preambles + header + blocks (+ a bulk tail's segments). Note: assumes TX is already keyed — this function cannot
+ * key or un-key. Returns the number of bursts aired, or -1 if the message was refused before anything went out. */
+static int ctlb_tx_bursts(const uint8_t *msg, unsigned len, uint32_t dst, uint32_t src, int group, uint8_t ns,
+                          const ctlb_bulk_tail *bt)
+{
+    uint8_t hdr[CTLB_HDR_LEN], pre[CTLB_CSBK_LEN];
+    unsigned nb = 0u, first, i, s;
+    int sent = 0, whole = 1;
     uint32_t t_prev = k_ticks;
     g_ctlb_t_n = 0;
 
     /* The length guard is unreachable-defensive: a fault injection that removes it changes nothing — for every input,
      * including the arithmetic overflow at len near 2^32, ctlb_blocks_for() lands outside 1..CTLB_MAX_BLOCKS and the
      * guard below refuses first. Kept because it states the contract where a reader looks for it; the `nb` guard is
-     * the one that bites. */
-    if (len == 0u || len > CTLB_MAX_MSG) { g_ctlb_tx_refused++; return -1; }
-    nb = ctlb_blocks_for(len);
-    if (nb == 0u || nb > CTLB_MAX_BLOCKS) { g_ctlb_tx_refused++; return -1; }   /* ← the real bound */
+     * the one that bites. A bulk tail (#129) may stand alone (len 0: the `ctl bulk` measurement) or follow the message
+     * (the hybrid pairing's frame + its ML-KEM key or ciphertext). */
+    if (bt && (bt->len == 0u || bt->len > CTLB_BULK_MAX || !bt->data)) { g_ctlb_tx_refused++; return -1; }
+    if ((len == 0u && !bt) || len > CTLB_MAX_MSG) { g_ctlb_tx_refused++; return -1; }
+    if (len) {
+        nb = ctlb_blocks_for(len);
+        if (nb == 0u || nb > CTLB_MAX_BLOCKS) { g_ctlb_tx_refused++; return -1; }   /* ← the real bound */
+    }
+    /* what the preambles announce: the data message that follows them (the control message, else bulk segment 0) */
+    first = len ? nb : ctlb_blocks_for(ctlb_bulk_seg_len(bt->len, 0u));
 
     /* the preambles — stock's count, stock's bytes, stock's decrementing to-follow (see the
-     * unit header and ctl_burst.inc.c). Preamble i says (CTLB_PREAMBLES - i) + nb bursts follow:
+     * unit header and ctl_burst.inc.c). Preamble i says (CTLB_PREAMBLES - i) + first bursts follow:
      * the remaining preambles, the header, the blocks. */
     for (i = 0; i < CTLB_PREAMBLES; i++) {
         if (ctlb_stop_requested()) { g_ctlb_tx_aborts++; return sent; }
-        ctlb_preamble_build(pre, dst, src, (uint8_t)((CTLB_PREAMBLES - i) + nb), group);
+        ctlb_preamble_build(pre, dst, src, (uint8_t)((CTLB_PREAMBLES - i) + first), group);
         if (!ctlb_tx_one(CTLB_FP_CSBK, pre, CTLB_CSBK_LEN, "ctlbp", &t_prev)) return sent;
         sent++;
         wdt_kick();
     }
 
-    ctlb_hdr_build(hdr, dst, src, (uint8_t)nb, group);
-    ctlb_hdr_set_ns(hdr, ns);                                            /* stock's N(S) */
-    hdr[1] = (uint8_t)(CTLB_HDR_SAP | (ctlb_pad_octets(len) & 0x0Fu));   /* Pad Octet Count from the msg length */
-    if (!ctlb_tx_one(CTLB_FP_HEADER, hdr, CTLB_HDR_LEN, "ctlbh", &t_prev)) return sent;
-    sent++;
-
-    for (i = 0; i < nb; i++) {
-        if (ctlb_stop_requested()) { g_ctlb_tx_aborts++; break; }   /* a console stop still wins */
-        ctlb_block_fill(blk, msg, len, i);
-        if (!ctlb_tx_one(CTLB_FP_RATE12, blk, CTLB_BLK_LEN, "ctlbb", &t_prev)) break;
-        sent++;
-        wdt_kick();
+    if (len) {
+        ctlb_hdr_build(hdr, dst, src, (uint8_t)nb, group);
+        ctlb_hdr_set_ns(hdr, ns);                                            /* stock's N(S) */
+        hdr[1] = (uint8_t)(CTLB_HDR_SAP | (ctlb_pad_octets(len) & 0x0Fu));   /* Pad Octet Count from the msg length */
+        sent += ctlb_tx_data_msg(hdr, msg, len, nb, 0, 0u, &t_prev, &whole);
+    }
+    /* the bulk tail: each segment one more data message in the same over (ctl_burst.inc.c, BULK) */
+    for (s = 0; whole && bt && s < CTLB_BULK_NSEG(bt->len); s++) {
+        unsigned sl = ctlb_bulk_seg_len(bt->len, s);
+        ctlb_bulk_hdr_build(hdr, dst, src, sl, s, group);
+        sent += ctlb_tx_data_msg(hdr, 0, sl, ctlb_blocks_for(sl), bt, s, &t_prev, &whole);
     }
 
     /* The terminator — stock's data call queues one at un-key. The SCT's ready-ACK for a burst means "hand me the
@@ -159,7 +187,7 @@ static int ctlb_tx_bursts(const uint8_t *msg, unsigned len, uint32_t dst, uint32
      * (hw_burst_build/HW_OP_TERM); its LC addressing is immaterial here since the RX drops the whole burst. Not counted
      * in `sent` (it is a drain burst, not a message burst, so ctlb_tx_over's sent==want stays exact); only aired when
      * every block went out. */
-    if (i == nb && !ctlb_stop_requested()) {
+    if (whole && !ctlb_stop_requested()) {
         uint8_t term[3 + 16];
         int tn = hw_burst_build(HW_OP_TERM, term);   /* {0x43, 0x02, 0x09, LC[9]} = 12 B, FP 0x02 */
         if (tn > 3) (void)ctlb_tx_one(CTLB_T_TERM, term + 3, (uint8_t)(tn - 3), "ctlbt", &t_prev);
@@ -204,7 +232,7 @@ static int ctlb_tx_resp_bursts(const ctlb_resp_evt *r, uint8_t sap)
 /* A data message (resp == 0) or a Response (resp != 0) — one keyed over, so there is still exactly one
  * function in this unit that turns the transmitter on. */
 static int ctlb_tx_over(const uint8_t *msg, unsigned len, uint32_t dst, uint32_t src, int group,
-                        const ctlb_resp_evt *resp, uint8_t sap, uint8_t ns, uint8_t pl1)
+                        const ctlb_resp_evt *resp, uint8_t sap, uint8_t ns, uint8_t pl1, const ctlb_bulk_tail *bt)
 {
     engine_ctx c;
     unsigned want;
@@ -230,8 +258,10 @@ static int ctlb_tx_over(const uint8_t *msg, unsigned len, uint32_t dst, uint32_t
 #endif
     if (resp) want = CTLB_PREAMBLES + 1u;                                  /* preambles + Response header */
     else {
-        if (len == 0u || len > CTLB_MAX_MSG) { g_ctlb_tx_refused++; return 0; }
-        want = CTLB_PREAMBLES + 1u + ctlb_blocks_for(len);                /* preambles + header + blocks */
+        if ((len == 0u && !bt) || len > CTLB_MAX_MSG) { g_ctlb_tx_refused++; return 0; }
+        if (bt && (bt->len == 0u || bt->len > CTLB_BULK_MAX || !bt->data)) { g_ctlb_tx_refused++; return 0; }
+        want = CTLB_PREAMBLES + (len ? 1u + ctlb_blocks_for(len) : 0u)    /* preambles + header + blocks */
+             + ctlb_bulk_bursts(bt);                                       /* + each bulk segment's header + blocks */
     }
 
     /* Air the burst on the net's current channel, not wherever the radio was parked. This path runs
@@ -252,6 +282,10 @@ static int ctlb_tx_over(const uint8_t *msg, unsigned len, uint32_t dst, uint32_t
      *   and the control layer's CMAC rejects anything short. Callers that need delivery retry. If the
      *   dwell is ever shortened below the train length this must move inside ctlb_tx_bursts and the
      *   receiver's reassembly would have to survive a mid-message hop.
+     *   ⚠ A BULK tail (#129) breaks that bound: 160 blocks are ~10 s of bursts, longer than the dwell, so on a hopping
+     *   channel the receiver would hop away from most trains. Bulk is aired only where the channel holds still: the
+     *   pairing's rendezvous park (net_active_khz below) and the `ctl bulk` measurement on a fixed channel. Hybrid
+     *   pairing (S3) must keep it there.
      * enter()/tx_key() tune through rf_tune/hw_apply, which refuse a cross-band target on their own terms: this chooses
      *   the channel, it does not bypass that. */
     /* via net_active_khz: pairing outranks the FH schedule here. A joiner that aired its pairing REPLY on its own FH
@@ -282,7 +316,7 @@ static int ctlb_tx_over(const uint8_t *msg, unsigned len, uint32_t dst, uint32_t
       DMR_DRIVER.data_key(&c);
       g_ctlb_t_key_ms = (uint16_t)(k_ticks - t0); }
     /* a key rf_tx_carrier refused (band / battery) airs no bursts: sent = 0 is the caller's failure path */
-    sent = !g_tx_active ? 0 : resp ? ctlb_tx_resp_bursts(resp, sap) : ctlb_tx_bursts(msg, len, dst, src, group, ns);
+    sent = !g_tx_active ? 0 : resp ? ctlb_tx_resp_bursts(resp, sap) : ctlb_tx_bursts(msg, len, dst, src, group, ns, bt);
     /* One un-key — the voice over's sequence (dmr_over: tx_unkey -> rx_leave -> rearm), and stock's data un-key (let
      * the queue drain so the terminator airs, then drop WORK_MODE once). tx_unkey() followed by DMR_DRIVER.leave() would
      * run hw_leave_dmr_tx twice: the second leave's terminator is written after WORK_MODE is already idle and the SCT
@@ -373,12 +407,16 @@ static uint8_t ctlb_ack_pl1(uint32_t peer, uint8_t ns)
     return (uint8_t)(l + 1u);
 }
 static int ctlb_tx_message(const uint8_t *msg, unsigned len, uint32_t dst, uint32_t src, int group)
-{ return ctlb_tx_over(msg, len, dst, src, group, 0, 0u, ctlb_next_ns(), (uint8_t)(ctlb_level_oneshot() + 1u)); }
+{ return ctlb_tx_over(msg, len, dst, src, group, 0, 0u, ctlb_next_ns(), (uint8_t)(ctlb_level_oneshot() + 1u), 0); }
 /* A retried control exchange is a ctl_xch job: the engine applies ctlb_level_for(try) itself (XCH_PWR_POLICY). */
 /* The same over at an explicit power code (0 / level+1 / PL1_PAIR), bypassing the policy: the exchange engine's one
  * send — pairing (its ladder) and a Radio Check reply (it mirrors the level the PING says it was sent at). */
 static int ctlb_tx_message_pl1(const uint8_t *msg, unsigned len, uint32_t dst, uint32_t src, int group, uint8_t pl1)
-{ return ctlb_tx_over(msg, len, dst, src, group, 0, 0u, ctlb_next_ns(), pl1); }
+{ return ctlb_tx_over(msg, len, dst, src, group, 0, 0u, ctlb_next_ns(), pl1, 0); }
+/* ... with a bulk tail aired after it in the same over (#129: the hybrid pairing's ML-KEM key or ciphertext) */
+static int ctlb_tx_message_bulk(const uint8_t *msg, unsigned len, uint32_t dst, uint32_t src, int group, uint8_t pl1,
+                                const struct ctlb_bulk_tail *bt)
+{ return ctlb_tx_over(msg, len, dst, src, group, 0, 0u, ctlb_next_ns(), pl1, bt); }
 
 /* ══ Confirmed-data ARQ — stock's loop ══════════════════════════════════════════════════════════════════════
  * What the stock firmware does:
@@ -454,10 +492,22 @@ static uint32_t g_ctlb_ptt_held;                /* presses during which a contro
  * 21 tries, and two of six pairings lost. So the bracket also stands off an open RX transaction (radio_rx_trans_open:
  * 0x0c/0x10 -> 0x0d), which closes at the 0x0d, so an ACK owed at the asker's end of call is not delayed. A hold that
  * outlives CTLB_RXHOLD_MAX_MS is a transaction whose end was lost: the bracket keys anyway and counts it (R-C2) —
- * 2000 ms is > 2x the longest data over sent (5 preambles + header + 8 blocks + terminator = 15 bursts x 60 ms =
- * 900 ms). Stock refuses a TX request on a busy channel at PTT and has no background keyers; this is a deliberate
- * addition (R-R2). */
-#define CTLB_RXHOLD_MAX_MS 2000u
+ * 2000 ms is > 2x a control message's over (5 preambles + header + 8 blocks + terminator = 15 bursts x 60 ms = 900 ms).
+ * It is NOT the longest over any more: a v4 pairing over carries four bulk segments after its message (~13.6 s), and the
+ * FSM does not promote at all in a data-only listen. A data over still arriving is held by its bursts instead (below,
+ * CTLB_RXBURST_HOLD_MAX_MS), whatever the FSM saw. Stock refuses a TX request on a busy channel at PTT and has no
+ * background keyers; this is a deliberate addition (R-R2).
+ * CTLB_RXHOLD_MAX_MS (2000 ms) itself is defined in ctl_burst.inc.c: the pairing sizes its REPLY re-air gap from it. */
+/* A DATA OVER STILL ARRIVING (#138): its bursts are the evidence. ctlb_rx_route77 stamps every data burst, a bulk
+ * segment's included, and where the current run of them began (ctl_burst_rx.inc.c, CTLB_RX_QUIET_MS); the bracket
+ * holds while the last one is less than CTLB_RX_QUIET_MS old. Without it, S5 (2026-12-05): the joiner finished the
+ * initiator's key mid-OFFER, keyed its REPLY at once over the OFFER's remaining segment, and the initiator — still
+ * transmitting — missed the REPLY's frame in every run; every pairing finished on the REPLY's second airing, ~15 s late.
+ * A run longer than CTLB_RXBURST_HOLD_MAX_MS — longer than any over this firmware sends — is keyed anyway and counted
+ * once (R-C2): a transmitter stuck on the channel must not silence this radio's background traffic for ever. */
+#define CTLB_RXBURST_HOLD_MAX_MS 20000u
+static uint32_t g_ctlb_burstheld, g_ctlb_burstheld_expired;   /* runs a keyer waited out / runs keyed at the bound */
+static uint32_t g_ctlb_burstheld_run, g_ctlb_burstexp_run;    /* the run (its start stamp) each was counted for */
 static uint32_t g_ctlb_rxheld, g_ctlb_rxheld_expired;   /* holds begun by an open RX transaction / holds that reached the bound */
 static uint32_t g_ctlb_rxhold_t0;
 static uint8_t  g_ctlb_rxholding;                       /* 0 = none, 1 = holding, 2 = bound reached (keying allowed, counted once) */
@@ -504,6 +554,19 @@ static int  ctlb_key_begin(void)
         }
     } else g_ctlb_rxholding = 0u;
 #endif
+#ifndef CTLB_FAULT_KEYS_OVER_BURSTS     /* R-C3: the burst hold gone -> ctlbursttxhost t_rx_burst_holds FAILS */
+    /* Read the last burst first, its run's start second: the RX service writes them in the other order
+     * (ctlb_route_stamp), so a stamp landing between the two reads can only hide one burst for one tick — never pair a
+     * fresh burst with a stale run start, which would read as a run past the bound and key at once. */
+    { const uint32_t last = g_ctlb_route_tk, run = g_ctlb_route_t0;
+      if (last && (uint32_t)(k_ticks - last) < CTLB_RX_QUIET_MS) {
+          if ((uint32_t)(k_ticks - run) < CTLB_RXBURST_HOLD_MAX_MS) {
+              if (g_ctlb_burstheld_run != run) { g_ctlb_burstheld_run = run; g_ctlb_burstheld++; }
+              k_mutex_unlock(&g_bus); return 0;
+          }
+          if (g_ctlb_burstexp_run != run) { g_ctlb_burstexp_run = run; g_ctlb_burstheld_expired++; }
+      } }
+#endif
     /* nor outside DMR: refused here, every bracketed caller keeps its work due — past this point it is spent */
 #ifndef CTLB_FAULT_BRACKET_KEYS_IN_ANALOG     /* R-C3 */
     if (g_mode != MODE_DMR) {
@@ -536,7 +599,7 @@ static int ctlb_arq_load_and_send(const uint8_t *msg, unsigned len, uint32_t dst
     g_ctlb_arq.left = (uint8_t)CTLB_ARQ_ATTEMPTS; g_ctlb_arq.active = 1;
     g_ctlb_arq_sent++;
     { int ok = ctlb_tx_over(msg, len, dst, g_dmr_id, 0, 0, 0u, g_ctlb_arq.ns,
-                            ctlb_arq_pl1(upto, 0));   /* first try: the first level (pairing ladder) */
+                            ctlb_arq_pl1(upto, 0), 0);   /* first try: the first level (pairing ladder) */
       g_ctlb_arq.due_ms = k_ticks + CTLB_ARQ_RETRY_MS;      /* stamped after the over, like stock's re-arm */
 #ifdef CTLB_FAULT_FIRST_FAIL_REFUSES     /* R-C3: the first over's result returned -> ctlbursttxhost FAILS */
       return ok; }
@@ -642,7 +705,7 @@ static void ctlb_arq_service(void)
             g_ctlb_resp_due.pend = 0;
             t0 = k_ticks;
             (void)ctlb_tx_over(0, 0u, 0u, 0u, 0, &r, g_ctlb_resp_due_sap, 0u,
-                               ctlb_ack_pl1(r.dst, r.ns));   /* climbs per repeat (pairing ladder) */
+                               ctlb_ack_pl1(r.dst, r.ns), 0);   /* climbs per repeat (pairing ladder) */
             g_ctlb_ackover_ms = k_ticks - t0;
             ctlb_key_end();
         }                                       /* busy (a call still active / PA keyed): answer on the next pass */
@@ -655,7 +718,7 @@ static void ctlb_arq_service(void)
             (void)ctlb_tx_over(g_ctlb_arq.msg, g_ctlb_arq.len, g_ctlb_arq.dst, g_dmr_id, 0, 0, 0u,
                                g_ctlb_arq.ns,            /* the SAME N(S): stock rolls its counter back */
                                /* one level up per resend (left was just decremented: 1st resend = step 1) */
-                               ctlb_arq_pl1(g_ctlb_arq.upto, (uint8_t)(CTLB_ARQ_ATTEMPTS - g_ctlb_arq.left)));
+                               ctlb_arq_pl1(g_ctlb_arq.upto, (uint8_t)(CTLB_ARQ_ATTEMPTS - g_ctlb_arq.left)), 0);
             g_ctlb_arq.due_ms = k_ticks + CTLB_ARQ_RETRY_MS;
             ctlb_key_end();
         }

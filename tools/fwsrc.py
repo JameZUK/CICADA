@@ -41,7 +41,8 @@ CRYPTO = os.path.join(ROOT, "crypto-core")
 _SKIP = {".git", "__pycache__"}
 # `make release`'s output folders in MON, and only there: build products like monitor.bin, and the release's own
 # monitor.bin would make every basename lookup ambiguous (names() raises) for every gate run after a release
-_SKIP_TOP = {"release", "release.tmp", ".ztext"}   # .ztext: the image's preprocessed, text-compressed unit (tools/ztext.py)
+_SKIP_TOP = {"release", "release.tmp", ".ztext",    # .ztext: the image's preprocessed, text-compressed unit (tools/ztext.py)
+             ".mlkemkat"}                           # .mlkemkat: the ML-KEM gate's scratch (qemu ELFs, OpenSSL cross-check files)
 
 
 _trees = {}       # root -> ([(directory, mtime_ns)], [files]); reused while no directory under it has changed

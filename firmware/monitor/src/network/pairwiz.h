@@ -63,6 +63,8 @@ typedef struct {
     uint8_t  join;           /* this exchange is a JOIN: an invite (initiator) / into an existing net (joiner) */
     uint8_t  can_invite;     /* this radio is the master of a net: the wizard offers "Invite to my net"        */
     uint16_t idx;            /* a join's member index: granted (initiator) / received (joiner)                 */
+    uint8_t  key_pct;        /* the other radio's ML-KEM key arriving (its ek / ct blob): 0 = nothing yet, 1..100 = the
+                              * share parked — the count `pair` prints as blob=have/198, kept across airings (#129 S4) */
 } pair_wiz_view;
 
 /* the panel's own page, before (and while) it follows the radio — owned by menu_render.inc.c's key handler, drawn by

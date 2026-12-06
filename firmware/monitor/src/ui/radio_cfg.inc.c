@@ -38,12 +38,21 @@ typedef struct {
     uint8_t  seed_role;      /* the v3 IV role that belongs to this seed: 0x80 | raw (bit0 role, bit1 assigned).
                               * Boot puts the lease role back to it, so a pairing never confirmed (power-off)
                               * cannot leave the old key under the new role. */
-    uint8_t  have_seed;      /* 1 = the seed below is valid                                 */
+    uint8_t  have_seed;      /* RC_SEED_*: 0 none, 1 stored by pre-hybrid firmware, 2 hybrid-era */
     uint8_t  fh_dis;         /* FH master enable, inverse: 0=enabled (erased default) 1=off — migration input */
     uint8_t  vlow;           /* this radio's measured Very Low APC; 0 = unmeasured (= Low) */
     uint8_t  seed[32];       /* AES-256 root seed, plaintext here: every holder wipes it     */
     uint32_t crc;
 } rc_cfg_t;                  /* 4+4+4 +8 +32 +4 = 56 B = 14 words */
+
+/* have_seed (#129, the hybrid pairing). Every firmware before it wrote 1, and its root may have come from a SPAKE2-only
+ * pairing, which a recording of the exchange gives up to whoever can take discrete logarithms — so a 1 is removed at the
+ * first boot of this firmware (radio_cfg_prehybrid_erase) and never used. This firmware writes 2. Older firmware reads any
+ * nonzero value as a key, so a downgrade keeps working with the key it finds. */
+#define RC_SEED_NONE   0u
+#define RC_SEED_OLD    1u
+#define RC_SEED_HYBRID 2u
+static int rc_seed_ok(const rc_cfg_t *f){ return f->have_seed == RC_SEED_HYBRID; }   /* the one test every reader uses */
 
 static uint32_t rc_cfg_crc(const rc_cfg_t *c){
     return dfu_crc32((const uint8_t*)c, (uint32_t)((const uint8_t*)&c->crc - (const uint8_t*)c));
@@ -92,7 +101,7 @@ static void v3lease_idx_sync(void);              /* v3lease_store.inc.c (later):
 static int radio_cfg_seed_stored(void){
     rc_cfg_t f;
     if(!rc_cfg_stored(&f)) return 0;
-    const int have = f.have_seed != 0u;
+    const int have = rc_seed_ok(&f);
     if(have){ for(int i=0;i<32;i++) g_hseed[i] = f.seed[i]; ctl_seq_key_replaced(); }   /* so is its counter */
     aesfh_wipe(&f, sizeof f);
     /* ...and the net index: a granted one is this radio's only under the key it was granted under (net_ident.inc.c
@@ -122,6 +131,34 @@ static void radio_cfg_seed_stored_cmd(void){
     if(radio_cfg_seed_stored()){ puts_("seed restored from flash  seedkcv="); puthex32(seed_kcv(g_hseed)); puts_("\n"); }
     else puts_("no stored seed — RAM seed unchanged\n");
 }
+/* #129: a key stored by pre-hybrid firmware (have_seed 1) is removed at boot, before anything reads it (radio_cfg_load
+ * runs ahead of nid_boot, which reads the record too). Crypto-erased: the seal key is forgotten (only NVO_RC is sealed), so
+ * no sealed copy of the old record in any bank of the store opens again; then the record is written back — the settings
+ * kept, the key and its role gone — under a fresh seal key; and the net identity that belonged to that key (its granted
+ * index, its frozen DMR ID) goes with it. The IV lease is kept, as Wipe Keys keeps it: a counter, not a key, and keeping it
+ * is what stops an IV being reused. The member registry is left as `cfg wipe` leaves it: bound to the vanished key's check
+ * value, it is never used under another key. Said on the boot console, on the screen and in `cfg show` — not a fault
+ * (it is the upgrade doing what it says). The radio comes up with no key: pair again. */
+static int     nid_wipe(void);
+static uint8_t g_rc_prehybrid;   /* 1 = this boot removed a pre-hybrid key; 2 = it tried and a write did not complete */
+static void radio_cfg_prehybrid_erase(const rc_cfg_t *f){
+    rc_cfg_t c = *f;
+    int ok = 1;
+    c.have_seed = RC_SEED_NONE; c.seed_role = 0u;
+    aesfh_wipe(c.seed, sizeof c.seed);
+    c.crc = rc_cfg_crc(&c);
+#ifndef RC_FAULT_PREHYBRID_STILL_SEALED   /* R-C3: the old record's sealed copies left openable -> radiocfghost FAILS */
+    ok &= nvk_kek_clear();
+#endif
+    ok &= rc_cfg_write(&c);
+    ok &= nid_wipe();
+    aesfh_wipe(&c, sizeof c);
+    g_rc_prehybrid = (uint8_t)(ok ? 1u : 2u);
+    puts_(ok ? "boot: a key from before the hybrid pairing (#129) was REMOVED — pair the radios again\n"
+             : "boot: removing a key from before the hybrid pairing did NOT complete (a store write failed) — it is not used; "
+               "pair the radios again\n");
+    ui_notify(UI_WARN, "OLD KEY REMOVED - PAIR");
+}
 static void radio_cfg_load(void){
     rc_cfg_t fr; const rc_cfg_t *f = &fr;
     if(!rc_cfg_stored(&fr)) return;
@@ -141,6 +178,10 @@ static void radio_cfg_load(void){
      * They stay "keep" (main.c) = the channel in use. Cc / encryption / power are not stale copies: their setters
      * keep both shadows. */
     g_vlow_apc = f->vlow;
+#ifndef RC_FAULT_PREHYBRID_LOADED   /* R-C3: a pre-hybrid key loaded and used -> radiocfghost t_prehybrid FAILS */
+    if(f->have_seed == RC_SEED_OLD) radio_cfg_prehybrid_erase(f);    /* removed, never loaded */
+    else
+#endif
     if(f->have_seed){ for(int i=0;i<32;i++) g_hseed[i] = f->seed[i]; ctl_seq_key_replaced(); }   /* so is its counter */
     /* the radio-wide FH switch is retired into each channel: its stored value is the migration's input
      * (channels.inc.c chan_fh_migrate turns every channel off once if it was Off), and the channel in use sets
@@ -171,7 +212,7 @@ static void rc_cfg_fill(rc_cfg_t *c, int with_key){
     c->fh_dis = 0u;   /* the channel holds Freq Hop. 0 = nothing to migrate (only chan_fh_migrate clears a 1) */
     if(with_key){
         c->seed_role = (uint8_t)(0x80u | (pair_pend_role_to_persist(&g_pend, v3lease_role_raw()) & 3u));
-        c->have_seed = 1u;
+        c->have_seed = RC_SEED_HYBRID;
         const uint8_t *sd = pair_pend_seed_to_persist(&g_pend, g_hseed); for(int i=0;i<32;i++) c->seed[i] = sd[i];
     }
     c->crc = rc_cfg_crc(c);
@@ -179,7 +220,7 @@ static void rc_cfg_fill(rc_cfg_t *c, int with_key){
 static int radio_cfg_save(void){   /* returns the write's readback verdict */
     rc_cfg_t c;
     /* While a pairing awaits its SAS answer, a save (menu Save, `cfg save`, `hop on|off`) writes the previous key
-     * and role — only `pair confirm` may persist the new one (pair_policy.inc.c, pair_pend). The one builder is
+     * and role — only the pairing's confirm (pair_decide) may persist the new one (pair_policy.inc.c, pair_pend). The one builder is
      * rc_cfg_fill. */
     rc_cfg_fill(&c, 1);
     int ok = rc_cfg_write(&c);
@@ -204,8 +245,8 @@ static int radio_cfg_save_settings(void){
     if(!f && rc_cfg_refuse_unreadable()){ aesfh_wipe(&c, sizeof c); aesfh_wipe(&fr, sizeof fr); return 0; }
     c.have_seed = 0u; c.seed_role = 0u;
     for(int i=0;i<32;i++) c.seed[i] = 0u;
-    if(f && f->have_seed){
-        c.have_seed = 1u;
+    if(f && rc_seed_ok(f)){
+        c.have_seed = RC_SEED_HYBRID;
         for(int i=0;i<32;i++) c.seed[i] = f->seed[i];
         c.seed_role = f->seed_role;
     }
@@ -228,7 +269,7 @@ static int radio_cfg_store_fields(int fh_dis, const uint8_t *seed, uint8_t raw_r
     if(!f){                                       /* the live fields without the key, then the change */
         if(rc_cfg_refuse_unreadable()){ aesfh_wipe(&fr, sizeof fr); return 0; }   /* stored but unreadable */
         rc_cfg_t c; rc_cfg_fill(&c, 0);
-        if(seed){ c.have_seed = 1u; for(int i=0;i<32;i++) c.seed[i] = seed[i]; }
+        if(seed){ c.have_seed = RC_SEED_HYBRID; for(int i=0;i<32;i++) c.seed[i] = seed[i]; }
         if(raw_role != 0xFFu) c.seed_role = (uint8_t)(0x80u | (raw_role & 3u));
         if(fh_dis >= 0) c.fh_dis = (uint8_t)(fh_dis ? 1u : 0u);
         c.crc = rc_cfg_crc(&c);
@@ -240,7 +281,7 @@ static int radio_cfg_store_fields(int fh_dis, const uint8_t *seed, uint8_t raw_r
     rc_cfg_t c = *f;
     aesfh_wipe(&fr, sizeof fr);
     if(raw_role != 0xFFu) c.seed_role = (uint8_t)(0x80u | (raw_role & 3u));
-    if(seed){ c.have_seed = 1u; for(int i=0;i<32;i++) c.seed[i] = seed[i]; }
+    if(seed){ c.have_seed = RC_SEED_HYBRID; for(int i=0;i<32;i++) c.seed[i] = seed[i]; }
     if(fh_dis >= 0) c.fh_dis = (uint8_t)(fh_dis ? 1u : 0u);
     c.crc = rc_cfg_crc(&c);
     int ok = rc_cfg_write(&c);
@@ -256,7 +297,7 @@ static int radio_cfg_stored_seed_differs(void){
     rc_cfg_t f;
     if(!rc_cfg_stored(&f)) return 0;
     uint8_t d = 0; for(int i=0;i<32;i++) d |= (uint8_t)(f.seed[i] ^ g_hseed[i]);
-    const int differs = f.have_seed && d != 0;
+    const int differs = rc_seed_ok(&f) && d != 0;
     aesfh_wipe(&f, sizeof f);
     return differs;
 }
@@ -309,6 +350,7 @@ static void radio_cfg_show(int argc, char *argv[]){
     const int valid = rc_cfg_stored(&fr);   /* the one validity test; opened from the NAND store */
     puts_("cfg: stored="); puts_(valid ? "VALID" : "none/invalid");
     puts_("  loaded-at-boot="); puts_(g_rc_loaded ? "yes" : "no");
+    if(g_rc_prehybrid) puts_(g_rc_prehybrid == 1u ? "  pre-hybrid-key=REMOVED-AT-BOOT" : "  pre-hybrid-key=REMOVAL-INCOMPLETE");
     puts_("  store=nand sealed");
     if(g_rc_savefail){ puts_(" save-fails="); putdec(g_rc_savefail); }
     if(g_rc_unreadable){ puts_(" refused-unreadable="); putdec(g_rc_unreadable); }
@@ -338,8 +380,8 @@ static void radio_cfg_show(int argc, char *argv[]){
         if(!from_chan){ puts_(" pwr="); putdec(f->pl); }
         puts_(" vlow="); putdec(f->vlow);
         puts_(" role="); if(f->seed_role & 0x80u) putdec(f->seed_role & 3u); else puts_("-");
-        puts_(" seed="); puts_(f->have_seed ? "STORED (sealed)" : "absent");
-        if(f->have_seed){ puts_(" seedkcv="); puthex32(seed_kcv(f->seed)); }
+        puts_(" seed="); puts_(rc_seed_ok(f) ? "STORED (sealed)" : f->have_seed ? "pre-hybrid (not used)" : "absent");
+        if(rc_seed_ok(f)){ puts_(" seedkcv="); puthex32(seed_kcv(f->seed)); }
         puts_("\n");
     }
     aesfh_wipe(&fr, sizeof fr);

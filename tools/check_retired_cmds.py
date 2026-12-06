@@ -79,7 +79,10 @@ RETIRED = {
     "dmr2 <retired with the re-latch>":   "nothing — hoplog (the hop-landing log; `hop burst` prints relatch= and the retune trace) "
                             "relatch (a bench switch: the burst-FH re-latch is unconditional; `hop burst` prints relatch=)",
     # the manual X25519 public-key pairing, retired for flash room: `pair` prints its usage line and pairs nothing
-    "pair pub / pair x": "`pair auto` + `pair join <code>` (over the air), or `pair pw a|b` + `pair fin` (by hand)",
+    "pair pub / pair x": "`pair auto` + `pair join <code>` (over the air)",
+    # the hand-driven SPAKE2 pairing and its SAS answer, retired with the hybrid pairing (#129, 2026-12-05): it could only
+    # make a SPAKE2-only root. `pair` prints its usage line and pairs nothing; the wizard decides, `pair cancel` stops it
+    "pair pw / pair fin / pair confirm / pair reject": "`pair auto` + `pair join <code>` (finishes by itself; `pair cancel` stops it)",
 }
 _R377_SCT = "dlraw|rawrd|nohdr|multiread|rawreply|activate|rdy|strobe|csframe|i2caddr|lowpower|chipreset|codecselect|parity|paritystat|berreport|acktest|bootstat"
 _R377_RF = "bpab|bringup|early|bandpath|calmode|tunestat|idlesettle|subaudio"
@@ -94,7 +97,7 @@ _R61_DASH = "smeter"
 _R61_SCT = "wire|cdstash"
 _R65_RF = "rxbias"
 _R65_DMR2 = "hoplog|relatch"
-_RX25519_PAIR = "pub|x"
+_RX25519_PAIR = "pub|x|pw|fin|confirm|reject"
 PAT = re.compile(r"^\s*(voice\s+(?:dmr|dpmr|test|send|mac)\b|voice\s+enc\s+(?:0x)?[0-9a-f]|flwr(?![\w-])|cfg\s+digest(?![\w-])"
                  r"|sct\s+(?:" + _R377_SCT + r")(?![\w-])|rf\s+(?:" + _R377_RF + r")(?![\w-])"
                  r"|voice\s+(?:" + _R377_VOICE + r")(?![\w-])|hw\s+(?:" + _R377_HW + r")(?![\w-])"
@@ -194,7 +197,12 @@ def selftest():
         ('tx.fire("rf rxbiasx")', False, "token, not substring: `rf rxbiasx` is not `rf rxbias`"),
         ('tx.fire("pair pub")', True, "`pair pub` IS caught"),
         ('x = f"pair x {peer}"', True, "`pair x <peer>` (f-string) IS caught"),
-        ('tx.fire("pair pw a 123456")', False, "`pair pw` (kept) passes"),
+        ('tx.fire("pair pw a 123456")', True, "`pair pw` (retired with the hybrid pairing) IS caught"),
+        ('B.mon(I, "pair fin %s" % el)', True, "`pair fin` IS caught"),
+        ('B.mon(J, "pair confirm", read_secs=6)', True, "`pair confirm` IS caught"),
+        ('tx.fire("pair reject")', True, "`pair reject` IS caught"),
+        ('tx.fire("pair cancel")', False, "`pair cancel` (kept) passes"),
+        ('tx.fire("pair pwr")', False, "token, not substring: `pair pwr` is not `pair pw`"),
         ('tx.fire("pair auto")', False, "`pair auto` (kept) passes"),
         ('tx.fire("pair xyz")', False, "token, not substring: `pair xyz` is not `pair x`"),
     ]

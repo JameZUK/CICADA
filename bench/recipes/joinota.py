@@ -51,16 +51,20 @@ registry holds the joiner at the old next with next +1 (after a master reset: re
 either OUT — no key, no identity — or IN — the net's key with its granted identity. OUT: the joiner gets its site DMR ID
 back (it is not frozen without a key); a retry joins under a NEW ID (newid=), as the cut burned this one. No vbert and no
 plan-filing check (nothing was filed when the joiner is out).
+cut=key (#129, the S5 plan's "power cut mid-blob"): the JOINER is reset at LISTEN while the master's ML-KEM key blob is
+part-received (`pair pq: armed=1 blob=n/198`, 0 < n < 198). Nothing of the join exists yet but in its RAM and the master
+has had no REPLY: the joiner must come back OUT, the master end FAIL (never DONE) with nothing stored — its registry and
+next unchanged, so the same DMR ID can join again.
 
 Keys the PA (the pairing frames, the plan handover, the registry send, the vbert overs) into the DUMMY LOAD.
 
 Args: who=rx|m<i> (the joiner: m2 the third member, m3 the fourth...; default m2 with a third member, else rx)  newid=<decimal DMR ID> (the ID the joiner joins
       under: 2 radios default fresh_id; 3 radios default the site's)  restore=1|0 (2 radios)
-      refuse=wrongcode|dupid|clash  beacon=90 (the inviter's offer budget, s)  finish=260 (s to wait for both wizards)
+      refuse=wrongcode|dupid|clash  beacon=150 (the inviter's offer budget, s)  finish=450 (s to wait for both wizards)
       vbert=1|0  vbert_arms=enc-fixed  vbert_secs=60
       wipe=1 (3 radios: wipe C first — a member rejoining under newid=, since its ID is frozen while it holds the key)
       chan=<n> (select the joiner's channel n before the join)
-      cut=joiner|master (who=m<i>: reset that radio at its own PLAN step; see POWER CUT)
+      cut=joiner|master|key (who=m<i>: reset that radio at its own PLAN step, or the joiner mid key blob; see POWER CUT)
 
 WHERE THE PLAN LANDS (#114, operator 2026-12-02 "Same freq + CC channel"): the net's plan is filed on the joiner's channel
 of the master's channel-in-use frequency + colour code (file_target, the firmware's chan_slot_for_net): its channel in use
@@ -138,6 +142,13 @@ def parse_nid(text):
     return None if not m else {"idx": int(m.group(1)), "dmrid": int(m.group(3)), "granted": m.group(2) == "granted"}
 
 
+def net_members(kcvs, want):
+    """Pure (--selftest): {serial: kcv} of the bench's radios, in the bench's order -> [serial] of those holding `want`
+    (the net's key). The post-join voice matrix runs between these only: a radio outside the net cannot decrypt, and its
+    0 % is no finding (S5 2026-12-05/06: m3, not yet joined, failed every matrix it was put in)."""
+    return [sid for sid, k in kcvs.items() if want and k == want]
+
+
 def kcv_of(seed_hex):
     """The seed's check value as `cfg show` prints it (radio_cfg.inc.c seed_kcv), as _common.seed_id reads it."""
     h = hashlib.sha256(b"aesfh-seed-kcv-v1" + bytes.fromhex(seed_hex)).digest()
@@ -213,12 +224,25 @@ def refusal_verdict(mode, a0, a1, net0, net1, j0, j1, wa, wj):
     return out
 
 
-CUTS = ("joiner", "master")
+CUTS = ("joiner", "master", "key")
 PAIR_FINISH_S = 150        # the firmware's PAIR_FINISH_MS (pair_wire.inc.c): a joiner at PLAN gives up this long after its CONFIRM
+# `pair`'s hybrid line while a pairing is armed: how much of the peer's key blob is parked (pair_wire.inc.c)
+BLOB_RE = re.compile(r"pair pq: armed=1 blob=(\d+)/(\d+)")
+
+
+def blob_of(t):
+    """`pair`'s text -> (units parked, units in the blob), or None when no pairing session is armed."""
+    m = BLOB_RE.search(t or "")
+    return (int(m.group(1)), int(m.group(2))) if m else None
+
+
+def key_cut_due(w, blob):
+    """cut=key fires on the joiner's wizard at LISTEN with the master's key blob PART-received: started, not whole."""
+    return bool(w) and w["step"] == "LISTEN" and bool(blob) and 0 < blob[0] < blob[1]
 
 
 def cut_verdict(cut, a0, a1, net0, net1, jpre, j1, jid, at, wa, wj):
-    """Pure (--selftest): a join cut by a reset (cut=joiner|master) -> (outcome "in" | "out" | None, [failure, ...]).
+    """Pure (--selftest): a join cut by a reset (cut=joiner|master|key) -> (outcome "in" | "out" | None, [failure, ...]).
     jpre = the joiner just before the exchange ({"kcv", "nid"}), j1 = after; at = the wizards when the reset was issued
     ({"j", "a"}); wa / wj = the wizards at the end — the reset radio's reads IDLE (its RAM went). Nothing may be
     half-joined: the joiner holds the key and identity it had before (OUT — after a wipe that is the all-zero seed's check
@@ -228,22 +252,33 @@ def cut_verdict(cut, a0, a1, net0, net1, jpre, j1, jid, at, wa, wj):
     # where the reset must land: cut=joiner at the joiner's PLAN step (it holds the net's key in RAM, unsaved); cut=master
     # at the master's PLAN step (its registry stored, the CONFIRM and the plan handover not finished — the joiner is left
     # to give up and undo). A master already DONE had finished the join: its reset tests nothing of the join (HW 19:30Z).
-    who, w = ("joiner", at and at.get("j")) if cut == "joiner" else ("master", at and at.get("a"))
-    if not w or w["step"] != "PLAN":
+    # cut=key: the JOINER, at LISTEN, with the master's ML-KEM key blob part-received (#129) — nothing of the join exists
+    # yet anywhere but in its RAM, and the master has had no REPLY, so it stores nothing.
+    who, w = ("master", at and at.get("a")) if cut == "master" else ("joiner", at and at.get("j"))
+    if cut == "key":
+        if not key_cut_due(w, at and at.get("blob")):
+            out.append("the cut did not land at the joiner's LISTEN with the key blob part-received (%s, blob %s)"
+                       % (w and w["step"], at and at.get("blob")))
+    elif not w or w["step"] != "PLAN":
         out.append("the cut did not land at the %s's PLAN step (%s)" % (who, w and w["step"]))
     for k, what in (("kcv", "key"), ("role", "v3 role"), ("term", "mastership term"), ("ver", "plan version")):
         if a0.get(k) is None or a0.get(k) != a1.get(k):
             out.append("the MASTER's %s changed or did not read (%s -> %s)" % (what, a0.get(k), a1.get(k)))
     o0, o1 = a0.get("over"), a1.get("over")
-    if o0 is None or o1 is None or (o1 != o0 if cut == "joiner" else o1 < o0):
+    if o0 is None or o1 is None or (o1 < o0 if cut == "master" else o1 != o0):
         out.append("the MASTER's v3 over counter %s -> %s; want %s" % (
-            o0, o1, "unchanged" if cut == "joiner" else "not lower (a reset resumes at or above its lease)"))
-    want = None
-    if net0:
-        want = dict(net0["members"]); want[net0["next"]] = jid
-    if not net0 or not net1 or net1["members"] != want or net1["next"] != net0["next"] + 1:
-        out.append("A's registry after the cut is %s; want %s with next %s — the member is stored before its CONFIRM airs"
-                   % (net1 and (net1["members"], net1["next"]), want, net0 and net0["next"] + 1))
+            o0, o1, "not lower (a reset resumes at or above its lease)" if cut == "master" else "unchanged"))
+    if cut == "key":                                  # no REPLY reached the master: its registry is as it was
+        if not net0 or not net1 or net1["members"] != net0["members"] or net1["next"] != net0["next"]:
+            out.append("A's registry after the key cut is %s; want it unchanged %s — the master had no REPLY to store"
+                       % (net1 and (net1["members"], net1["next"]), net0 and (net0["members"], net0["next"])))
+    else:
+        want = None
+        if net0:
+            want = dict(net0["members"]); want[net0["next"]] = jid
+        if not net0 or not net1 or net1["members"] != want or net1["next"] != net0["next"] + 1:
+            out.append("A's registry after the cut is %s; want %s with next %s — the member is stored before its CONFIRM airs"
+                       % (net1 and (net1["members"], net1["next"]), want, net0 and net0["next"] + 1))
     kcv, nid = j1.get("kcv"), j1.get("nid")
     if not jpre or jpre.get("kcv") is None or jpre.get("kcv") == a1.get("kcv"):
         out.append("the joiner's key before the exchange (%s) did not read, or was the net's own: OUT cannot be told from IN"
@@ -257,7 +292,9 @@ def cut_verdict(cut, a0, a1, net0, net1, jpre, j1, jid, at, wa, wj):
         out.append("the joiner is HALF-joined: key %s, identity %s — want what it had before (%s, %s), or the net's key "
                    "(%s) with idx=%s dmrid=%s granted" % (kcv, nid, jpre and jpre.get("kcv"), jpre and jpre.get("nid"),
                                                           a1.get("kcv"), net0 and net0["next"], jid))
-    reset, other, oname = (wj, wa, "master") if cut == "joiner" else (wa, wj, "joiner")
+    if cut == "key" and outcome == "in":
+        out.append("the joiner is IN after a reset before its REPLY: it cannot hold the net's key")
+    reset, other, oname = (wa, wj, "joiner") if cut == "master" else (wj, wa, "master")
     if not reset or reset["step"] != "IDLE":
         out.append("the reset radio's wizard reads %s, not IDLE: the reset did not happen" % (reset and reset["step"]))
     if not other or other["step"] not in ("DONE", "FAIL"):
@@ -436,8 +473,10 @@ def run(ctx, args):
     restore = args.get("restore", "1") != "0" and who == "rx" and refuse in (None, "clash")
     A = B.TX_ID
     J = B.RX_ID if who == "rx" else C.member(mi)
-    beacon = min(int(args.get("beacon", "90")), 180)
-    finish = min(int(args.get("finish", "260")), 400)
+    # protocol v4 (#129): ~50 s per beacon iteration (a ~13 s OFFER with the ML-KEM key + a listen that holds two
+    # REPLY airings with the ciphertext) inside a 300 s window — pairota gives the reasons
+    beacon = min(int(args.get("beacon", "150")), 300)
+    finish = min(int(args.get("finish", "450")), 600)
     rxsecs = beacon + 45
     ctx.log("  master (inviter) = %s, joiner = %s (%s), restore=%d" % (A, J, C.member_tag(J), restore))
 
@@ -560,6 +599,10 @@ def _join(ctx, args, A, J, jid, a0, net0, beacon, finish, rxsecs, wipe, cut=None
         import vbert as VB
         va = {"arms": args.get("vbert_arms", "enc-fixed"), "dir": "matrix" if J != B.RX_ID else "both",
               "secs": args.get("vbert_secs", "60"), "overs": "1"}
+        if va["dir"] == "matrix":                         # the net's radios only: those holding A's key now
+            import _common as C
+            net = net_members({s: C.seed_id(B.mon(s, "cfg show", read_secs=8) or "") for s in C.members()}, a1["kcv"])
+            va["members"] = ",".join(C.member_tag(s) for s in net)
         ctx.log("  vbert %s" % va)
         vr = VB.run(ctx, va)
         if vr not in (0, None):
@@ -571,10 +614,12 @@ def _exchange(ctx, A, J, typed, beacon, finish, rxsecs, cut=None):
     """One invitation, as the operators run it: A `pair invite` (a code), the joiner `pair join <typed(code)>` and listens,
     A `pair beacon`; then wait for BOTH wizards to end (DONE or FAIL; the joiner's console is inside its listen until it
     ends). -> (A's wizard, the joiner's, the cut's record or None), or None when A gave no code (nothing was armed).
-    cut=joiner|master: the joiner does NOT listen on its console (its background RX service receives, as on the front
+    cut=joiner|master|key: the joiner does NOT listen on its console (its background RX service receives, as on the front
     panel), its wizard is polled, and at its PLAN step the `cut` radio is reset; the reset radio's wizard then ends IDLE."""
     import _common as C
     import pairota as PO
+    # the plan handover's evidence (#141): both radios' `ctl` before the invite, differenced after the wizards end
+    actl0 = B.mon(A, "ctl", read_secs=10) or ""; jctl0 = B.mon(J, "ctl", read_secs=10) or ""
     t = B.mon(A, "pair invite", read_secs=10, idle_gap=4.0) or ""
     m = INVITE.search(t)
     if not m:
@@ -596,18 +641,31 @@ def _exchange(ctx, A, J, typed, beacon, finish, rxsecs, cut=None):
     ended = lambda w, reset: bool(w) and (w["step"] in ("DONE", "FAIL") or (reset and w["step"] == "IDLE"))
     while time.time() < t_end:
         if cut and at is None:
-            victim = J if cut == "joiner" else A               # the radio reset is the one watched: no poll gap between
-            wv = PO._wiz(victim)
-            if wv and wv["step"] == "PLAN":
-                at = {"j": wv, "a": PO._wiz(A)} if cut == "joiner" else {"a": wv, "j": PO._wiz(J)}
-                ctx.log("  ✂ CUT: the %s's wizard reads PLAN (A %s, joiner %s) — resetting the %s (%s)"
-                        % (cut, at["a"] and at["a"]["step"], at["j"] and at["j"]["step"], cut, victim))
+            victim = A if cut == "master" else J               # the radio reset is the one watched: no poll gap between
+            if cut == "key":                                   # one read: the wizard and the blob from the same `pair`
+                try:
+                    tv = B.mon(victim, "pair", read_secs=6) or ""
+                except B.BenchError:
+                    tv = ""
+                wv, blob = PO._wiz_text(tv), blob_of(tv)
+                due, past = key_cut_due(wv, blob), ("CONFIRM", "PLAN", "DONE", "FAIL")
+            else:
+                wv, blob = PO._wiz(victim), None
+                due, past = bool(wv) and wv["step"] == "PLAN", ("DONE", "FAIL")
+            if due:
+                at = {"a": wv, "j": PO._wiz(J)} if cut == "master" else {"j": wv, "a": PO._wiz(A), "blob": blob}
+                ctx.log("  ✂ CUT: the %s's wizard reads %s%s (A %s, joiner %s) — resetting it (%s)"
+                        % ("master" if cut == "master" else "joiner", wv["step"],
+                           " with the key blob at %d/%d units" % blob if blob else "",
+                           at["a"] and at["a"]["step"], at["j"] and at["j"]["step"], victim))
                 C.reboot(victim, ctx)
                 at["t"] = time.time()
                 t_end = max(t_end, at["t"] + PAIR_FINISH_S + 30)   # the joiner left at PLAN gives up after PAIR_FINISH_S
                 continue
-            if wv and wv["step"] in ("DONE", "FAIL"):
-                ctx.log("  the %s's wizard ended %s %s before the cut could land" % (cut, wv["step"], wv["why"]))
+            if wv and wv["step"] in past:
+                ctx.log("  the %s's wizard reached %s %s before the cut could land%s" % (
+                    "master" if cut == "master" else "joiner", wv["step"], wv["why"],
+                    " (the key blob came whole between two reads)" if cut == "key" else ""))
                 wa, wj = PO._wiz(A), PO._wiz(J)
                 break
             time.sleep(1.0)
@@ -623,15 +681,36 @@ def _exchange(ctx, A, J, typed, beacon, finish, rxsecs, cut=None):
     ctx.log("  wizards: A %s | joiner %s" % (wa, wj))
     pa = B.mon(A, "pair", read_secs=6) or ""; pj = B.mon(J, "pair", read_secs=6) or ""
     ctx.log("  A: %s" % " ".join(pa.split())[:300]); ctx.log("  joiner: %s" % " ".join(pj.split())[:300])
+    if not at:                                           # a reset radio's counters restarted: no delta to take
+        _ho_evidence(ctx, A, J, actl0, jctl0)
     return wa, wj, at
 
 
+def _ho_evidence(ctx, A, J, actl0, jctl0):
+    """#141: what the master's plan handover took, both sides, as DELTAS over the exchange (the counters are since boot).
+    The master commits a join when its ARQ reads every handover message ACKed; an ACK is taken only from the joiner's
+    DMR ID with the message's N(S), and the joiner owes one only for a message that authenticated under the net's key.
+    So A's acked= against the joiner's resp_due= / ack_withheld= / rej_auth= says whether the joiner really ACKed."""
+    import ctlrx as CX
+    import pairota as PO
+    actl1 = B.mon(A, "ctl", read_secs=10) or ""; jctl1 = B.mon(J, "ctl", read_secs=10) or ""
+    q0, q1 = CX._arq(actl0), CX._arq(actl1)
+    if q0 and q1:
+        ctx.log("  A handover ARQ: %s  pending=%d"
+                % (" ".join("%s=%+d" % (k, q1[k] - q0[k]) for k in ("sent", "acked", "resends", "failed")), q1["pending"]))
+    else:
+        ctx.log("  A handover ARQ: no arq: line read (before %s, after %s)" % ("ok" if q0 else "UNREAD", "ok" if q1 else "UNREAD"))
+    ctx.log("  A ctl: %s" % PO._ctl_delta(actl0, actl1))
+    ctx.log("  joiner ctl: %s" % PO._ctl_delta(jctl0, jctl1))
+
+
 def _cut_check(ctx, cut, A, J, jid, a0, net0, jpre, wa, wj, at):
-    """After a cut=joiner|master exchange: cut_verdict on what the reset left. A joiner left OUT gets its site DMR ID back
+    """After a cut=joiner|master|key exchange: cut_verdict on what the reset left. A joiner left OUT gets its site DMR ID back
     (a radio with no key is not frozen); one left IN is a member under jid and the site file must take it."""
     import benchlib as BL
     if at is None:
-        ctx.log("  ⛔ NOT A TEST — the cut never landed (the joiner's wizard never read PLAN)"); return 1
+        ctx.log("  ⛔ NOT A TEST — the cut never landed (%s)" % ("the joiner's wizard never read LISTEN with its key blob part-received"
+                                                            if cut == "key" else "the %s's wizard never read PLAN" % cut)); return 1
     time.sleep(3.0)
     a1 = _state(A); net1 = _net(A); j1 = _state(J)
     ctx.log("  A after: key %s T%s v%s role %s over %s registry %s" % (a1["kcv"], a1["term"], a1["ver"], a1["role"], a1["over"],
@@ -642,9 +721,10 @@ def _cut_check(ctx, cut, A, J, jid, a0, net0, jpre, wa, wj, at):
         site = BL.member_dmr_id(J)
         B.mon(J, "dmrid %d" % site, read_secs=8)
         back = _dmrid(J)
-        ctx.log("  joiner OUT (the key and identity it had before): its site DMR ID %s back: %s. DMR ID %d stays in A's registry at index %d "
-                "(burned): a retry joins under a new ID" % (site, "yes" if back == site else "NO — reads %s" % back, jid,
-                                                          net0["next"]))
+        ctx.log("  joiner OUT (the key and identity it had before): its site DMR ID %s back: %s. %s"
+                % (site, "yes" if back == site else "NO — reads %s" % back,
+                   "A stored nothing (no REPLY reached it): DMR ID %d can join again" % jid if cut == "key" else
+                   "DMR ID %d stays in A's registry at index %d (burned): a retry joins under a new ID" % (jid, net0["next"])))
         if back != site:
             fails.append("the joiner's site DMR ID did not take back (%s): the next preflight will refuse it" % back)
     elif outcome == "in":
@@ -654,8 +734,9 @@ def _cut_check(ctx, cut, A, J, jid, a0, net0, jpre, wa, wj, at):
         ctx.log("  ❌ %s" % f)
     if fails:
         return 1
-    ctx.log("  ✅ cut=%s: nothing half-joined — the joiner is %s; A changed nothing of its own and kept member %d (DMR ID %d) "
-            "stored before the cut" % (cut, outcome.upper(), net0["next"], jid))
+    ctx.log("  ✅ cut=%s: nothing half-joined — the joiner is %s; A changed nothing of its own and %s"
+            % (cut, outcome.upper(), "stored no member (its registry unchanged)" if cut == "key" else
+               "kept member %d (DMR ID %d) stored before the cut" % (net0["next"], jid)))
     return 0
 
 
@@ -948,6 +1029,40 @@ def _selftest():
         a1_, j1_, wa_, wj_, n1_, at_, jp_ = args
         r = cut_verdict(cutk, a0, a1_, cn0, n1_, jp_, j1_, 77, at_, wa_, wj_)
         check(r[1] != [], "★ R-C3: cut_verdict catches %s (%s)" % (what, r))
+    # cut=key (#129, a power cut mid key blob): the joiner reset at LISTEN with the master's ek part-received — the master
+    # has had no REPLY, so it stores nothing and ends FAIL; the joiner comes back OUT
+    check(blob_of("x\n  pair pq: armed=1 blob=90/198 waiting trailer-bad=0\n") == (90, 198)
+          and blob_of("  pair pq: armed=0 trailer-bad=0 kem-bad=0") is None, "blob_of reads `pair`'s hybrid line")
+    check(key_cut_due(w("LISTEN"), (1, 198)) and key_cut_due(w("LISTEN"), (197, 198)),
+          "key_cut_due fires at LISTEN with the blob started and not whole")
+    for what, wv_, b_ in (("no unit yet", w("LISTEN"), (0, 198)), ("the blob whole", w("LISTEN"), (198, 198)),
+                          ("the REPLY gone (CONFIRM)", w("CONFIRM"), (90, 198)), ("no pairing armed", w("LISTEN"), None)):
+        check(not key_cut_due(wv_, b_), "★ R-C3: key_cut_due holds off with %s" % what)
+    atk = {"j": w("LISTEN"), "a": w("OFFER"), "blob": (90, 198)}
+    r = cut_verdict("key", a0, dict(a0), cn0, dict(cn0), jpre, out_j, 77, atk, w("FAIL", "NOPEER"), w("IDLE"))
+    check(r == ("out", []), "cut_verdict: a clean cut=key leaving the joiner OUT and A's registry unchanged passes (%s)" % (r,))
+    for what, (a1_, j1_, wa_, wj_, n1_, at_) in (
+            ("a key cut once the blob was whole", (dict(a0), out_j, w("FAIL", "NOPEER"), w("IDLE"), dict(cn0), dict(atk, blob=(198, 198)))),
+            ("a key cut before any of the blob", (dict(a0), out_j, w("FAIL", "NOPEER"), w("IDLE"), dict(cn0), dict(atk, blob=(0, 198)))),
+            ("a key cut after the REPLY (CONFIRM)", (dict(a0), out_j, w("FAIL", "NOPEER"), w("IDLE"), dict(cn0), dict(atk, j=w("CONFIRM")))),
+            ("no key cut at all", (dict(a0), out_j, w("FAIL", "NOPEER"), w("IDLE"), dict(cn0), None)),
+            ("the master storing a member with no REPLY", (dict(a0), out_j, w("FAIL", "NOPEER"), w("IDLE"), cn1, atk)),
+            ("the master's next moved on", (dict(a0), out_j, w("FAIL", "NOPEER"), w("IDLE"), dict(cn0, next=7), atk)),
+            ("the master DONE with the joiner out", (dict(a0), out_j, w("DONE"), w("IDLE"), dict(cn0), atk)),
+            ("the master's wizard never ended", (dict(a0), out_j, w("OFFER"), w("IDLE"), dict(cn0), atk)),
+            ("the joiner IN after a reset before its REPLY", (dict(a0), in_j, w("FAIL", "NOPEER"), w("IDLE"), dict(cn0), atk)),
+            ("the reset joiner's wizard not IDLE", (dict(a0), out_j, w("FAIL", "NOPEER"), w("FAIL", "LOST"), dict(cn0), atk)),
+            ("the master's over counter moved", (dict(a0, over=a0["over"] + 1), out_j, w("FAIL", "NOPEER"), w("IDLE"), dict(cn0), atk)),
+            ("the master's key changed", (dict(a0, kcv="kcv:22"), out_j, w("FAIL", "NOPEER"), w("IDLE"), dict(cn0), atk))):
+        r = cut_verdict("key", a0, a1_, cn0, n1_, jpre, j1_, 77, at_, wa_, wj_)
+        check(r[1] != [], "★ R-C3: cut_verdict (cut=key) catches %s (%s)" % (what, r))
+    # net_members: the post-join voice matrix is the net's radios (those holding A's key), in the bench's order
+    km = {"T": "kcv:aa", "R": "kcv:aa", "M": "kcv:aa", "N": "kcv:bb", "Z": None}
+    check(net_members(km, "kcv:aa") == ["T", "R", "M"], "net_members keeps the radios holding the net's key, in order")
+    check(net_members(km, None) == [], "net_members: no key read for the master, no members (not every radio)")
+    for what, fn in (("every radio, whatever its key", lambda k, w: list(k)),
+                     ("the radios NOT holding the key", lambda k, w: [s for s, x in k.items() if x != w])):
+        check(fn(km, "kcv:aa") != ["T", "R", "M"], "★ R-C3: the check refuses %s" % what)
     print("joinota selftest: %s" % ("PASS" if ok else "FAIL"))
     return 0 if ok else 1
 

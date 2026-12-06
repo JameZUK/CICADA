@@ -114,7 +114,7 @@ def run(ctx, args):
         ok = probe(ctx, m, sid, int(args.get("idle", "20")))
         m.close()
         C.reboot(sid, ctx)
-        back = BL.sct_version(Mon(B.port_wait(sid)))
+        back = BL.sct_version(B.RadioMon(sid))
         ctx.log("  after the reboot the SCT reads %s (%s)" % (back, "as before" if back == before else "CHANGED from %s" % before))
         ctx.record(rx_required=False, action="sctflash-probe", relayed=0, verified=ok and back == before,
                    note="probe %s; %s -> %s" % ("PASS" if ok else "FAIL", before, back))
@@ -124,7 +124,7 @@ def run(ctx, args):
     with open(ctx.artifact("sctflash_%s.json" % sid), "w") as f:
         json.dump(dict(res, naks=[["0x%06x" % a, w] for a, w in res["naks"]], image=image, before=before), f, indent=1)
     C.reboot(sid, ctx)
-    after = BL.sct_version(Mon(B.port_wait(sid)))
+    after = BL.sct_version(B.RadioMon(sid))
     ok = res["aborted"] is None and res["nak"] == 0 and after == BL.SCT_REQUIRED
     ctx.log("%s sctflash %s: %s -> %s; blocks ok=%d nak=%d of %d (%.0f s)%s" % (
         "✅" if ok else "❌", sid, before, after, res["ok"], res["nak"], res["n"], res["secs"],

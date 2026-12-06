@@ -296,14 +296,18 @@ def check(sources):
         if fn not in seen_tx:
             bad.append("TX key-down %s() (%s) does not call voice_keyup_fresh() — it either stopped "
                        "seeding a session or found another way to do it." % (fn, where))
-    # the SPAKE2 secret scalar does not outlive its pairing: wiped when the exchange stops, and the stack copy wiped as
-    # soon as spake2_start has taken it
+    # the SPAKE2 secret scalar does not outlive its pairing: it lives in the pairing's session (pair_pq, with the ML-KEM
+    # key pair and secrets, #129) in the arena, which pair_stop_all ends (pq_end -> arena_release, and the release wipes
+    # it: rf.inc.c); and the stack copy is wiped as soon as spake2_start has taken it
     pw = strip_comments(sources.get("pair_wire.inc.c", ""))
     m = re.search(r"static void pair_stop_all\(void\)\s*\{(.*?)\n\}", pw, re.S)
-    if not m or "aesfh_wipe(&g_pake, sizeof g_pake);" not in m.group(1):
-        bad.append("pair_wire.inc.c: pair_stop_all() no longer wipes g_pake — the SPAKE2 secret scalar outlives the "
-                   "pairing in RAM")
-    if not re.search(r"spake2_start\(&g_pake,[^;]*\);\s*aesfh_wipe\(x, sizeof x\);", pw):
+    pe = re.search(r"static void pq_end\(void\)\s*\{(.*?)\n\}", pw, re.S)
+    rfa = re.search(r"static void arena_release\(uint8_t who\)\s*\{(.*?)\n\}", strip_comments(sources.get("rf.inc.c", "")), re.S)
+    if not m or "pq_end();" not in m.group(1) or not pe or "arena_release(ARENA_PAIR);" not in pe.group(1) \
+            or not rfa or "aesfh_wipe(g_rftape, sizeof g_rftape);" not in rfa.group(1):
+        bad.append("pair_wire.inc.c / rf.inc.c: the pairing's session is not wiped when the exchange stops (pair_stop_all -> "
+                   "pq_end -> arena_release -> wipe) — the SPAKE2 scalar and the ML-KEM secrets outlive the pairing in RAM")
+    if not re.search(r"spake2_start\(&g_pq->pake,[^;]*\);\s*aesfh_wipe\(x, sizeof x\);", pw):
         bad.append("pair_wire.inc.c: pair_arm() leaves the SPAKE2 scalar x on the stack after spake2_start")
     # the SPAKE2 password and the entropy draw's intermediates do not outlive their use
     if not m or "aesfh_wipe(g_pair_code, sizeof g_pair_code);" not in m.group(1):
@@ -356,13 +360,13 @@ def check(sources):
         bad.append("rtc_hop.inc.c: `hop seed <hex>` keeps the assigned v3 role (or `hop seed stored` does not restore the stored "
                    "one) — two radios can share a seed AND an IV_0 half")
     # no hand-set or restored seed while a pairing is undecided: pair_decide(1) stores g_hseed as the confirmed key, so
-    # a `hop seed` between `pair fin` and `pair confirm` would save the WRONG key as confirmed
+    # a `hop seed` mid-pairing would save the WRONG key as confirmed
     hk = rh[rh.find("static void cmd_hop"):] if "static void cmd_hop" in rh else rh
     i_ref = hk.find('if (streq(s,"seed") && argc>2 && (pair_pending() || pwz_active())){')
     i_st = hk.find('if (streq(s,"seed") && argc>2 && streq(argv[2],"stored")){')
     if i_ref < 0 or i_st < 0 or i_ref > i_st or "return;" not in hk[i_ref:i_st]:
         bad.append("rtc_hop.inc.c: `hop seed` is not refused (before both the `stored` and the hex branch) while a pairing is "
-                   "undecided — `pair confirm` then saves the hand-set key as the confirmed one")
+                   "undecided — the pairing's confirm then saves the hand-set key as the confirmed one")
     # `hop seed <hex>` takes exactly 32 bytes or refuses BEFORE any side effect
     hsb = rh[rh.find('} else if (streq(s,"seed") && argc>2){'):]
     hsb = hsb[:hsb.find('streq(s,"add")')] if 'streq(s,"add")' in hsb else ""
@@ -371,32 +375,33 @@ def check(sources):
     if i_ref < 0 or i_mem < 0 or i_ks < 0 or not (i_ref < i_mem < i_ks) or "return; }" not in hsb[i_ref:i_mem]:
         bad.append("rtc_hop.inc.c: `hop seed <hex>` installs a partial / zero-padded root on a bad token (or acts before refusing) — "
                    "a weakened key the peer does not share goes into use")
-    # the console line (`hop seed <64 hex>`, `pair pw <code>`) is wiped after every command
+    # the console line (`hop seed <64 hex>`, `pair join <code>`) is wiped after every command
     mc = _strip_rx(sources.get("main.c", ""))
     rp = mc[mc.find("static void repl(void)"):]
     rp = rp[:rp.find("\n}\n")] if "static void repl(void)" in mc else ""
     if not re.search(r"dispatch\(argc,argv\);(?:(?!line\[n\]=0).)*?aesfh_wipe\(line, sizeof line\);", rp, re.S):
         bad.append("main.c: repl() leaves the last command line (a root seed / pairing code typed at the console) in its stack "
                    "buffer after dispatch")
-    # the manual key/role writers (pair pw/fin, dmr2 role) refuse while a pairing is undecided
+    # no hand-driven key writer in `pair` (pw/fin, retired with the hybrid pairing, #129: they could only make a SPAKE2-only
+    # root), and the role writer `dmr2 role` refuses while a pairing is undecided
     cc = _strip_rx(sources.get("crypto_cmds.inc.c", ""))
     md9 = _strip_rx(sources.get("mode_dmr.inc.c", ""))
-    if not re.search(r'if \(\(streq\(m,"pw"\) \|\| streq\(m,"fin"\)\) && \(pair_pending\(\) \|\| pwz_active\(\)\)\) \{\s*'
-                     r'(?:#ifndef PAIR_FAULT_MANUAL_MIDPAIR[^\n]*\n\s*)puts_\([^;]*;\s*return;', cc) \
+    cpb = re.search(r"static void cmd_pair\(int argc, char \*argv\[\]\)\s*\{(.*?)\n\}", cc, re.S)
+    if not cpb or re.search(r'streq\(m,\s*"(?:pw|fin|confirm|reject)"\)', cpb.group(1)) \
             or not re.search(r"if\(argc >= 3 && \(pair_pending\(\) \|\| pwz_active\(\)\)\)\{\s*(?:#ifndef ROLE_FAULT_MIDPAIR[^\n]*\n\s*)puts_\([^;]*;\s*return;", md9):
-        bad.append("crypto_cmds/mode_dmr: `pair pw|fin` or `dmr2 role <v>` runs while a pairing is undecided — confirm then "
-                   "stores the hand-set key/role as the pairing's (a split pair)")
-    # the mirror: an over-the-air pairing (auto / join) refuses while a MANUAL one is undecided
+        bad.append("crypto_cmds/mode_dmr: `pair pw|fin|confirm|reject` is back (a SPAKE2-only root, or a hand answer that skips "
+                   "the wizard's finish), or `dmr2 role <v>` runs while a pairing is undecided (a split pair)")
+    # an over-the-air pairing (auto / join) refuses while another runs or is undecided
     pwk = _strip_rx(sources.get("pair_wire.inc.c", ""))
-    # IN EACH HANDLER (not two copies anywhere), and an armed manual exchange counts too
-    guard = r"if \(pwz_active\(\) \|\| pair_pending\(\) \|\| \(g_pake_role >= 0 && !g_pair_have_code\)\) \{[^}]*\breturn; \}"   # K16-3
+    # IN EACH HANDLER (not two copies anywhere)
+    guard = r"if \(pwz_active\(\) \|\| pair_pending\(\)\) \{[^}]*\breturn; \}"   # K16-3
     # (`pair auto` and `pair invite` are one start, pair_start_offer: both must go through it)
     hb = [re.search(r"static void %s\([^)]*\)\s*\{(.*?)\n\}" % fnm, pwk, re.S) for fnm in ("pair_start_offer", "pair_cmd_join")]
     if not all(h and re.search(guard, h.group(1)) for h in hb) \
             or not re.search(r"static void pair_cmd_auto\(void\)\s*\{ pair_start_offer\(0\); \}", pwk) \
             or not re.search(r"static void pair_cmd_invite\(void\)\s*\{ pair_start_offer\(1\); \}", pwk):
-        bad.append("pair_wire.inc.c: `pair auto` / `pair join` starts while a manual pairing is undecided — a failed wizard undoes it "
-                   "silently, a successful one confirms it on the operator's behalf")
+        bad.append("pair_wire.inc.c: `pair auto` / `pair join` starts while a pairing runs or is undecided — it arms over the "
+                   "exchange whose key is in use, unsaved")
     # the plan push latches its index and re-judges it per chunk
     bwk = _strip_rx(sources.get("bandplan_wire.inc.c", ""))
     bpt = re.search(r"static int bpw_push_to\(uint32_t to\)\s*\{(.*?)\n\}", bwk, re.S)
@@ -509,13 +514,6 @@ def check(sources):
             or not pjc or not re.search(r"pair_loaded\(root\);\s*v3lease_set_role\(1u\);", pjc.group(1)):
         bad.append("pair_wire.inc.c: pair_complete() assigns the v3 role after the plan push — the new key is in use with the old "
                    "index across a flash save")
-    # the refusal's way out exists: `pair cancel` disarms an armed manual exchange (wipes the scalar)
-    pc = re.search(r"static void pair_cmd_cancel\(void\)\s*\{(.*?)\n\}", pwk, re.S)
-    if not pc or not re.search(r"if \(g_pake_role >= 0 && !g_pair_have_code\) \{\s*g_pake_role = -1; aesfh_wipe\(&g_pake, sizeof g_pake\);\s*"
-                                 r"puts_\(\"manual pairing disarmed", pc.group(1)):   # the DISARM branch (it wipes
-                                                                                      # twice)
-        bad.append("pair_wire.inc.c: `pair cancel` cannot disarm an armed manual pairing — the C11-4 refusal has no way out and Pair "
-                   "Radios shows PAIRING UNDECIDED until a reboot")
     # encrypted control refuses an index that is not this radio's net index (a granted one, or the role): `call me <idx>`
     cm4 = _strip_rx(sources.get("ctl_msg.inc.c", ""))
     # the gate takes the index SEALED: call messages check the FSM's index (call_build: `from`, call_emit:
@@ -535,7 +533,7 @@ def check(sources):
         bad.append("rtc_hop.inc.c: a FAILED role un-assign on a hand-set seed leaves the role assigned in RAM — encrypted TX "
                    "passes the pre-key check on a shared IV_0 half")
     # EVERY failed role write un-assigns the role in RAM, at the two primitives (so boot reconcile, pairing assign/undo,
-    # `pair fin`, `dmr2 role` and `hop seed` are all covered): a failed write would otherwise leave the OLD role
+    # `dmr2 role` and `hop seed` are all covered): a failed write would otherwise leave the OLD role
     # assigned beside a key it was never assigned with — possibly the peer's role, a shared IV_0 half the pre-key check
     # passes.
     vs = _strip_rx(sources.get("v3lease_store.inc.c", ""))
@@ -610,7 +608,7 @@ def check(sources):
     rcf = _nc(sources.get("radio_cfg.inc.c", ""))
     # the stored record is OPENED into a local copy (it is sealed on the NAND) and wiped after the compare
     if not re.search(r"static int radio_cfg_stored_seed_differs\(void\)\{\s*rc_cfg_t f;\s*if\(!rc_cfg_stored\(&f\)\) return 0;"
-                     r".*?f\.seed\[i\] \^ g_hseed\[i\].*?const int differs = f\.have_seed && d != 0;\s*"
+                     r".*?f\.seed\[i\] \^ g_hseed\[i\].*?const int differs = rc_seed_ok\(&f\) && d != 0;\s*"
                      r"aesfh_wipe\(&f, sizeof f\);\s*return differs;", rcf, re.S):
         bad.append("radio_cfg.inc.c: radio_cfg_stored_seed_differs() no longer compares the stored seed with g_hseed")
     if zero_sites != 1:
@@ -889,7 +887,10 @@ def selftest():
         assert old in m[f], "SELFTEST BROKEN: %r not in %s" % (old, f)
         m[f] = m[f].replace(old, new, 1); cases.append((name, m))
     mut("the SPAKE2 context survives the pairing", "pair_wire.inc.c",
-        "    aesfh_wipe(&g_pake, sizeof g_pake);", "")
+        "    pq_end();                             /* the session:", "    /* the session:")
+    mut("the arena released unwiped", "rf.inc.c",
+        "#ifndef ARENA_FAULT_NO_WIPE               /* R-C3: the arena released unwiped -> noncecheck FAILS */\n    aesfh_wipe(g_rftape, sizeof g_rftape);",
+        "#ifndef ARENA_FAULT_NO_WIPE               /* R-C3: the arena released unwiped -> noncecheck FAILS */")
     mut("the nonce draw samples without the ADC lock", "crypto_cmds.inc.c",
         "    k_mutex_lock(&g_adc);", "")   # the first lock in crypto_cmds.inc.c is the nonce draw's
     mut("the console keymon read without the ADC lock", "panel.inc.c",
@@ -961,10 +962,8 @@ def selftest():
         "        if(bad || n != 32){ aesfh_wipe(nk, sizeof nk);", "        if(0){ aesfh_wipe(nk, sizeof nk);")
     mut("the console line keeps the key", "main.c",
         "        aesfh_wipe(line, sizeof line);", "")
-    mut("pair auto over an undecided manual pairing", "pair_wire.inc.c",
-        "    if (pwz_active() || pair_pending() || (g_pake_role", "    if (pwz_active() || (g_pake_role")
-    mut("pair auto over an armed manual exchange", "pair_wire.inc.c",
-        " || pair_pending() || (g_pake_role >= 0 && !g_pair_have_code)) {", " || pair_pending()) {")
+    mut("pair auto over an undecided pairing", "pair_wire.inc.c",
+        "    if (pwz_active() || pair_pending()) {", "    if (pwz_active()) {")
     mut("the push stops re-judging its index", "bandplan_wire.inc.c",
         "        if (idx != g_my_idx || !ctlm_enc_ready_idx(idx)) return 0;\n", "")
     mut("the push seals the live index", "bandplan_wire.inc.c", "AESFH_CT_CFG_CHUNK, idx,", "AESFH_CT_CFG_CHUNK, g_my_idx,")
@@ -1040,17 +1039,14 @@ def selftest():
         "if(enc){ g_v3_tx_iv0 = v3_next_iv0(); g_v3_tx_iv0_ok = 1;", "if(enc){ (void)v3_next_iv0(); g_v3_tx_iv0_ok = 1;")
     mut("the role assigned after the plan push", "pair_wire.inc.c",
         "    v3lease_set_role((uint8_t)(initiator ? 0u : 1u));\n", "")
-    mut("pair cancel cannot disarm a manual exchange", "pair_wire.inc.c",
-        "            g_pake_role = -1; aesfh_wipe(&g_pake, sizeof g_pake);\n            puts_(\"manual pairing disarmed", "            puts_(\"manual pairing disarmed")
     mut("an override index seals encrypted control", "ctl_msg.inc.c",
         "    if (idx != nid_my_idx(v3lease_role())) return CTLM_ENC_IDX;", "")
     mut("call_build checks the live index, not the sealed one", "call_wire.inc.c",
         "    if (!ctlm_enc_ready_idx(from)) { g_call_tx_fail++; return 0u; }", "    if (!ctlm_enc_ready()) { g_call_tx_fail++; return 0u; }")
     mut("call_emit checks the live index", "call_wire.inc.c",
         "    if (!ctlm_enc_ready_idx(g_call.my_idx)) { g_call_tx_fail++; return 0; }", "    if (!ctlm_enc_ready()) { g_call_tx_fail++; return 0; }")
-    mut("pair fin mid-pairing", "crypto_cmds.inc.c",
-        "if ((streq(m,\"pw\") || streq(m,\"fin\")) && (pair_pending() || pwz_active())) {",
-        "if ((streq(m,\"pw\")) && (pair_pending() || pwz_active())) {")
+    mut("a hand-driven `pair fin` is back", "crypto_cmds.inc.c",
+        "    } else if (streq(m,\"cancel\")){", "    } else if (streq(m,\"fin\")){\n    } else if (streq(m,\"cancel\")){")
     mut("dmr2 role mid-pairing", "mode_dmr.inc.c",
         "        if(argc >= 3 && (pair_pending() || pwz_active())){", "        if(0){")
     mut("a manual seed resets the counter", "rtc_hop.inc.c",
@@ -1062,7 +1058,7 @@ def selftest():
     mut("dmr2 role stores beside a different stored seed", "mode_dmr.inc.c",
         "                else if(!pair_pending() && radio_cfg_stored_seed_differs())", "                else if(0)")
     mut("the comparison always says 'same'", "radio_cfg.inc.c",
-        "    const int differs = f.have_seed && d != 0;", "    const int differs = 0; (void)d;")
+        "    const int differs = rc_seed_ok(&f) && d != 0;", "    const int differs = 0; (void)d;")
     mut("a second zero in ctl_seq.inc.c", "ctl_seq.inc.c",
         "static int ctl_seq_exhausted(void){", "static void zz_gx7a(void){ g_ctl_seq = 0u; }\nstatic int ctl_seq_exhausted(void){")
     mut("a non-zero rewind", "ctl_seq.inc.c",

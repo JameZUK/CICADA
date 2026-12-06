@@ -3320,7 +3320,7 @@ __attribute__((noinline)) static void dmr_rx_tick(void){
          * in dmr_listen()'s loop on the console thread, where the idle tick delivers, not here on t_service:
          * delivering here would run SPAKE2 + HMAC (pair_complete), flash writes and bandplan_save's IRQs-off erase
          * mid-reception, concurrently with the console thread's xch_service/pair_service (pwz_finish -> pair_stop_all
-         * could wipe g_pake under a pair_complete on the other thread). ctlkeyerscheck rule 5 pins the two call
+         * could wipe the pairing's session under a pair_complete on the other thread). ctlkeyerscheck rule 5 pins the two call
          * sites. */
         uint16_t pl = g_cd_paylen;              /* 0x1b/0x24 = DELIVERY; other = REQUEST; 0xFFFF = no relay frame */
         /* The pending NEW_EVENT is handled on every tick, first: stock's order. Stock's pass handles the NEW_EVENT
@@ -5176,7 +5176,7 @@ static void cmd_dmr2(int argc, char *argv[]){
          * "pairing confirmed", the same IV_0 half on both radios under the new key. */
         if(argc >= 3 && (pair_pending() || pwz_active())){
 #ifndef ROLE_FAULT_MIDPAIR     /* R-C3 */
-            puts_("dmr2 role: REFUSED — a pairing is undecided: `pair confirm`, `pair reject` or `pair cancel` first\n"); return;
+            puts_("dmr2 role: REFUSED — a pairing is undecided: it finishes by itself, or `pair cancel`\n"); return;
 #endif
         }
         if(argc >= 3){ int o=1; uint32_t v=parse_num(argv[2],&o);

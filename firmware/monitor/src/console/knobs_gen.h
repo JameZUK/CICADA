@@ -4,8 +4,8 @@
 #ifndef KNOBS_GEN_H
 #define KNOBS_GEN_H
 typedef struct { const char *name; void *p; unsigned char size; unsigned char noreset; uint32_t dflt; } knob_t;
-#define KNOB_COUNT 95
-#define KNOB_BOOT_BYTES 167
+#define KNOB_COUNT 94
+#define KNOB_BOOT_BYTES 163
 static const knob_t g_knobs[KNOB_COUNT] = {
     { "g_amp_on_pins", (void*)&g_amp_on_pins, 4, 0, (uint32_t)(0) },
     { "g_ap_on", (void*)&g_ap_on, 1, 0, (uint32_t)(0) },
@@ -46,7 +46,6 @@ static const knob_t g_knobs[KNOB_COUNT] = {
     { "g_km_on", (void*)&g_km_on, 1, 0, (uint32_t)(1) },
     { "g_micbias_hold", (void*)&g_micbias_hold, 1, 0, (uint32_t)(0) },
     { "g_micgate_ovr", (void*)&g_micgate_ovr, 1, 0, (uint32_t)(MICGATE_NOOVR) },
-    { "g_pake_role", (void*)&g_pake_role, 4, 0, (uint32_t)(-1) },
     { "g_pll_probe", (void*)&g_pll_probe, 1, 0, (uint32_t)(0u) },
     { "g_pllwd", (void*)&g_pllwd, 1, 0, (uint32_t)(1u) },
     { "g_pllwd_txcal", (void*)&g_pllwd_txcal, 1, 0, (uint32_t)(3u) },

@@ -10,7 +10,7 @@ ASYM     = sha512.c ed25519.c                 # signatures / PAKE / certs
 
 all: test
 
-test: test_golay24 test_prims test_kdf test_curve test_ed25519 demo demo_kex demo_spake2 demo_voice test_ambe49 test_ambe_fec test_identity test_interop test_control test_ctrl_bounds test_mi test_mi_v2 test_voice_v3_e2e test_v3_multicand test_v3_reacq test_v3_pianchor test_hop_skew test_wipe test_sfc_wrap test_iv_reuse test_iv_advance test_iv_lease test_replay test_rx_resync test_timesync test_ping test_echo test_voice_slot test_burst_fh test_siv test_replay_window test_registry test_kdf_v2 test_voice_talker tools/gen_v3_fixtures
+test: test_golay24 test_prims test_kdf test_pqpair test_curve test_ed25519 demo demo_kex demo_spake2 demo_voice test_ambe49 test_ambe_fec test_identity test_interop test_control test_ctrl_bounds test_mi test_mi_v2 test_voice_v3_e2e test_v3_multicand test_v3_reacq test_v3_pianchor test_hop_skew test_wipe test_sfc_wrap test_iv_reuse test_iv_advance test_iv_lease test_replay test_rx_resync test_timesync test_ping test_echo test_voice_slot test_burst_fh test_siv test_replay_window test_registry test_kdf_v2 test_voice_talker tools/gen_v3_fixtures
 	@echo "── Golay(24,12) decoder == exhaustive search, all 2^24 (#187) ──" && ./test_golay24
 	@echo "── Golay decoder fault-inject (#187) ──" && $(MAKE) --no-print-directory test_golay24_faultinject
 	@echo "── primitives ──"            && ./test_prims
@@ -28,6 +28,7 @@ test: test_golay24 test_prims test_kdf test_curve test_ed25519 demo demo_kex dem
 	@echo "── FH hop skew ──"          && ./test_hop_skew
 	@echo "── kdf / cmac ──"            && ./test_kdf
 	@echo "── voice key v2: the sender in the derivation ──" && ./test_kdf_v2 && $(MAKE) --no-print-directory test_kdf_v2_faultinject
+	@echo "── hybrid pairing root v4: SPAKE2 AND ML-KEM-1024 (#129) ──" && ./test_pqpair && $(MAKE) --no-print-directory test_pqpair_faultinject
 	@echo "── x25519 (RFC7748) ──"      && ./test_curve
 	@echo "── ed25519 (RFC8032) ──"     && ./test_ed25519
 	@echo "── derivation demo ──"       && ./demo
@@ -194,7 +195,7 @@ test_rx_resync: $(CORE) golay24.c mi.c test_rx_resync.c
 test_replay: $(CORE) golay24.c mi.c test_replay.c
 	$(CC) $(CFLAGS) $(CORE) golay24.c mi.c test_replay.c -o $@
 # ★ #337 K3 the KDF primitives leave no PRK in dead stack; -DKDF_FAULT_NO_WIPE must be FOUND by the same scan
-WIPE_SRC = $(CORE) spake2.c ed25519.c sha512.c curve25519.c kex.c control.c test_wipe.c
+WIPE_SRC = $(CORE) spake2.c ed25519.c sha512.c curve25519.c kex.c control.c pqpair.c test_wipe.c
 test_wipe: $(WIPE_SRC)
 	$(CC) $(CFLAGS) -Wno-uninitialized -Wno-maybe-uninitialized $(WIPE_SRC) -o $@
 test_wipe_faultinject:
@@ -215,6 +216,12 @@ test_wipe_faultinject:
 	@$(CC) $(CFLAGS) -Wno-uninitialized -Wno-maybe-uninitialized -DCTRL_FAULT_NO_WIPE $(WIPE_SRC) -o /tmp/aesfh_wipe_mut5
 	@if /tmp/aesfh_wipe_mut5 > /dev/null 2>&1; then echo "  FAULT-INJECT FAILED: unwiped control subkeys passed test_wipe (#337 K4-2)"; exit 1; \
 	 else echo "  fault-inject OK: unwiped control subkeys (CTRL_WIPE) are found in dead stack"; fi
+	@$(CC) $(CFLAGS) -Wno-uninitialized -Wno-maybe-uninitialized -DPQPAIR_FAULT_NO_WIPE $(WIPE_SRC) -o /tmp/aesfh_wipe_mut6 \
+	  || { echo "  FAULT-INJECT BROKEN: PQPAIR_FAULT_NO_WIPE does not compile"; exit 1; }
+	@if /tmp/aesfh_wipe_mut6 > /tmp/aesfh_wipe_mut6.log 2>&1; then echo "  FAULT-INJECT FAILED: an unwiped hybrid-root ikm passed test_wipe (#129)"; exit 1; \
+	 elif ! grep -q "hybrid pairing root: .*FOUND" /tmp/aesfh_wipe_mut6.log; then \
+	   echo "  FAULT-INJECT FAILED: failed, but not in the hybrid-root check:"; cat /tmp/aesfh_wipe_mut6.log; exit 1; \
+	 else echo "  fault-inject OK: an unwiped hybrid-root ikm (the ML-KEM secret) is found in dead stack"; fi
 test_sfc_wrap: $(CORE) $(VOICE) test_sfc_wrap.c voice_session.h
 	$(CC) $(CFLAGS) $(CORE) $(VOICE) test_sfc_wrap.c -o $@
 # ★ #337 K2 R-C3: without the stop the low-12 IV carry reaches the next over's IV_0 — test_sfc_wrap must FAIL
@@ -281,6 +288,19 @@ test_kdf: $(CORE) test_kdf.c
 # The voice key v2 (derive.c aesfh_session_init_v2): pinned vectors, two senders on one IV, v1 != v2. R-C3: with the
 # sender left out of the info (KDF2_FAULT_NO_SENDER) two senders on one IV share keystream, so test_kdf_v2 must FAIL,
 # and in the two-senders check specifically (R-C5).
+# The hybrid pairing root (pqpair.c, #129). R-C3: with the ML-KEM secret left out (PQPAIR_FAULT_NO_SS) the SPAKE2 key
+# alone decides the root, and with the ML-KEM messages left out of the salt (PQPAIR_FAULT_NO_TRANSCRIPT) a substituted
+# ek gives the same root: test_pqpair must FAIL each, in its own check (R-C5).
+PQPAIR_SRC = $(CORE) pqpair.c test_pqpair.c
+test_pqpair: $(PQPAIR_SRC) pqpair.h
+	$(CC) $(CFLAGS) $(PQPAIR_SRC) -o $@
+.PHONY: test_pqpair_faultinject
+test_pqpair_faultinject: $(PQPAIR_SRC) pqpair.h
+	@for mt in NO_SS:ss NO_TRANSCRIPT:transcript; do m=$${mt%%:*}; g=$${mt#*:}; \
+	  $(CC) $(CFLAGS) -DPQPAIR_FAULT_$$m $(PQPAIR_SRC) -o test_pqpair_fi || { echo "  FAULT-INJECT BROKEN: PQPAIR_FAULT_$$m does not compile"; exit 1; }; \
+	  if ./test_pqpair_fi > test_pqpair_fi.log 2>&1; then echo "  FAULT-INJECT FAILED: PQPAIR_FAULT_$$m passed test_pqpair"; rm -f test_pqpair_fi test_pqpair_fi.log; exit 1; fi; \
+	  if ! grep -q "FAIL  $$g:" test_pqpair_fi.log; then echo "  FAULT-INJECT FAILED: PQPAIR_FAULT_$$m failed, but not in its '$$g' check:"; grep FAIL test_pqpair_fi.log; rm -f test_pqpair_fi test_pqpair_fi.log; exit 1; fi; \
+	  echo "  ok: PQPAIR_FAULT_$$m FAILS test_pqpair in its '$$g' check"; done; rm -f test_pqpair_fi test_pqpair_fi.log
 test_kdf_v2: $(CORE) derive.h test_kdf_v2.c
 	$(CC) $(CFLAGS) $(CORE) test_kdf_v2.c -o $@
 .PHONY: test_kdf_v2_faultinject
@@ -309,6 +329,11 @@ test_siv_faultinject: $(SIV_SRC) kex.h spake2.h
 	  if ./test_siv_fi > test_siv_fi.log 2>&1; then echo "  FAULT-INJECT FAILED: a tag without the AD passed test_siv"; rm -f test_siv_fi test_siv_fi.log; exit 1; fi; \
 	  if ! grep -q "FAIL  another joiner's DMR ID" test_siv_fi.log; then echo "  FAULT-INJECT FAILED: failed, but not in the joiner-ID check:"; cat test_siv_fi.log; rm -f test_siv_fi test_siv_fi.log; exit 1; fi; \
 	  rm -f test_siv_fi test_siv_fi.log; echo "  ok: KEX_FAULT_AD_UNBOUND FAILS test_siv (a wrap opens for another joiner)"
+	@# join v2 (#129): with the ML-KEM secret left out of the KEK, K_pake alone opens the wrap — the 'ss:' check must FAIL
+	@$(CC) $(CFLAGS) -DKEX_FAULT_JOIN2_NO_SS $(SIV_SRC) -o test_siv_fi || { echo "  FAULT-INJECT BROKEN: KEX_FAULT_JOIN2_NO_SS does not compile"; exit 1; }; \
+	  if ./test_siv_fi > test_siv_fi.log 2>&1; then echo "  FAULT-INJECT FAILED: a v2 KEK without the ML-KEM secret passed test_siv"; rm -f test_siv_fi test_siv_fi.log; exit 1; fi; \
+	  if ! grep -q "FAIL  ss: a different ML-KEM secret" test_siv_fi.log; then echo "  FAULT-INJECT FAILED: failed, but not in the ss check:"; cat test_siv_fi.log; rm -f test_siv_fi test_siv_fi.log; exit 1; fi; \
+	  rm -f test_siv_fi test_siv_fi.log; echo "  ok: KEX_FAULT_JOIN2_NO_SS FAILS test_siv (K_pake alone opens a v2 join)"
 demo_spake2: $(CORE) $(ASYM) curve25519.c spake2.c demo_spake2.c
 	$(CC) $(CFLAGS) $(CORE) $(ASYM) curve25519.c spake2.c demo_spake2.c -o $@
 demo_voice: $(CORE) demo_voice.c
@@ -565,7 +590,7 @@ golden_vectors: $(CORE) $(VOICE) control.c golden_vectors.c
 	$(CC) $(CFLAGS) $(CORE) $(VOICE) control.c golden_vectors.c -o $@
 
 clean:
-	rm -f tools/gen_v3_fixtures test_siv test_replay_window test_registry test_kdf_v2 test_voice_talker test_wipe test_ping test_echo test_echo_fi test_timesync test_timesync_fi test_timesync_fi.log test_voice_slot test_iv_lease test_rx_resync test_replay test_sfc_wrap test_hop_skew test_prims test_kdf test_curve test_ed25519 demo demo_kex demo_spake2 demo_voice test_ambe49 test_identity test_interop test_control test_ctrl_bounds test_mi test_voice_v3_e2e golden_vectors golden_vectors.txt
+	rm -f tools/gen_v3_fixtures test_pqpair test_siv test_replay_window test_registry test_kdf_v2 test_voice_talker test_wipe test_ping test_echo test_echo_fi test_timesync test_timesync_fi test_timesync_fi.log test_voice_slot test_iv_lease test_rx_resync test_replay test_sfc_wrap test_hop_skew test_prims test_kdf test_curve test_ed25519 demo demo_kex demo_spake2 demo_voice test_ambe49 test_identity test_interop test_control test_ctrl_bounds test_mi test_voice_v3_e2e golden_vectors golden_vectors.txt
 
 .PHONY: all test clean
 

@@ -198,7 +198,7 @@ def main():
             errs.append("radio_cfg_store_fields with no stored record falls back to the full live save — it persists the LIVE "
                         "seed for an fh-only change (after `cfg wipe` too) and the LIVE frequency for a key save "
                         "(a joiner parked on the pairing rendezvous boots there)")
-        if not sf or not re.search(r"rc_cfg_fill\(&c, 0\);\s*if\(seed\)\{ c\.have_seed = 1u; for\(int i=0;i<32;i\+\+\) c\.seed\[i\] = seed\[i\]; \}", sb):
+        if not sf or not re.search(r"rc_cfg_fill\(&c, 0\);\s*if\(seed\)\{ c\.have_seed = RC_SEED_HYBRID; for\(int i=0;i<32;i\+\+\) c\.seed\[i\] = seed\[i\]; \}", sb):
             errs.append("radio_cfg_store_fields with no stored record drops the KEY it was asked to save")
         # the SETTINGS save (store-on-change, menu Save) writes the key AS STORED, never the live one
         ss = re.search(r"static int radio_cfg_save_settings\(void\)\{(.*?)\n\}", t, re.S)
@@ -206,7 +206,7 @@ def main():
         st = re.sub(r"/\*.*?\*/", " ", open(fwsrc.path("settings_store.inc.c"), errors="ignore").read(), flags=re.S)
         sa = re.search(r"static int settings_save_all\(int live_key\)\s*\{(.*?)\n\}", st, re.S)
         if not ss or "g_hseed" in ssb or not re.search(r"c\.have_seed = 0u; c\.seed_role = 0u;", ssb) \
-           or not re.search(r"if\(f && f->have_seed\)\{\s*c\.have_seed = 1u;\s*for\(int i=0;i<32;i\+\+\) c\.seed\[i\] = f->seed\[i\];", ssb) \
+           or not re.search(r"if\(f && rc_seed_ok\(f\)\)\{\s*c\.have_seed = RC_SEED_HYBRID;\s*for\(int i=0;i<32;i\+\+\) c\.seed\[i\] = f->seed\[i\];", ssb) \
            or not sa or "ok &= live_key ? radio_cfg_save() : radio_cfg_save_settings();" not in sa.group(1):
             errs.append("the settings save (settings_save_all -> radio_cfg_save_settings) persists the LIVE key — `hop seed <test>` "
                         "then any menu change stores the test seed 2 s later")
@@ -351,7 +351,8 @@ def main():
     # counter for the life of the flash, across keys and roles. A wiped member joins its net again under a NEW DMR ID (the
     # registry never admits a known one, net_reg.inc.c), and the lease is the second, independent guarantee that no
     # radio ever draws the same IV twice: the wipe must not reach it. So radio_cfg_wipe, and every function it calls, may
-    # not name the lease (its pages, its state, its writers).
+    # not name the lease (its pages, its state, its writers). The same holds for the first boot's removal of a pre-hybrid
+    # key (#129, radio_cfg_prehybrid_erase): the key goes, the lease stays.
     LEASE = re.compile(r"\b(?:v3l_\w+|V3L_\w+|g_v3ctr|aesfh_overctr_\w+|v3lease_\w+)\b")
     def fn_body(src, name):
         m = re.search(r"static\s+[\w\s\*]*?\b" + name + r"\s*\([^;{]*\)\s*\{", src)
@@ -369,25 +370,30 @@ def main():
                "flash.inc.c", "v3lease_store.inc.c"):
         if os.path.exists(fwsrc.path(fn)):
             allsrc += re.sub(r"/\*.*?\*/", " ", open(fwsrc.path(fn), errors="ignore").read(), flags=re.S) + "\n"
-    wipe = fn_body(allsrc, "radio_cfg_wipe")
-    if wipe is None:
-        errs.append("could not find radio_cfg_wipe() to prove `cfg wipe` leaves the v3 IV lease alone")
-    else:
-        bodies = [("radio_cfg_wipe", wipe)]
-        for callee in sorted(set(re.findall(r"\b(\w+)\s*\(", wipe)) - {"radio_cfg_wipe"}):
+    # the callees each eraser may leave unread: library and store calls, none of which can name the lease by itself
+    LEAF = {"aesfh_wipe", "rc_cfg_crc", "rc_cfg_write", "puts_", "ui_notify", "nvk_kek_clear", "nvs_del", "nvs_put_sealed"}
+    for eraser, least in (("radio_cfg_wipe", 5), ("radio_cfg_prehybrid_erase", 2)):
+        wipe = fn_body(allsrc, eraser)
+        if wipe is None:
+            errs.append("could not find %s() to prove it leaves the v3 IV lease alone" % eraser)
+            continue
+        bodies = [(eraser, wipe)]
+        code = re.sub(r'"(?:\\.|[^"\\])*"', '""', wipe)   # calls, not words in a message that happen to precede "("
+        for callee in sorted(set(re.findall(r"\b(\w+)\s*\(", code)) - {eraser, "if", "sizeof"}):
             b = fn_body(allsrc, callee)
-            if b is None:   # fail closed: a callee this check cannot read is one it cannot clear
-                errs.append("`cfg wipe` calls %s(), which the lease check cannot find — add its file to rule 12" % callee)
+            if b is None:
+                if eraser == "radio_cfg_wipe" or callee not in LEAF:   # fail closed: a callee it cannot read, it cannot clear
+                    errs.append("%s calls %s(), which the lease check cannot find — add its file to rule 12" % (eraser, callee))
             else:
                 bodies.append((callee, b))
-        if len(bodies) < 5:
-            errs.append("radio_cfg_wipe reaches only %d function(s) the lease check could read — the parse is broken, not the wipe"
-                        % len(bodies))
+        if len(bodies) < least:
+            errs.append("%s reaches only %d function(s) the lease check could read — the parse is broken, not the eraser"
+                        % (eraser, len(bodies)))
         for name, b in bodies:
             hit = LEASE.search(b)
             if hit:
-                errs.append("`cfg wipe` reaches the v3 IV lease (%s names %s): a wiped radio could draw an IV it drew before "
-                            "under the same key — the lease must survive the wipe" % (name, hit.group(0)))
+                errs.append("%s reaches the v3 IV lease (%s names %s): a radio could then draw an IV it drew before under the "
+                            "same key — the lease must survive the erase" % (eraser, name, hit.group(0)))
 
     if errs:
         print("check_flash_map FAILED:")
@@ -409,7 +415,9 @@ def selftest():
     return gateproof.prove(__file__, [
         # the v3 IV lease survives `cfg wipe` (rule 12): the wipe, or a function it calls, touching the lease must fail
         ("`cfg wipe` resets the v3 IV lease's role", "radio_cfg.inc.c",
-         "    ok &= nid_wipe();\n", "    ok &= nid_wipe();\n    ok &= v3lease_put_role(0u);\n"),
+         "    ok &= nid_wipe();\n    return ok;", "    ok &= nid_wipe();\n    ok &= v3lease_put_role(0u);\n    return ok;"),
+        ("the pre-hybrid key's removal resets the v3 IV lease's role", "radio_cfg.inc.c",
+         "    ok &= nid_wipe();\n    aesfh_wipe(&c, sizeof c);", "    ok &= nid_wipe();\n    ok &= v3lease_put_role(0u);\n    aesfh_wipe(&c, sizeof c);"),
         ("the identity's wipe re-boots the lease log", "net_ident.inc.c",
          "static int nid_wipe(void){ g_nid.valid = 0; g_nid_join.set = 0u; return nvs_del(NID_OBJ); }",
          "static int nid_wipe(void){ g_nid.valid = 0; g_nid_join.set = 0u; aesfh_overctr_boot(&g_v3ctr, &g_v3l_io); "
@@ -475,7 +483,7 @@ def selftest():
         ("the channel save counts nothing", "channels.inc.c",
          "    if(!nvs_put(NVO_CH, CH_VER, &c, sizeof c)) g_chan_save_failed++;", "    (void)nvs_put(NVO_CH, CH_VER, &c, sizeof c);"),
         ("a key save with no record drops the key", "radio_cfg.inc.c",
-         "        if(seed){ c.have_seed = 1u; for(int i=0;i<32;i++) c.seed[i] = seed[i]; }\n", ""),
+         "        if(seed){ c.have_seed = RC_SEED_HYBRID; for(int i=0;i<32;i++) c.seed[i] = seed[i]; }\n", ""),
         ("the channel save erases mid-call", "channels.inc.c",
          "    if(g_tx_active || radio_rx_call_active()){ if(!g_chan_held_noted)", "    if(0){ if(!g_chan_held_noted)"),
         ("Stage 2 a settings save writes the live FH as the radio-wide switch", "radio_cfg.inc.c",

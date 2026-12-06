@@ -235,7 +235,11 @@ PROMPT = b"\r\n> "
 # A caller's short idle_gap (3 s in ~15 recipes) would fire mid-over without this: qualify read the banner, decided the
 # reply was over, and lost relayed= (INVALID x3 on a healthy build).
 # The prompt still ends every read; this only stops the idle FALLBACK firing inside a silence the radio announced.
-HOLD_ANNOUNCE = re.compile(rb"\bhold=(\d+)s\r?\n")
+# A LISTEN ANNOUNCES ITS LENGTH THE SAME WAY: `dmr2 rx dN` opens with "... listen=<N>s" and prints a '.' a second, but
+# nothing while its own radio keys a background job's airing (a pairing REPLY carrying the ML-KEM ciphertext is ~13 s,
+# #129). pairota's joiner read an 8 s idle_gap: it ended 27 s into a 195 s listen, every run read the joiner's job counters
+# as "?" while it still listened, and the bench logged a USB re-send against a radio that was only busy (2026-12-05).
+HOLD_ANNOUNCE = re.compile(rb"\b(?:hold|listen)=(\d+)s\r?\n")
 HOLD_SPAN = 32               # bytes of the previous read searched again for an announce that straddles two reads
 HOLD_MARGIN_S = 5.0          # the over's own tail after the hold: un-key, terminator wait, leave, re-arm (~0.5 s measured)
 # THE CONSOLE LINE: main.c repl reads at most 95 characters (char line[96]). A longer line used to be
@@ -634,6 +638,13 @@ def _selftest(old_framing=False, honour_hold=True):
                     b"  tx-relay (last over): deliveries=69 gaps>90ms=0\r\nlast TX: seq=6 slots=68 relayed=69 END=0\r\n> "],
                    cmd="dmr2 tx d1", read_secs=4.0, idle_gap=0.6)
         ck(p and "relayed=69" in r, "an announce split across two reads is still honoured")
+        # a pairota run (2026-12-05): the joiner's listen announces listen=<N>s, prints '.' a second, then goes silent
+        # while its own radio airs the ~13 s pairing REPLY; the 8 s idle fallback cut the read there and the summary
+        # (listened=) never reached the recipe
+        r, p = run([b"dmr2 rx d1 data\r\ndmr2 rx: clean DMR driver (armed HUNT). mode=ENCRYPTED (symmetric decrypt) "
+                    b"listen=1s\r\n", b".", 1.2, b"\r\n  rx-delivered=0 rx-decoded=0 listened=1001ms\r\n> "],
+                   cmd="dmr2 rx d1 data", read_secs=4.0, idle_gap=0.6)
+        ck(p and "listened=1001ms" in r, "a listen's announced listen= silence does NOT end the read: listened= arrives")
         # ...and the idle fallback still ends a reply that announced nothing (a non-returning command must not hang)
         r, p = run([b"hop auto\r\nhop auto: running\r\n", 1.2, b"late\r\n> "], cmd="hop auto", read_secs=4.0, idle_gap=0.6)
         ck(not p and "late" not in r, "no announcement: the idle fallback still ends the read (PARTIAL, as before)")
@@ -693,17 +704,23 @@ def main(argv):
             hs = _selftest()
         finally:
             HOLD_SPAN = keep_span
-        # THE CONTRACT this reader now leans on: `dmr2 tx` announces its silence in exactly this shape. Checked
-        # against the firmware source when it is beside us (the build); the lab copy has no source and skips.
+        # THE CONTRACT this reader now leans on: `dmr2 tx` and `dmr2 rx` announce their silence in exactly this shape.
+        # Checked against the firmware source when it is beside us (the build); the lab copy has no source and SAYS so.
+        # (This looked for mode_dmr.inc.c beside this file, where it has not been since the release layout moved the
+        # firmware to monitor/src/radio/: the check skipped without a word on every build — found 2026-12-05.)
         import os
-        src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mode_dmr.inc.c")
+        src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "monitor", "src", "radio", "mode_dmr.inc.c")
         if os.path.exists(src):
-            banner = 'puts_(" hold="); putdec(secs); puts_("s\\n");'
-            if banner not in open(src).read() or not HOLD_ANNOUNCE.search(b" hold=8s\r\n"):
-                print("  FAIL  mode_dmr.inc.c's `dmr2 tx` no longer announces ' hold=<N>s' as HOLD_ANNOUNCE expects — every "
-                      "over read with a short idle_gap is cut again"); f += 1
-            else:
-                print("  ok    `dmr2 tx` announces ' hold=<N>s' (mode_dmr.inc.c) in the shape HOLD_ANNOUNCE matches")
+            text = open(src).read()
+            for word, cmd in (("hold", "dmr2 tx"), ("listen", "dmr2 rx")):
+                banner = 'puts_(" %s="); putdec(secs); puts_("s\\n");' % word
+                if banner not in text or not HOLD_ANNOUNCE.search(b" %s=8s\r\n" % word.encode()):
+                    print("  FAIL  mode_dmr.inc.c's `%s` no longer announces ' %s=<N>s' as HOLD_ANNOUNCE expects — every "
+                          "read of it with a short idle_gap is cut again" % (cmd, word)); f += 1
+                else:
+                    print("  ok    `%s` announces ' %s=<N>s' (mode_dmr.inc.c) in the shape HOLD_ANNOUNCE matches" % (cmd, word))
+        else:
+            print("  --    firmware source not beside this copy (the lab's): the announce contract is checked by the build")
         print(" wire log: a dead remote pipe's EOF storm is one line, not millions:")
         w = _selftest_wirelog()
         print(" fault injection (the older logger, one line per EOF, must FAIL):")

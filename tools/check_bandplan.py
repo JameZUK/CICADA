@@ -293,7 +293,7 @@ def main():
     _ed3 = re.search(r"if\(pair_pending\(\) \|\| pwz_active\(\)\)\{\s*puts_\(\"hop band: REFUSED[^;]*;\s*return;\s*\}\s*\(void\)plan_edit\(PLAN_ED_FLAGS", rth4)
     need(_ed3, "rtc_hop.inc.c: `hop band` edits the plan's Band Change while a pairing is undecided")
     need(_ed1 and _ed2 and _h1 > _ed1.start() and _h2 > _ed2.start(),
-         "bandplan_store.inc.c / rtc_hop.inc.c: a plan or hopset edit is accepted while a pairing is undecided — `pair confirm`\n"
+         "bandplan_store.inc.c / rtc_hop.inc.c: a plan or hopset edit is accepted while a pairing is undecided — the pairing's confirm\n"
          "        saves it under the handover's version (one version, two plans: an FH PLAN MISMATCH nothing resolves)")
     # a reload keeps the terms the net has heard (Take Master must land above them)
     need(re.search(r"const uint16_t heard0 = ms_term_seen\(&g_ms\);\s*ms_init\(&g_ms, [^;]*;\s*(?:#ifndef BPS_FAULT_RELOAD_FORGETS_HEARD[^\n]*\n\s*)?"
@@ -437,8 +437,8 @@ def selftest():
         ("the menu's Take Master while a pairing is undecided", "settings_apply.inc.c",
          "            if (pair_pending() || pwz_active()) return SETAP_BAD;\n", ""),
         ("the plan-editor refusal moved below the `load` handler", "bandplan_store.inc.c",
-         ['    if((streq(s,"add") || streq(s,"on") || streq(s,"off") || streq(s,"del") || streq(s,"clear") || streq(s,"force") ||\n        streq(s,"grant")) && (pair_pending() || pwz_active())){\n        puts_("plan: REFUSED — a pairing is undecided (`pair confirm`, `pair reject` or `pair cancel` first)\\n"); return;\n    }\n#endif\n', '    if(streq(s, "load")){'],   # the refusal (code only) out, then into the load branch
-         ['#endif\n', '    if(streq(s, "load")){\n    if((streq(s,"add") || streq(s,"on") || streq(s,"off") || streq(s,"del") || streq(s,"clear") || streq(s,"force") ||\n        streq(s,"grant")) && (pair_pending() || pwz_active())){\n        puts_("plan: REFUSED — a pairing is undecided (`pair confirm`, `pair reject` or `pair cancel` first)\\n"); return;\n    }\n']),
+         ['    if((streq(s,"add") || streq(s,"on") || streq(s,"off") || streq(s,"del") || streq(s,"clear") || streq(s,"force") ||\n        streq(s,"grant")) && (pair_pending() || pwz_active())){\n        puts_("plan: REFUSED — a pairing is undecided (it finishes by itself, or `pair cancel`)\\n"); return;\n    }\n#endif\n', '    if(streq(s, "load")){'],   # the refusal (code only) out, then into the load branch
+         ['#endif\n', '    if(streq(s, "load")){\n    if((streq(s,"add") || streq(s,"on") || streq(s,"off") || streq(s,"del") || streq(s,"clear") || streq(s,"force") ||\n        streq(s,"grant")) && (pair_pending() || pwz_active())){\n        puts_("plan: REFUSED — a pairing is undecided (it finishes by itself, or `pair cancel`)\\n"); return;\n    }\n']),
         ("`hop band` while a pairing is undecided", "rtc_hop.inc.c",
          "            if(pair_pending() || pwz_active()){ puts_(\"hop band: REFUSED", "            if(0){ puts_(\"hop band: REFUSED"),
         ("`hop range` while a pairing is undecided", "rtc_hop.inc.c",

@@ -71,6 +71,11 @@ static uint16_t ctlb_msg_eoc0d(void) { return 0u; }   /* stub: the request's sta
 enum { MODE_OFF = 0, MODE_ANALOG, MODE_DMR, MODE_DPMR };   /* sct.inc.c's personality */
 static uint8_t g_mode = MODE_DMR;
 static int pair_low_power(void) { return 0; }   /* no pairing here: the keyer's hold never engages */
+/* the engine's bulk send (#129): counted and forwarded to the send above */
+static unsigned g_host_bulk_tx; static const struct ctlb_bulk_tail *g_host_bulk_last;
+static int ctlb_tx_message_bulk(const uint8_t *m, unsigned l, uint32_t d, uint32_t s, int g, uint8_t pl1,
+                                const struct ctlb_bulk_tail *bt)
+{ g_host_bulk_tx++; g_host_bulk_last = bt; return ctlb_tx_message_pl1(m, l, d, s, g, pl1); }
 #include "ctl_xch.inc.c"
 
 /* ── the trust boundary's surface (ctl_msg.inc.c), with a real seed ── */

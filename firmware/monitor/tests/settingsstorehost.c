@@ -1570,6 +1570,11 @@ static uint8_t ctlb_level_for(uint8_t step) { return pwr_ramp_level(0u, step); }
 static int ctlb_tx_message_pl1(const uint8_t *m, unsigned l, uint32_t d, uint32_t src, int g, uint8_t pl1)
 { (void)d; (void)src; (void)g; (void)pl1; memcpy(g_pbair, m, l); g_pbair_len = l; g_pbtx++; k_ticks += 1300u; return 1; }
 static int pair_low_power(void) { return 0; }   /* no pairing here: the keyer's hold never engages */
+/* the engine's bulk send (#129): counted and forwarded to the send above */
+static unsigned g_host_bulk_tx; static const struct ctlb_bulk_tail *g_host_bulk_last;
+static int ctlb_tx_message_bulk(const uint8_t *m, unsigned l, uint32_t d, uint32_t s, int g, uint8_t pl1,
+                                const struct ctlb_bulk_tail *bt)
+{ g_host_bulk_tx++; g_host_bulk_last = bt; return ctlb_tx_message_pl1(m, l, d, s, g, pl1); }
 #include "ctl_xch.inc.c"
 static uint8_t  g_hseed[32];
 /* rtc_hop.inc.c ckey(): the channel key (aesfh_chan_key(root, key_net())). This host is one channel, so the key it seals and

@@ -112,39 +112,68 @@ int aesfh_group_unwrap(uint8_t group_root[32], const uint8_t wrapped[AESFH_WRAP_
  * for — the label, the initiator's side ('A', the same side letter as its key-confirmation proof), the session, the
  * CONFIRM's flags byte and the joiner's DMR ID. The session is little-endian, as in the pairing frame and its
  * key-confirmation tag; the DMR ID is 24 bits big-endian, as in aesfh_ident. */
-#define JOIN_LBL "AESFH/join/v1"
+/* v2 (#129, the hybrid pairing): the KEK's ikm is K_pake | ss_kem — the SPAKE2 key AND the ML-KEM-1024 secret of the
+ * same exchange — and the label (in the KEK's info and the AD alike) is "AESFH/join/v2", so a v1 wrap never opens as v2.
+ * v1 stays until the firmware's pairing moves to v4 in one change; both go through this one context and one SIV wrap. */
+#define JOIN_LBL     "AESFH/join/v1"
+#define JOIN_LBL2    "AESFH/join/v2"
 #define JOIN_LBL_LEN (sizeof(JOIN_LBL) - 1u)
 #define JOIN_AD_LEN  (JOIN_LBL_LEN + 1u + 4u + 1u + 3u)
-static void join_ctx(uint8_t kek[AESFH_KEK_LEN], uint8_t ad[JOIN_AD_LEN], const uint8_t k_pake[32],
-                     uint32_t session, uint8_t flags, uint32_t joiner_id){
-    unsigned i, k;
-    memcpy(ad, JOIN_LBL, JOIN_LBL_LEN); k = JOIN_LBL_LEN;
+_Static_assert(sizeof(JOIN_LBL2) == sizeof(JOIN_LBL), "the two join labels are one length (the AD layout is shared)");
+static void join_ctx(uint8_t kek[AESFH_KEK_LEN], uint8_t ad[JOIN_AD_LEN], const char *lbl, const uint8_t k_pake[32],
+                     const uint8_t *ss_kem, uint32_t session, uint8_t flags, uint32_t joiner_id){
+    unsigned i, k; uint8_t ikm[64]; size_t ikmlen = 32u;
+    memcpy(ikm, k_pake, 32);
+    if (ss_kem) {
+#ifndef KEX_FAULT_JOIN2_NO_SS           /* fault injection (R-C3): the ML-KEM secret is left out -> test_siv FAILS */
+        memcpy(ikm + 32, ss_kem, 32); ikmlen = 64u;
+#endif
+    }
+    memcpy(ad, lbl, JOIN_LBL_LEN); k = JOIN_LBL_LEN;
     for (i = 0; i < 4u; i++) ad[k + i] = (uint8_t)(session >> (8u * i));    /* the KEK's info = label | session */
-    hkdf_sha256(NULL, 0, k_pake, 32, ad, JOIN_LBL_LEN + 4u, kek, AESFH_KEK_LEN);
+    hkdf_sha256(NULL, 0, ikm, ikmlen, ad, JOIN_LBL_LEN + 4u, kek, AESFH_KEK_LEN);
+    KEX_WIPE(ikm, sizeof ikm);
     ad[k++] = 'A';
     for (i = 0; i < 4u; i++) ad[k++] = (uint8_t)(session >> (8u * i));
     ad[k++] = flags;
     ad[k++] = (uint8_t)(joiner_id >> 16); ad[k++] = (uint8_t)(joiner_id >> 8); ad[k] = (uint8_t)joiner_id;
 }
-int aesfh_join_wrap(uint8_t out[AESFH_JOIN_LEN], const uint8_t k_pake[32], uint32_t session, uint8_t flags,
-                    uint32_t joiner_id, const uint8_t root[32], uint16_t idx){
+static int join_wrap_any(uint8_t out[AESFH_JOIN_LEN], const char *lbl, const uint8_t k_pake[32], const uint8_t *ss_kem,
+                         uint32_t session, uint8_t flags, uint32_t joiner_id, const uint8_t root[32], uint16_t idx){
     uint8_t kek[AESFH_KEK_LEN], ad[JOIN_AD_LEN], pt[AESFH_JOIN_PT];
     if (joiner_id == 0u || joiner_id > 0xFFFFFFu) return -1;
-    join_ctx(kek, ad, k_pake, session, flags, joiner_id);
+    join_ctx(kek, ad, lbl, k_pake, ss_kem, session, flags, joiner_id);
     memcpy(pt, root, 32); pt[32] = (uint8_t)idx; pt[33] = (uint8_t)(idx >> 8);
     (void)aesfh_siv_wrap(out, kek, ad, sizeof ad, pt, sizeof pt);   /* 34 + 22 bytes: within AESFH_SIV_MAX */
     aesfh_wipe(kek, sizeof kek); aesfh_wipe(pt, sizeof pt);
     return 0;
 }
-int aesfh_join_unwrap(uint8_t root[32], uint16_t *idx, const uint8_t in[AESFH_JOIN_LEN], const uint8_t k_pake[32],
-                      uint32_t session, uint8_t flags, uint32_t joiner_id){
+static int join_unwrap_any(uint8_t root[32], uint16_t *idx, const uint8_t in[AESFH_JOIN_LEN], const char *lbl,
+                           const uint8_t k_pake[32], const uint8_t *ss_kem, uint32_t session, uint8_t flags,
+                           uint32_t joiner_id){
     uint8_t kek[AESFH_KEK_LEN], ad[JOIN_AD_LEN], pt[AESFH_JOIN_PT]; int ok;
     if (joiner_id == 0u || joiner_id > 0xFFFFFFu) return 0;
-    join_ctx(kek, ad, k_pake, session, flags, joiner_id);
+    join_ctx(kek, ad, lbl, k_pake, ss_kem, session, flags, joiner_id);
     ok = aesfh_siv_unwrap(pt, kek, ad, sizeof ad, in, sizeof pt);
     if (ok) { memcpy(root, pt, 32); *idx = (uint16_t)(pt[32] | (pt[33] << 8)); }
     aesfh_wipe(kek, sizeof kek); KEX_WIPE(pt, sizeof pt);
     return ok;
+}
+int aesfh_join_wrap(uint8_t out[AESFH_JOIN_LEN], const uint8_t k_pake[32], uint32_t session, uint8_t flags,
+                    uint32_t joiner_id, const uint8_t root[32], uint16_t idx){
+    return join_wrap_any(out, JOIN_LBL, k_pake, NULL, session, flags, joiner_id, root, idx);
+}
+int aesfh_join_unwrap(uint8_t root[32], uint16_t *idx, const uint8_t in[AESFH_JOIN_LEN], const uint8_t k_pake[32],
+                      uint32_t session, uint8_t flags, uint32_t joiner_id){
+    return join_unwrap_any(root, idx, in, JOIN_LBL, k_pake, NULL, session, flags, joiner_id);
+}
+int aesfh_join_wrap2(uint8_t out[AESFH_JOIN_LEN], const uint8_t k_pake[32], const uint8_t ss_kem[32], uint32_t session,
+                     uint8_t flags, uint32_t joiner_id, const uint8_t root[32], uint16_t idx){
+    return join_wrap_any(out, JOIN_LBL2, k_pake, ss_kem, session, flags, joiner_id, root, idx);
+}
+int aesfh_join_unwrap2(uint8_t root[32], uint16_t *idx, const uint8_t in[AESFH_JOIN_LEN], const uint8_t k_pake[32],
+                       const uint8_t ss_kem[32], uint32_t session, uint8_t flags, uint32_t joiner_id){
+    return join_unwrap_any(root, idx, in, JOIN_LBL2, k_pake, ss_kem, session, flags, joiner_id);
 }
 
 uint32_t aesfh_epoch(uint64_t unixtime){ return (uint32_t)(unixtime / AESFH_EPOCH_SECONDS); }

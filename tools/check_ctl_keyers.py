@@ -33,6 +33,8 @@ ALLOWED = {
     "ctl_burst_tx.inc.c":  "the transport itself: the send entry points + stock's ARQ (Response, resends)",
     "ctl_xch.inc.c":       "THE keyer for control exchanges: pairing, Radio Check, time sync",
     "ctl_msg.inc.c":       "`ctl send` — a console command, under the repl's bus",
+    "ctl_bulk.inc.c":      "`ctl bulk tx` (#129) — the bulk-transport loss measurement, a console command under the repl's "
+                           "bus like `ctl send`; the pairing's own bulk airs as a ctl_xch job",
     "bandplan_wire.inc.c": "plan advert/handover — bpw_service, bracketed by bpw_key_begin (check_bandplan_wire)",
     "phonebook.inc.c":     "presence advert",
 }
@@ -172,7 +174,7 @@ def selftest():
         cases = [
             ("pairing keys an offer itself again (the menu-path defect)",
              "pair_wire.inc.c", "static void pair_cmd_reoffer(void)\n{",
-             "static void pair_cmd_reoffer(void)\n{ (void)ctlb_tx_message_at(g_pake.T, 32u, 0, 0, 1, 0);"),
+             "static void pair_cmd_reoffer(void)\n{ (void)ctlb_tx_message_at(g_pq->pake.T, 32u, 0, 0, 1, 0);"),
             ("the RX service keys a reply again",
              "mode_dmr.inc.c", "static void dmr_drv_rx_leave(void);   /* fwd: defined below DMR_DRIVER */",
              "static void dmr_drv_rx_leave(void);   /* fwd: defined below DMR_DRIVER */\n"

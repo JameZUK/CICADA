@@ -188,7 +188,7 @@ manifest then writes itself, and the gate refuses a tool that has none.
 | `wdgrx.py` | wdgrx — is the PLL WATCHDOG re-calibrating the VCO out from under the receiver? |
 | `wdtproof.py` | wdtproof — PROVE THE INDEPENDENT WATCHDOG ACTUALLY BITES. |
 
-## Tools (78)
+## Tools (80)
 
 | file | purpose |
 |---|---|
@@ -224,6 +224,7 @@ manifest then writes itself, and the gate refuses a tool that has none.
 | `gateproof.py` | gateproof — one harness that proves a build gate by fault injection, for every gate. |
 | `gen_cmd_manifest.py` | gen_cmd_manifest — generate the firmware COMMANDS.md from help text and knob comments. |
 | `gen_knobs.py` | gen_knobs.py — generate firmware/monitor/src/console/knobs_gen.h: the registry behind `knobs`. |
+| `gen_mlkem_kat.py` | gen_mlkem_kat — write crypto-core/kat/mlkem1024_acvp.txt, the NIST ACVP ML-KEM-1024 vectors the `mlkemkat` gate runs. |
 | `gen_tone_notes.py` | gen_tone_notes — generate the musical note table (tone_notes.h) for the UI tone framework. |
 | `gen_tool_manifest.py` | gen_tool_manifest — generate tools/MANIFEST.md from every live tool's own docstring. |
 | `golden_wire.py` | golden_wire.py — freeze what the firmware puts on the SCT bus, BYTES *AND* TIMING, and diff it. |
@@ -239,6 +240,7 @@ manifest then writes itself, and the gate refuses a tool that has none.
 | `iq2wav_gated.py` | iq2wav_gated — int8 IQ -> narrowband FM discriminator -> 48 kHz mono WAV, GATED-CARRIER AWARE. |
 | `iqpower.py` | iqpower.py — in-band channel power of a HackRF capture, over TIME: a relative TX power meter and on-air witness. |
 | `iqreplay.py` | iqreplay.py — turn a captured OTA key-down into a LOOPABLE HackRF TX file. |
+| `mlkem_xcheck.py` | mlkem_xcheck — cross-check CICADA's ML-KEM-1024 against OpenSSL's, both directions, on the firmware's own objects. |
 | `ota_segment.py` | ota_segment.py — split an IQ capture into INDIVIDUAL key-downs, then demod + decode each one. |
 | `periph_census.py` | periph_census.py — enumerate EVERY peripheral the stock firmware can touch, and say |
 | `ppm2png.py` | ppm2png — convert uirender's PPM screen dumps to PNG, with optional nearest-neighbour scaling. |

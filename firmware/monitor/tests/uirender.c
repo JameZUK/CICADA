@@ -248,6 +248,7 @@ static void reset_panel(void)
     g_ui_ready = 0; g_ui_reserved = 0; g_ui_foreign = 0; g_ui_main_entered = 0;
     g_ui_freq_last[0] = 0;
     g_ui_msg[0] = g_ui_ban[0] = 0;
+    g_ui_ban_ms = 0;                  /* a banner's timer too: one scene's warning must not draw its box into the next */
     g_ui_boot_row = UI_BOOT_TOP; g_ui_boot_on = 0; g_ui_boot_tot = 0;
     g_ui_boot_step_row = UI_BOOT_TOP; g_ui_boot_open = 0;
 
@@ -419,6 +420,11 @@ int main(void)
         /* (l) idle, the last radio heard has no name yet: its DMR ID and how long ago */
         MAIN_BEGIN(); s.khz = 440000; s.chan = "UHF 440"; s.chan_no = 13; s.peer = "ID 1000002"; s.peer_heard = 1; s.peer_age_s = 130;
         ui_main(&s); emit("main_heard_id");
+        /* (m) the first boot of hybrid firmware removed a key stored by older firmware (#129 S3c): the warning banner;
+         * the radio is keyless after it, and every press of PTT says NO KEY: PAIR FIRST */
+        MAIN_BEGIN(); s.khz = 440000; s.chan = "UHF 440"; s.chan_no = 13;
+        ui_notify(UI_WARN, "OLD KEY REMOVED - PAIR");
+        ui_main(&s); emit("main_oldkey");
         /* (j) no font tables (a stock flash wiped the window, or before `provision font=1`): the same layout in the 5x7 font */
         g_host_font = 0;
         MAIN_BEGIN(); s.khz = 440000; s.chan = "UHF 440"; s.chan_no = 13; s.peer = "CICADA-02"; s.peer_heard = 1; s.peer_age_s = 130;
@@ -610,8 +616,12 @@ int main(void)
     pw_shot(PWUI_ENTER, PWZ_IDLE, 0, 1);      memcpy(g_pwui.dig, "4819", 5); g_pwui.n = 4;
                                               pairwiz_paint(1); emit("pair_enter");       /* typing the code */
     pw_shot(PWUI_FOLLOW, PWZ_OFFER, 0, 0);    pairwiz_paint(1); emit("pair_code");        /* the code to read out */
+    pw_shot(PWUI_FOLLOW, PWZ_OFFER, 0, 0);    g_ur_pw.key_pct = 45u;
+                                              pairwiz_paint(1); emit("pair_code_key");    /* the reply's key arriving */
     pw_shot(PWUI_FOLLOW, PWZ_LISTEN, 0, 1);   memcpy(g_pwui.dig, "481920", 7); g_pwui.n = 6;
                                               pairwiz_paint(1); emit("pair_listening");   /* the joiner looking */
+    pw_shot(PWUI_FOLLOW, PWZ_LISTEN, 0, 1);   memcpy(g_pwui.dig, "481920", 7); g_pwui.n = 6; g_ur_pw.key_pct = 100u;
+                                              pairwiz_paint(1); emit("pair_listening_key"); /* the offer's key in whole */
     pw_shot(PWUI_FOLLOW, PWZ_PLAN, 0, 0);     g_ur_pw.found = 1; g_ur_pw.matched = 1; g_ur_pw.plan_follows = 1;
                                               pairwiz_paint(1); emit("pair_connecting");  /* proofs done, plan going */
     pw_shot(PWUI_FOLLOW, PWZ_DONE, 0, 0);     g_ur_pw.found = 1; g_ur_pw.matched = 1; g_ur_pw.plan_follows = 1; g_ur_pw.plan_done = 1;

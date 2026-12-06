@@ -60,9 +60,9 @@ for both radios' wizard (`pair` -> `wizard: step=`) to reach DONE or FAIL, and t
                   unchanged, across a reboot.
 
 Args: case=ok|wrongcode|cancel  init=tx|rx (which radio starts)  path=console|panel (panel = `keys press` the wizard)
-      finish=260 (s to wait for both wizards)  txapc=<vlow|low|...>|link|<hex> (a PA-drive CAP, not the channel's power)
+      finish=450 (s to wait for both wizards: the 300 s window + the finish)  txapc=<vlow|low|...>|link|<hex> (a PA-drive CAP, not the channel's power)
       pwr=<vlow|low|mid|high|turbo> (both radios' Tx Power for the run = the pairing ladder's ceiling; restored at
-      teardown)  base=440000 (kHz)  beacon=90 (initiator budget, s; 0 = the MENU path, no beacon, idle menuwait=90 s)
+      teardown)  base=440000 (kHz)  beacon=150 (initiator budget, s; 0 = the MENU path, no beacon, idle menuwait=150 s)
       rxsecs=beacon+45  txsecs=12  hackrf=1 (either path: record the rendezvous channel, airings with UTC/length/dBFS
       + dsd-fme headers; hsecs=90 lna= vga=)  ts=keep|pause (keep = background time sync runs through the pairing,
       the default; pause = held for the run, RAM only)
@@ -206,6 +206,20 @@ def _seed(sid):
     return None
 
 
+PQT = re.compile(r"pair pq last:\s*frame->whole=(\d+ms|-)(?:\s+pake=(\d+ms|-))?\s+kem=(\d+ms|-)\s+finish=(\d+ms|-)\s+done->air=(\d+ms|-)")
+
+
+def pq_timeline(text):
+    """Pure (--selftest): `pair`'s "pair pq last:" line (#138) -> {frame_whole, kem, finish, done_air: ms or None (a step
+    the pairing never reached)}, or None from a build without the line. frame->whole ~ one airing = the blob came whole in
+    its frame's own over; done->air = how long this radio's answer waited for the channel after its crypto finished."""
+    m = PQT.search(text or "")
+    if not m:
+        return None
+    return {k: (int(v[:-2]) if v not in ("-", None) else None)       # pake: absent before SPAKE2 moved onto the frame
+            for k, v in zip(("frame_whole", "pake", "kem", "finish", "done_air"), m.groups())}
+
+
 def _pwire(sid):
     """`pair` counters + the POLICY's own verdict: phase / last action / fail / sasok / measured airtime. Those five are
     what tell "caught it but spake2 rejected the element" apart from "never arrived", indistinguishable from rx/refused
@@ -216,6 +230,7 @@ def _pwire(sid):
         return None
     d = dict(rx=int(m.group(1)), refused=int(m.group(2)), badframe=int(m.group(3)),
              tx=int(m.group(4)), txfail=int(m.group(5)))
+    d["pqt"] = pq_timeline(t)
     for key, rx in (("air", r"air=(\d+)ms"), ("fail", r"fail=(\d+)"),
                     ("sasok", r"sasok=(\d+)"), ("role", r"role=(\d+)")):
         mm = re.search(rx, t)
@@ -309,7 +324,12 @@ def _wiz(sid):
         t = B.mon(sid, "pair", read_secs=6) or ""
     except B.BenchError:
         return None
-    m = WIZ_RE.search(t)
+    return _wiz_text(t)
+
+
+def _wiz_text(t):
+    """`pair`'s text -> the wizard dict _wiz returns (None when the line is absent) — the one parser of that line."""
+    m = WIZ_RE.search(t or "")
     if not m:
         return None
     return dict(step=m.group(1), why=m.group(2) or "", matched=int(m.group(3)), plan=int(m.group(4)),
@@ -755,20 +775,22 @@ def _take_undo(ctx, sids, mcs0, fm, ccts):
 
 def _run(ctx, args):
     base     = args.get("base", "440000")
-    # the INITIATOR's total budget. It loops {air OFFER -> listen sized from the measured airtime};
-    # one iteration measures ~26 s on the bench (≈4.5 s airing + ≈21 s listen), so 90 s buys three
-    # attempts. The firmware floors it at one whole iteration and does not cap it: RX has no limit (R-B2).
-    beaconsecs = min(int(args.get("beacon", "90")), 180)
+    # the INITIATOR's total budget. It loops {air OFFER -> listen sized from the measured airtime}. Protocol v4 (#129):
+    # an OFFER over carries the ML-KEM key (~13 s, measured 13.1 s on 2026-12-04) and the listen holds the joiner's two
+    # REPLY airings with the ciphertext, so one iteration is ~50 s (the firmware's PAIR_BEACON_ITER_MAX_MS); a weak link
+    # needs up to ~3 airings each way (S2b). 150 s buys three iterations, inside the firmware's 300 s window
+    # (PAIR_WINDOW_MS). The firmware floors it at one whole iteration and does not cap it: RX has no limit (R-B2).
+    beaconsecs = min(int(args.get("beacon", "150")), 300)
     # beacon=0 = THE MENU PATH. The menu's "Pairing" action and `pair auto` run the SAME
     # pair_cmd_auto(), and the menu's code entry and `pair join` the SAME pair_cmd_join() — the only
     # difference is that the menu never runs `pair beacon`. So "auto + join, no beacon" IS what a
     # button press does; the initiator just stays idle for the budget below.
     menu_path = beaconsecs == 0
     if menu_path:
-        beaconsecs = int(args.get("menuwait", "90"))
+        beaconsecs = int(args.get("menuwait", "150"))   # v4: as the beacon default above
     # the JOINER's listen must COVER the whole beacon — settle + budget + the tail of the last
     # iteration. Sized independently, it can end before the beacon does.
-    rxsecs   = min(int(args.get("rxsecs", str(beaconsecs + 45))), 190)
+    rxsecs   = min(int(args.get("rxsecs", str(beaconsecs + 45))), 345)
     txsecs   = min(int(args.get("txsecs", "12")), 20)
     plans    = args.get("plans", "mismatch")
     hopclear = args.get("hopclear", "0") not in ("0", "no", "false")
@@ -805,7 +827,7 @@ def _run(ctx, args):
         ctx.log("  ⛔ case=%s — must be ok|wrongcode|cancel" % case); return 1
     if "answer" in args:
         ctx.log("  ⛔ answer= is gone (there is no SAS answer) — use case=ok|wrongcode|cancel"); return 1
-    finish   = min(int(args.get("finish", "260")), 400)   # covers the 180 s window + the finish
+    finish   = min(int(args.get("finish", "450")), 600)   # covers the 300 s window (v4, #129) + the 150 s finish
     # pairing is tested in both directions by triggering the wizard: init= picks the radio that STARTS (I) and the one
     # that JOINS (J); path=panel drives both through `keys press` (the SAME km_dispatch as the front-panel keys) instead
     # of `pair auto|join`. Log tags TX/RX below mean I/J.
@@ -1042,6 +1064,12 @@ def _run(ctx, args):
         st = {k: after.get(k, "?") for k in ("phase", "last", "air", "fail", "sasok", "role")} if after else {}
         ctx.log("  %s pair wire THIS RUN: rx=%s refused=%s badframe=%s tx=%s txfail=%s   state: %s"
                 % (tag, d["rx"], d["refused"], d["badframe"], d["tx"], d["txfail"], st))
+        # #138: this radio's own timeline of the hybrid half (ms; "-" = never reached) — the answer's wait for the channel
+        q = (after or {}).get("pqt")
+        ctx.log("  %s pq timeline: %s" % (tag, "frame->whole=%s pake=%s kem=%s finish=%s done->air=%s"
+                                          % tuple("-" if q[k] is None else q[k]
+                                                  for k in ("frame_whole", "pake", "kem", "finish", "done_air"))
+                                          if q else "? (a build without `pair pq last:`)"))
     d_pw_tx = d_pw[I]; d_pw_rx = d_pw[J]
 
     # ── PASS-3 INSTRUMENT: did the OFFER reach the BURST layer, and did the receiver ever tune?
@@ -1511,6 +1539,18 @@ def _selftest():
     for k, f in want.items():
         if dd.get(k) != "%+d" % deltas[f]:
             print("  _ctl_delta %s = %s, want %+d (field %s=)" % (k, dd.get(k), deltas[f], f)); ok = False
+    # pq_timeline (#138): every span, a "-" for a step never reached, and None from an older build's `pair`
+    got = pq_timeline("pair pq: armed=0 trailer-bad=0\npair pq last: frame->whole=13540ms pake=2790ms kem=41ms finish=187ms done->air=15012ms\n")
+    if got != dict(frame_whole=13540, pake=2790, kem=41, finish=187, done_air=15012):
+        print("  pq_timeline (all reached) = %s" % got); ok = False
+    got = pq_timeline("pair pq last: frame->whole=-  pake=- kem=- finish=- done->air=-\n")
+    if got != dict(frame_whole=None, pake=None, kem=None, finish=None, done_air=None):
+        print("  pq_timeline (none reached) = %s" % got); ok = False
+    got = pq_timeline("pair pq last: frame->whole=9283ms kem=423ms finish=2804ms done->air=161ms\n")   # 7da157bd's line
+    if got != dict(frame_whole=9283, pake=None, kem=423, finish=2804, done_air=161):
+        print("  pq_timeline (7da157bd, no pake=) = %s" % got); ok = False
+    if pq_timeline("pair pq: armed=0 trailer-bad=0 kem-bad=0 arena-refused=0\n") is not None:
+        print("  pq_timeline read a timeline from a build without one"); ok = False
     # the ladder check reads the sweep digit, and still refuses a user level or a broken cycle
     ok &= ladder_ok("FGEH") == (True, [0, 0, 0, 0]) and ladder_ok("F5G5") == (True, [5, 5]) and ladder_ok("H1F2") == (True, [1, 2])
     ok &= ladder_ok("01")[0] is False and ladder_ok("FE")[0] is False and ladder_ok("F5E5")[0] is False and ladder_ok("F9")[0] is False

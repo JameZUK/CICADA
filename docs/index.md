@@ -17,11 +17,13 @@ This page lists every page of the CICADA documentation, one line each, grouped b
 - [Getting started](user/getting-started.md) — what you need, and backing up the codeplug and calibration first.
 - [Installing](user/installing.md) — putting CICADA on a radio over the USB cable, checking it took, and going back to
   stock.
-- [Pairing](user/pairing.md) — pairing two radios with the Pair Radios wizard, and what pairing shares.
+- [Pairing](user/pairing.md) — pairing two radios with the Pair Radios wizard (a post-quantum key exchange), and what
+  pairing shares.
 - [The main screen](user/main-screen.md) — every part of the main screen and the status bar.
 - [Radio Check](user/radio-check.md) — the range test (talk and hear yourself played back) and the silent check.
 - [Hopping](user/hopping.md) — slow and burst hopping, hop plans, two-band plans, and what a hop costs.
-- [Encryption](user/encryption.md) — how the time-rotating key works, and what it does and does not protect.
+- [Encryption](user/encryption.md) — how the time-rotating key works, why it is post-quantum, and what it does and does
+  not protect.
 - [Time sync](user/time-sync.md) — why the radios must agree on the time, the net's master, and a wiped clock.
 - [Troubleshooting](user/troubleshooting.md) — symptoms, fault codes and recovery.
 - [FAQ](user/faq.md) — short answers to common questions.
@@ -62,7 +64,7 @@ nine groups, laid out like keys 1-9; each has its own page.
 - [Burst hopping](developer/protocols/burst-fh.md) — a new channel every burst, and the rendezvous channel.
 - [Slow hopping](developer/protocols/slow-fh.md) — the dwell schedule, and how the radios change channel together.
 - [Control messages](developer/protocols/control-messages.md) — authenticated messages carried in DMR data bursts.
-- [Pairing](developer/protocols/pairing.md) — the SPAKE2 exchange over the air, and the plan handover.
+- [Pairing](developer/protocols/pairing.md) — the hybrid SPAKE2 + ML-KEM-1024 exchange over the air, and the plan handover.
 - [Time sync](developer/protocols/time-sync.md) — the request and reply, the offset estimate, and the master.
 - [Range test](developer/protocols/range-test.md) — the request, the report and the echo.
 

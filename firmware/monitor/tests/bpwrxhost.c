@@ -309,6 +309,14 @@ static void t_failed_handover_aborts(void)
     CK(g_arq_aborts == 1, "C4-1 a RUNNING handover was not aborted");
     g_bpw_ho = 2; g_arq_aborts = 0; bpw_pair_handover_abort();
     CK(g_arq_aborts == 0 && g_bpw_ho == 0, "C4-1 a DELIVERED handover aborted the ARQ (%u)", g_arq_aborts);
+    /* #141 a new pairing starts with no outcome: the last one's "delivered" (and a no-clock reason) cleared, nothing
+     * aborted for it; one left running is stopped */
+    g_bpw_ho = 2; g_bpw_ho_noclock = 1; g_arq_aborts = 0; bpw_pair_handover_new();
+    CK(bpw_pair_handover_state() == 0 && g_bpw_ho_noclock == 0 && g_arq_aborts == 0,
+       "★ #141 a new pairing kept the last handover's outcome (state %d noclock %u aborts %u)",
+       bpw_pair_handover_state(), g_bpw_ho_noclock, g_arq_aborts);
+    g_bpw_ho = 1; g_ctlb_arq.active = 1; g_arq_aborts = 0; bpw_pair_handover_new();
+    CK(g_arq_aborts == 1 && g_bpw_ho == 0, "#141 a handover left running is not stopped by a new pairing (aborts %u)", g_arq_aborts);
 }
 
 /* while a handover runs (ho = 1) the ARQ is its own: other individual senders are refused, and released when the

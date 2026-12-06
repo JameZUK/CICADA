@@ -1,8 +1,10 @@
-# Pairing (SPAKE2)
+# Pairing (SPAKE2 + ML-KEM-1024)
 
 This page specifies how two radios agree a 32-byte root over the air from a six-digit code, and how a net's master
-brings a further radio into an existing net with the same exchange: the exchange, the frame format, the rules that make
-a short code safe, the member registry, the timing, the failure handling and the tests. The operator's view is
+brings a further radio into an existing net with the same exchange: the exchange, the frame format, the key transfer,
+the rules that make a short code safe, the member registry, the timing, the failure handling and the tests. This is
+pairing protocol version 4 (firmware v1.2.0): a hybrid of SPAKE2 and ML-KEM-1024, so that a recording of a pairing
+reveals nothing even to an attacker who can break elliptic curves. The operator's view is
 [../../user/pairing.md](../../user/pairing.md).
 
 > Pairing transmits. See [DISCLAIMER.md](../../../DISCLAIMER.md) and [legal-and-safety.md](../../legal-and-safety.md).
@@ -11,15 +13,18 @@ a short code safe, the member registry, the timing, the failure handling and the
 
 Every key, hop sequence and control-message key in CICADA is derived from the root
 ([../crypto-core.md](../crypto-core.md#the-key-schedule)). Pairing makes that root without it ever crossing the air,
-and without anything to type but a code read from one screen.
+and without anything to type but a code read from one screen. Everything after pairing is symmetric (AES-256,
+HKDF-SHA256, AES-CMAC), which a quantum computer does not break; the pairing is the one place public-key cryptography
+is used, so it is the one place that has to resist one.
 
 ## The exchange
 
 ```
  Initiator (shows the code)                                Joiner (types the code)
-   │  ── OFFER   {element A}                       ──────►   │  derive root; check nothing yet
-   │  ◄──────   REPLY   {element B, proof B}       ───────   │
-   │  derive root; check proof B                              │
+   │  draw an ML-KEM-1024 key pair (ek, dk)                   │
+   │  ── OFFER   {element A} + ek               ──────────►   │  encapsulate to ek: ct, ss; derive root
+   │  ◄──────   REPLY   {element B, proof B} + ct ─────────   │
+   │  decapsulate ct: ss; derive root; check proof B          │
    │  ── CONFIRM {proof A, "a plan follows"}       ──────►   │  check proof A
    │  ── hop plan (CFG_ADVERT + CFG_CHUNK, under the new key, confirmed delivery) ──►
    │                                                          │  adopt the plan; sync time to the initiator
@@ -32,12 +37,15 @@ and without anything to type but a code read from one screen.
    gives back the mode, channel, colour code, slot and hopping.
 2. **The code.** The initiator draws a uniform six-digit code from the hardware random generator (rejection
    sampling, so no code is likelier than another) and shows it. It is the SPAKE2 password.
-3. **OFFER.** The initiator airs its SPAKE2 element and listens; it repeats `{offer, listen}` until the joiner
-   answers, sizing each listening window from the airtime it has just measured.
-4. **REPLY.** The joiner completes SPAKE2, derives the root and replies with its own element and a key-confirmation
-   proof.
-5. **CONFIRM.** The initiator derives the root and checks the joiner's proof. A wrong code fails here and costs one
-   attempt. If it passes, the initiator sends its own proof.
+3. **OFFER.** When the window opens the initiator draws an ML-KEM-1024 key pair. It airs its SPAKE2 element, then its
+   1,568-byte encapsulation key `ek` in the same over ([the key transfer](#the-key-transfer)), and listens; it repeats
+   `{offer, listen}` until the joiner answers, sizing each listening window from the airtime it has just measured.
+4. **REPLY.** The joiner waits until it holds the whole `ek` (pieces from several airings add up), encapsulates to it
+   (giving a ciphertext `ct` and a shared secret `ss`), completes SPAKE2, derives the root, and replies with its own
+   element and a key-confirmation proof, followed by `ct` in the same over.
+5. **CONFIRM.** The initiator waits until it holds the whole `ct`, decapsulates it, derives the root and checks the
+   joiner's proof. A wrong code fails here and costs one attempt. If it passes, the initiator sends its own proof. Its
+   decapsulation key is wiped once used.
 6. **The plan.** The initiator becomes the net's plan master and time authority, and hands over its hop plan for the
    channel in use, authenticated under the new key, under confirmed-data ARQ: a copy damaged in reassembly is refused
    and resent. The joiner then syncs its clock to the initiator.
@@ -52,12 +60,27 @@ and without anything to type but a code read from one screen.
 
 - **SPAKE2** over edwards25519, with RFC 9382's M and N constants: side A (the initiator) blinds with M, side B with N.
   Each side checks the peer's element, multiplies by the cofactor and aborts on the identity point, so a peer cannot
-  learn anything about the password from a small-order element.
-- **The root** is `HKDF-SHA256(salt = element A ‖ element B, ikm = the shared point, info "AESFH/spake2/v1")`.
-- **The proofs** are `HMAC-SHA256(key, "AESFH/pair/kc/v3" ‖ who ‖ session ‖ flags ‖ ext ‖ initiator DMR ID ‖ joiner
+  learn anything about the password from a small-order element. Its key is
+  `K = HKDF-SHA256(salt = element A ‖ element B, ikm = the shared point, info "AESFH/spake2/v1")`.
+- **ML-KEM-1024** (FIPS 203, the CNSA 2.0 level): the pqm4 implementation for the Cortex-M4, stack-optimised
+  (`m4fstack`, about 3.4 KB of stack), checked against NIST's ACVP vectors and against OpenSSL in both directions. The
+  key pair is drawn per pairing from the hardware random generator (health-tested) and wiped when the pairing ends; it
+  runs on the console thread, never inside a radio loop. An `ek` that fails FIPS 203's modulus check is refused and
+  counts as one attempt.
+- **The root** combines both secrets and the whole transcript:
+  `root = HKDF-SHA256(salt = element A ‖ element B ‖ H(ek) ‖ H(ct), ikm = K ‖ ss, info "AESFH/pair/v4")`, with H =
+  SHA3-256 (FIPS 203's H). Either secret alone leaves the root unpredictable to whoever lacks the other (the
+  concatenation combiner TLS hybrids use), and the transcript in the salt gives each side a different root if `ek` or
+  `ct` is substituted on the air, which key confirmation then refuses.
+- **The proofs** are `HMAC-SHA256(root, "AESFH/pair/kc/v3" ‖ who ‖ session ‖ flags ‖ ext ‖ initiator DMR ID ‖ joiner
   DMR ID)` truncated to 16 bytes, with `who` = B for the joiner and A for the initiator and the DMR IDs 24 bits
-  big-endian. Each side proves it derived the same key; the flags (such as "a plan follows" or "join") and both radios'
-  DMR IDs are bound into the proof, so a source ID rewritten on the air fails it rather than naming a member.
+  big-endian. The label is unchanged from version 3: the root they are keyed with is version 4's. Each side proves it
+  derived the same root; the flags (such as "a plan follows" or "join") and both radios' DMR IDs are bound into the
+  proof, so a source ID rewritten on the air fails it rather than naming a member.
+- **What it buys.** A recorded pairing gives up the root only to someone who breaks both SPAKE2 (discrete logarithms on
+  edwards25519) and ML-KEM-1024. SPAKE2 is still what authenticates the radios to each other, so an attacker who could
+  break elliptic curves *during* the pairing, and was active on the air at that moment, could still impersonate a radio
+  ([../security-model.md](../security-model.md#limits)).
 - The SPAKE2 implementation is verified by round-trip and negative tests; it is not interoperable with RFC 9382's test
   vectors ([../security-model.md](../security-model.md#limits)).
 
@@ -68,7 +91,7 @@ Pairing frames ride the same DMR data-burst transport as control messages
 cannot be authenticated under a root that does not exist yet. The elements are public; that is correct use of a PAKE.
 
 ```
-'P' 'A' | version (1) = 3 | kind (1) | session (4, LE) | flags (1) | element (32) | proof (16) | ext (2) | checksum (4)   = 63 B
+'P' 'A' | version (1) = 4 | kind (1) | session (4, LE) | flags (1) | element (32) | proof (16) | ext (2) | checksum (4)   = 63 B
 ```
 
 | Field | Meaning |
@@ -80,25 +103,48 @@ cannot be authenticated under a root that does not exist yet. The elements are p
 | ext | zeros, except in a CONFIRM: the last two bytes of a join's wrapped root and index, or a refusal's reason |
 | checksum | the first 4 bytes of SHA-256 over the frame |
 
-A frame is seven confirmed data blocks, as the 61-byte version-2 frame was: the two ext bytes cost no airtime.
+A frame is seven confirmed data blocks, as the 61-byte version-2 frame was: the two ext bytes cost no airtime. The
+layout is version 3's; only the version byte and what follows the frame in its over changed.
 
 The checksum is not security — anyone can compute it. It lets a frame damaged on the air be **discarded before it
 counts as a guess**, so interference cannot burn the attempt budget and lock the operator out. A received burst is
 tried as a pairing frame first (exact length, magic, version, kind, checksum) and otherwise handed to the
 authenticated control path; neither can masquerade as the other.
 
+## The key transfer
+
+`ek` and `ct` are 1,568 bytes each, far more than a frame carries, so each airs as a **blob** after its frame, in the
+same over: `ek ‖ H(ek)[0..15]` after an OFFER, `ct ‖ H(ct)[0..15]` after a REPLY (1,584 bytes; H = SHA3-256).
+
+- **Pieces that check themselves.** The blob goes as 198 units of 8 bytes, each in one confirmed rate-½ data block
+  with a CRC-16/CCITT over the session byte, the segment, the unit's index and its 8 bytes. The session byte is the
+  pairing's, mixed with the blob's kind (`^ 0xE0` for `ek`, `^ 0xC7` for `ct`), so a unit of the other blob or of
+  another pairing never fits. Units go in 4 segments of up to 63, each a DMR data message with its own header: 202
+  blocks, about 13 s of bursts. Measured on the bench, the baseband gives no per-block verdict and about 1 % of received
+  blocks arrive wrong, so the receiver places a block wherever its CRC checks and ignores the block numbers and headers
+  a damaged block would make it trust.
+- **Kept across airings.** The receiver keeps every unit it has, and the exchange already repeats itself (the OFFER
+  as a beacon, the REPLY on every repeated OFFER), so a weak link fills in the gaps on the next airing. The wizard shows
+  the share received ("Receiving key 45%").
+- **A frame waits for its blob.** An OFFER or a REPLY is acted on only when its blob is whole. A whole blob whose
+  trailer does not match (a CRC-16 that passed a wrong unit) is cleared and collected again: interference never costs an
+  attempt. Measured: no wrong unit kept in 24 airings, at the pairing power and at Very Low, both directions.
+- **Memory.** The pairing's state (the key pair, the blob being received, the one being sent, the SPAKE2 context) lives
+  in a 5,848-byte buffer the radio otherwise uses only for a bench capture; the pairing claims it for its session and
+  wipes it when it ends, and the capture refuses while a pairing holds it.
+
 ## The rules that make a six-digit code safe
 
-SPAKE2 gives an attacker at most one password guess per active exchange; offline attack on a recorded exchange is not
-possible while discrete logarithms on edwards25519 stay hard. An attacker who can compute them (a large quantum
-computer) recovers the code and the root from a recording; see the
+SPAKE2 gives an attacker at most one password guess per active exchange. Offline attack on a recorded exchange is not
+possible while discrete logarithms on edwards25519 stay hard; an attacker who can compute them (a large quantum
+computer) recovers the code from a recording, but not the root, which also needs ML-KEM-1024 broken; see the
 [security model's limits](../security-model.md#limits). A short code is safe only while the radio stops answering, so
 pairing is:
 
 | Rule | Value |
 |---|---|
 | closed by default | only an operator opens it |
-| time-boxed | the window closes 180 s after it opens |
+| time-boxed | the window closes 300 s after it opens |
 | attempt-limited | 5 failed attempts (wrong code or malformed element) |
 | locked out on abuse | then 5 minutes during which every pairing frame is refused, and the window cannot be reopened |
 | one exchange at a time | a frame from another session, or arriving after the exchange completed, is refused |
@@ -119,9 +165,9 @@ side changes.
 
 ```
  Master (shows the code)                                   Joiner (types the code)
-   │  ── OFFER   {element A, JOIN}                 ──────►   │  derive K; load nothing
-   │  ◄──────   REPLY   {element B, proof B}       ───────   │
-   │  derive K; check proof B (both DMR IDs bound)            │
+   │  ── OFFER   {element A, JOIN} + ek            ──────►   │  encapsulate: ss; derive K; load nothing
+   │  ◄──────   REPLY   {element B, proof B} + ct  ───────   │
+   │  decapsulate: ss; derive K; check proof B (both IDs)     │
    │  admit the joiner to the registry: index i, STORED       │
    │  ── CONFIRM {wrap(root ‖ i), JOIN, a plan follows} ──►   │  open the wrap: the net's root, index i
    │  ── hop plan (under the net's key, confirmed delivery) ──►
@@ -129,11 +175,12 @@ side changes.
    DONE: nothing of its own changed                           JOINED (identity, then key, stored)
 ```
 
-- **The key is handed over, not made.** `K` is the SPAKE2 key; it never becomes a root. The master's CONFIRM carries
-  the net's existing root and the joiner's member index wrapped under it:
-  `KEK = HKDF-SHA256(ikm = K, info = "AESFH/join/v1" ‖ session)`, then the deterministic SIV construction
+- **The key is handed over, not made.** `K` is the SPAKE2 key and `ss` the ML-KEM secret; neither becomes a root. The
+  master's CONFIRM carries the net's existing root and the joiner's member index wrapped under both:
+  `KEK = HKDF-SHA256(ikm = K ‖ ss, info = "AESFH/join/v2" ‖ session)`, then the deterministic SIV construction
   ([../crypto-core.md](../crypto-core.md)) over `root ‖ index` with associated data
-  `"AESFH/join/v1" ‖ 'A' ‖ session ‖ flags ‖ joiner DMR ID`. The 34 bytes of ciphertext fill the element and the two
+  `"AESFH/join/v2" ‖ 'A' ‖ session ‖ flags ‖ joiner DMR ID`. A recorded join gives up the net's root only to someone
+  who breaks both SPAKE2 and ML-KEM-1024, as a recorded pairing does. The 34 bytes of ciphertext fill the element and the two
   ext bytes and the 16-byte SIV fills the proof field: the index travels encrypted and authenticated in the one frame
   that carries the root, so there is no separate grant to lose, and a changed index, changed flags or a wrap made for
   another joiner's DMR ID does not open. The SIV is a MAC under `K`, so it is the master's proof as well.
@@ -224,7 +271,21 @@ refused before the transmitter keys. `cfg wipe` (or Wipe Keys) clears the key an
 
 ## Timing and power
 
-- The window is 180 s: long enough for a person to read the code out, walk to the other radio and type it.
+- The window is 300 s: long enough for a person to read the code out, walk to the other radio and type it, and for
+  the key transfer to need more than one airing.
+- Each OFFER or REPLY now carries its blob: an airing takes about 14 s instead of about 4.5 s (measured: 13.6 s for an
+  OFFER). The initiator's offer-and-listen cycle is capped at 50 s, and the joiner's re-reply period and the initiator's
+  quiet period run from the **end** of each airing, so a long airing never eats the gap after it.
+- Each radio runs SPAKE2 as soon as the other's frame is in, while the blob behind it is still arriving: SPAKE2 is the
+  slow half (measured 2.79–2.81 s on the radio's processor, n = 10), ML-KEM takes 0.39–0.42 s and what is left once the
+  blob is whole about 10 ms. Done after the blob, the same work put 3.2 s between the joiner's REPLY and the initiator's
+  answer.
+- The joiner airs its REPLY up to twice, 3 s apart. An initiator that has the REPLY and its blob answers inside that gap
+  (its CONFIRM went on the air 40 ms to 1.2 s after its last computation, measured), and a CONFIRM the joiner receives
+  stops the second airing; when the first REPLY's frame or some of its units are lost, or the CONFIRM is, the second
+  airing carries the exchange.
+- No radio's background traffic keys over a data over that is still arriving: a keyer waits until 300 ms after the last
+  data burst heard (a key blob's included), so a REPLY never lands on the end of an OFFER.
 - Pairing transmits at a very low level (a ladder of fractions of the radio's own Very Low power), because two radios
   side by side overload each other's receivers at normal levels. Keep the radios **2–3 m apart**.
 
@@ -238,14 +299,43 @@ refused before the transmitter keys. `cfg wipe` (or Wipe Keys) clears the key an
 | a damaged plan block | the plan message is refused and resent under ARQ |
 | cancelled, or the radio left DMR | both radios keep their previous key, plan and role; the radio's settings are restored |
 | a power cut before the finish | the previous key, plan and role are what is stored, so the radio boots as it was |
-| different firmware versions | a radio recognises a version-2 radio's frame, refuses it and says so ("PAIR REFUSED: OLD VERSION"; the wizard: the other radio runs an older version). Radios that run firmware with different voice keys cannot open each other's calls: update every radio of a net together |
+| a damaged piece of a key blob | not placed; the next airing fills it in; no attempt used |
+| a whole key blob whose check fails | cleared and collected again; no attempt used |
+| an `ek` that is not a valid ML-KEM-1024 key | refused: counts as one attempt, as a wrong code does |
+| different firmware versions | a radio recognises a version-2 or version-3 radio's frame, refuses it and says so ("PAIR REFUSED: OLD VERSION"; the wizard: the other radio runs an older version). Radios that run firmware with different voice keys cannot open each other's calls: update every radio of a net together |
+| a key stored by firmware older than v1.2.0 | removed at the first boot of v1.2.0 (it may have come from a SPAKE2-only pairing): the radio says OLD KEY REMOVED - PAIR and keeps its name, DMR ID, channels and plans; the net pairs again |
 | invite from a radio that is not the master, or not ready | refused before anything is armed: not the plan master; no stored key in use; a member whose DMR ID is not known yet; a plan with no version; no clock for the plan's encrypted handover |
 | the joiner's DMR ID cannot join | already a member (including after a failed join), its low 16 bits are a member's, or reserved: the master's CONFIRM says REFUSED, the joiner fails "DMR ID can't join: change it", nothing changes on either |
 | a power cut during a join | the master's registry was stored before the grant (a retry gets a new index); the joiner has either the previous key with its identity, or the net's key with its granted index |
 
 ## Measured
 
-On the bench (two radios, the front-panel path): the wizard finished on both radios 3 of 3 times at a link-level
+Protocol version 4 (v1.2.0), on the bench through `pairota` (the console path), 2026-12-06, on the release build and the
+build before it (they differ only by the join fix below): 15 pairings of two radios completed 15 times out of 15. In
+each, both keys were equal, the plan converged, and the key, plan and roles survived a reboot. One started from a radio
+holding a key stored by v1.1.0: v1.2.0 had removed that key at its first boot, and the radio paired from no key. In a
+series of ten (six started from one radio, four from the other), from the joiner entering the code to its PAIRED (key
+and plan saved) took 57–81 s, median 63 s (version 3: about 46 s). On
+each radio, the slow half of SPAKE2 measured 2.79–2.81 s and ML-KEM 0.39–0.42 s (n = 20). The REPLY's second airing was
+skipped in 3 of 8 pairings; in the rest the first airing's frame or units, or the first CONFIRM, were lost at the pairing
+power. An independent receiver (a HackRF with dsd-fme, n = 1) decoded the initiator's overs as DMR data from its DMR ID,
+the offer's ~13.4 s airings included; the joiner's airings at the pairing power were below that receiver's noise floor.
+The control, three encrypted calls, decoded 3 of 3 before the series and, on the last pairing's key, 3 of 3 after it.
+
+On earlier builds of this release, before its timing changes: 16 of 16 pairings (8 started from each radio), 2 of 2 at
+Very Low, a wrong code refused by key confirmation 2 of 2, and a cancel mid-exchange leaving both radios unchanged 2 of 2.
+
+Joins with protocol version 4 (`joinota`, three and four radios, 2026-12-05/06). Over a good path, 5 of 5 radios joined:
+the granted index, the net's key and plan held, the master unchanged; encrypted voice from a joined radio to both others
+afterwards was 99.40 % and 99.27 % (n = 1 each). Over the bench's weakest path none of 8 joins completed. On the release
+build both radios failed and undid each time (2 of 2): the plan's messages reached the joiner damaged, and it did not
+acknowledge them. On the build before it, a join right after another join on the same master could end on the master
+alone, with the member stored and the plan never sent (2 of 2 when provoked; fixed in the release, see the CHANGELOG). A
+power cut while the joiner was receiving the master's key blob (the joiner reset at 130 of 198 pieces) left the joiner
+as it was and the master unchanged, with no member stored (n = 1). On an earlier build of this release, a wrong code
+and a DMR ID already a member were refused with both radios unchanged (n = 1 each).
+
+Protocol version 3 (v1.1.0 and earlier), on the bench (two radios, the front-panel path): the wizard finished on both radios 3 of 3 times at a link-level
 placement and 8 of 8 times side by side at the pairing power (4 started from each radio). The full check — keys
 equal, plan converged, key, plan and roles surviving a reboot — passed in all 3, and in the 6 of the 8 the harness
 completed. A wrong code was refused by key confirmation and a cancel mid-handover left both radios unchanged (n = 1
@@ -254,7 +344,7 @@ From the join to both radios saying PAIRED took about 46 s. Encrypted calls on t
 Results depend on placement: on one bench pair at close range, the joiner received the initiator's frames damaged and
 pairing completed about one time in three.
 
-Joins on the bench (three radios, 2026-12-02, `joinota`): a third radio joined a net of two over the air and kept its
+Joins on the bench with protocol version 3 (three radios, 2026-12-02, `joinota`): a third radio joined a net of two over the air and kept its
 membership across a reboot; encrypted voice with it decoded on every leg. The three refusals (wrong code, a DMR ID
 already a member, a low-16 clash) each left both radios unchanged (n = 1 each). A radio reset part-way through a join
 (the stand-in for a power cut — a reset loses RAM and keeps the NAND, a cut inside a NAND write is `nvstorehost`'s):
@@ -268,6 +358,9 @@ unchanged otherwise (n = 1). Each retry took a new DMR ID, as the registry never
 | Where | Test |
 |---|---|
 | crypto-core | `demo_spake2` (same code → same key; wrong code or eavesdropper → nothing), `test_interop` (SPAKE2 without the cofactor and identity checks is injected and must fail), `test_wipe` (no secret left on the stack after a refused element) |
-| crypto-core | `test_siv` (the join wrap: another joiner's DMR ID, session, flags or a changed index does not open; the AD unbound must fail), `test_registry` (admission, grow-only, merge conflicts reported) |
-| host | `pairhost` (the policy: window, attempts, lockout, confirm-or-undo; a second exchange must not overwrite the saved previous key; the v3 frame and a v2 frame recognised), `pairwirehost` (the frame codec, the proofs, the flags and both DMR IDs bound into them, the handover; the invite's refusals; the master changing nothing of its own and handing over its own root and the granted index; a tampered index, flags or joiner refused; registry refusals; an older radio said), `nreghost` (the registry and a join's commit on the NAND chip model: migration, admission, the write-ahead grant across a power cut, takeover and lost-registry skips, master-only invite, the identity-before-key commit across a cut), `bpwrxhost` (the registry's pages merged or a conflict reported, the grant carrying the registry, a join's plan handover seizing nothing), `nidhost` (the net identity: migration, the frozen DMR ID, a new key or role, and a downgrade to the previous release keeping the key) — each with its injected faults |
+| crypto-core | `test_siv` (the join wrap: another joiner's DMR ID, session, flags or a changed index does not open; the AD unbound must fail; version 2 without the ML-KEM secret must fail), `test_registry` (admission, grow-only, merge conflicts reported) |
+| crypto-core | `test_pqpair` (the version-4 root: a pinned vector from an independent implementation; the ML-KEM secret left out of the combiner, or `ek`/`ct` left out of the transcript, must fail), `test_wipe` (the root's working copies wiped) |
+| firmware (host, the firmware's own objects under qemu-arm) | `mlkemkat` (ML-KEM-1024: NIST ACVP keyGen and encapDecap vectors, implicit rejection of a tampered ciphertext, OpenSSL as the other party in both directions, SHA3-256 = FIPS 203's H) |
+| host | `ctlbursthost` / `ctlbursttxhost` (the key transfer: units placed where their CRC checks, lost, reordered and duplicated blocks, another blob's or pairing's units refused, a route waited out before the buffer is reused), `radiocfghost` (a key stored by older firmware removed at boot and its seal key erased; the build's flash-map check proves the removal never reaches the IV lease) |
+| host | `pairhost` (the policy: window, attempts, lockout, confirm-or-undo; a second exchange must not overwrite the saved previous key; the v3 frame and a v2 frame recognised), `pairwirehost` (the frame codec, the proofs, the flags and both DMR IDs bound into them, the handover; version 4: a frame that waits for its blob, a blob one piece short not used, a failed trailer collected again with no attempt spent, the root's dependence on the ML-KEM secret, the session's memory wiped, timers from the end of each airing, the wizard's share received; the invite's refusals; the master changing nothing of its own and handing over its own root and the granted index; a tampered index, flags or joiner refused; registry refusals; an older radio said), `nreghost` (the registry and a join's commit on the NAND chip model: migration, admission, the write-ahead grant across a power cut, takeover and lost-registry skips, master-only invite, the identity-before-key commit across a cut), `bpwrxhost` (the registry's pages merged or a conflict reported, the grant carrying the registry, a join's plan handover seizing nothing), `nidhost` (the net identity: migration, the frozen DMR ID, a new key or role, and a downgrade to the previous release keeping the key) — each with its injected faults |
 | bench | `pairota` (the full over-the-air pairing, both seeds equal, plan converged, survives a reboot; also a wrong code and a cancel), `joinota` (a radio joins the net: the master unchanged, the joiner on the net's key at the next index, then voice both ways; `refuse=` the three refusals; `cut=joiner|master` a reset mid-join, nothing half-joined), `e2e_aesfh` (pair, then an encrypted hopping call), `paircap` (an independent receiver decodes each pairing over) — see [../../bench/recipes.md](../../bench/recipes.md) |

@@ -107,7 +107,7 @@ static int v3lease_ready(void){
     return 0;
 }
 /* A failed role write un-assigns the role in RAM — at the primitive, so every caller is covered (boot reconcile,
- * pairing assign + undo, `pair fin`, `dmr2 role`, `hop seed`). aesfh_overctr_put_role changes c->role only on
+ * pairing assign + undo, `dmr2 role`, `hop seed`). aesfh_overctr_put_role changes c->role only on
  * success, so a failed write would leave the previous role "assigned" beside a key it was never assigned with — possibly
  * the peer's own role: both radios would then draw the same IV_0 half and send as the same idx, a two-time pad that the
  * pre-key check passes. Un-assigned, encrypted TX and encrypted control are refused until a role is set again. */

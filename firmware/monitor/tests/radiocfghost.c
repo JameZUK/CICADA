@@ -12,7 +12,9 @@
  * again; a record of another version is replaced as before (not a read error).
  * Stubbed: the seal (the record is stored in the clear here — nvs_get_sealed / nvs_put_sealed are flash.inc.c's, and the
  * seal is not the question), pairing's accessors, the console, the fault ring (counted). Mutant-proven (Makefile):
- * RC_FAULT_OVERWRITE_UNREADABLE. */
+ * RC_FAULT_OVERWRITE_UNREADABLE, and (#129, the first boot after the hybrid pairing) RC_FAULT_PREHYBRID_LOADED /
+ * RC_FAULT_PREHYBRID_STILL_SEALED: a key stored by pre-hybrid firmware is never used, the seal key is forgotten (so no
+ * sealed copy of it opens again), the record keeps its settings without the key, and the net identity goes with it. */
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -24,6 +26,8 @@ static int fails;
 
 /* ── the console and the fault ring ─────────────────────────────────────────────────────────────────────────────────── */
 static void puts_(const char *s) { (void)s; }
+enum { UI_INFO = 0, UI_WARN };
+static unsigned g_notes; static void ui_notify(uint8_t l, const char *t) { (void)t; if (l == UI_WARN) g_notes++; }
 static void putdec(uint32_t v) { (void)v; }
 static void puthex32(uint32_t v) { (void)v; }
 enum { E_NAND_WRITE = 0x0403 };   /* devcheck.inc.c's code */
@@ -34,7 +38,8 @@ static void fault_note(uint16_t code, uint8_t sub, uint8_t a, uint8_t b) { (void
 #include "nvhost_seam.h"
 static int nvs_get_sealed(uint32_t id, uint32_t ver, void *dst, uint32_t n) { return nvs_get(id, ver, dst, n); }
 static int nvs_put_sealed(uint32_t id, uint32_t ver, const void *src, uint32_t n) { return nvs_put(id, ver, src, n); }
-static int  nvk_kek_clear(void) { return 1; }   /* `cfg wipe`'s crypto-erase (flash.inc.c): its verdict */
+static unsigned g_kek_clears;   /* `cfg wipe`'s crypto-erase (flash.inc.c): counted, and its verdict */
+static int  nvk_kek_clear(void) { g_kek_clears++; return 1; }
 
 /* ── the radio state radio_cfg reads and writes ─────────────────────────────────────────────────────────────────────── */
 #include "txpower.h"
@@ -64,7 +69,7 @@ static int  bpc_store_wipe(void) { return 1; }   /* bandplan_chan.inc.c's; setti
 /* net_ident.inc.c's (the net identity follows the stored key): nidhost runs the real ones over this same record */
 static void nid_key_stored(void) { }
 static void v3lease_idx_sync(void) { }   /* v3lease_store.inc.c's: g_my_idx for the key in use (nidhost runs the real rule) */
-static int  nid_wipe(void) { return 1; }
+static unsigned g_nid_wipes; static int nid_wipe(void) { g_nid_wipes++; return 1; }
 static void nid_show(void) { }
 
 static const uint8_t SEED_A[32] = { 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7, 0xA8, 0xA9, 0xAA, 0xAB, 0xAC, 0xAD, 0xAE, 0xAF, 0xB0,
@@ -74,6 +79,7 @@ static void reset(void)
     hnv_blank(); g_nvs_refuse = 0;
     g_cur_khz = g_chan_khz = 440000u; g_mode = MODE_DMR; g_enc_on = 1u; g_dmr_cc = 3u; g_tx_pl = 1u; g_vlow_apc = 0u;
     memcpy(g_hseed, SEED_A, 32); g_pend.pending = 0; g_rc_savefail = g_rc_unreadable = 0u; g_fault_n = 0u; g_fault_sub = 0u;
+    g_rc_prehybrid = 0u; g_kek_clears = g_nid_wipes = g_notes = 0u;
 }
 /* the stored record as the next boot would read it (the store rescanned: RAM gone, the chip kept) */
 static int stored_seed(uint8_t out[32], int *have)
@@ -129,9 +135,53 @@ static void t_other_version(void)
     CK(rc_cfg_stored(&f) && f.ver == RC_VER, "★ ...with this build's record");
 }
 
+/* #129: the first boot of the hybrid-pairing firmware removes a key stored by firmware before it (have_seed 1): its root
+ * may have come from a SPAKE2-only pairing. Never loaded; crypto-erased (the seal key forgotten); the record written back
+ * with its settings and without the key or its role; the net identity wiped; said. A hybrid-era key (2) loads as before,
+ * and every writer here stores 2. */
+static void t_prehybrid(void)
+{
+    rc_cfg_t old, f; uint8_t z = 0u; unsigned i;
+    reset();
+    memset(&old, 0, sizeof old); old.magic = RC_MAGIC; old.ver = RC_VER; old.khz = 145500u; old.mode = MODE_DMR; old.enc = 1u;
+    old.cc = 7u; old.pl = 2u; old.vlow = 0x44u; old.seed_role = 0x81u; old.have_seed = RC_SEED_OLD; memcpy(old.seed, SEED_A, 32);
+    old.crc = rc_cfg_crc(&old);
+    hnv_inject(NVO_RC, RC_VER, &old, sizeof old);
+    memset(g_hseed, 0, 32); g_dmr_cc = 0u; g_tx_pl = 0u; g_vlow_apc = 0u;
+    hnv_reboot(); radio_cfg_load();
+    CK(memcmp(g_hseed, SEED_A, 32) != 0, "★ a key stored by pre-hybrid firmware is NOT loaded");
+    CK(g_kek_clears == 1u && g_nid_wipes == 1u && g_rc_prehybrid == 1u && g_notes == 1u,
+       "★ ...it is crypto-erased (seal key forgotten %u), the net identity wiped (%u), and said (removed %u, notices %u)",
+       g_kek_clears, g_nid_wipes, g_rc_prehybrid, g_notes);
+    CK(g_dmr_cc == 7u && g_tx_pl == 2u && g_vlow_apc == 0x44u, "★ the record's settings still load (cc %u pl %u vlow 0x%02X)",
+       g_dmr_cc, g_tx_pl, g_vlow_apc);
+    hnv_reboot();
+    CK(rc_cfg_stored(&f) && f.have_seed == RC_SEED_NONE && f.seed_role == 0u && f.cc == 7u && f.pl == 2u && f.khz == 145500u
+       && f.vlow == 0x44u, "★ the record is written back: no key, no role, its settings kept (have_seed %u role 0x%02X)",
+       f.have_seed, f.seed_role);
+    for (i = 0; i < 32u; i++) z |= f.seed[i];
+    CK(z == 0u, "★ ...and the key's bytes are zeros");
+    g_kek_clears = g_nid_wipes = 0u; g_rc_prehybrid = 0u; radio_cfg_load();
+    CK(g_kek_clears == 0u && g_nid_wipes == 0u && g_rc_prehybrid == 0u, "the next boot has nothing left to remove");
+    /* a hybrid-era key: written as such by every writer, and loaded */
+    reset();
+    CK(radio_cfg_save(), "`cfg save` stores seed A");
+    hnv_reboot();
+    CK(rc_cfg_stored(&f) && f.have_seed == RC_SEED_HYBRID, "★ this firmware stores a key as hybrid-era (have_seed %u)", f.have_seed);
+    memset(g_hseed, 0, 32); radio_cfg_load();
+    CK(!memcmp(g_hseed, SEED_A, 32) && g_kek_clears == 0u && g_rc_prehybrid == 0u, "★ a hybrid-era key loads; nothing is removed");
+    g_tx_pl = 3u; CK(radio_cfg_save_settings(), "a menu edit's settings save");
+    hnv_reboot();
+    CK(rc_cfg_stored(&f) && f.have_seed == RC_SEED_HYBRID && !memcmp(f.seed, SEED_A, 32), "★ the settings save keeps it hybrid-era");
+    reset(); hnv_blank();
+    CK(radio_cfg_store_key(SEED_A, 1u), "a pairing's confirm stores the key");
+    hnv_reboot();
+    CK(rc_cfg_stored(&f) && f.have_seed == RC_SEED_HYBRID, "★ a pairing's confirm stores it hybrid-era (have_seed %u)", f.have_seed);
+}
+
 int main(void)
 {
-    t_keeps_stored(); t_unreadable(); t_other_version();
+    t_keeps_stored(); t_unreadable(); t_other_version(); t_prehybrid();
     if (fails) { printf("radiocfghost: %d FAILED\n", fails); return 1; }
     printf("radiocfghost: all checks passed\n");
     return 0;

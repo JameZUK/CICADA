@@ -27,6 +27,8 @@ make -C crypto-core          # build and run every known-answer test, demo and f
 | `curve25519.c` | X25519 | RFC 7748 |
 | `ed25519.c` | Ed25519 and the edwards25519 group operations | RFC 8032 |
 | `spake2.c` | SPAKE2 over edwards25519 (RFC 9382's M and N constants) | round-trip and negative tests; not RFC 9382 vector-interoperable |
+| `mlkem/`, `mlkem1024.c` | ML-KEM-1024 (FIPS 203): pqm4's Cortex-M4 implementation, unmodified (THIRD-PARTY.md), with FIPS 203's input checks and its SHA3-256 hash | NIST ACVP keyGen and encapDecap vectors and OpenSSL in both directions, run on the firmware's own objects under `qemu-arm` (`mlkemkat`) |
+| `pqpair.c` | the hybrid pairing's root: HKDF over both secrets and the whole transcript | a pinned vector from an independent implementation; fault injections (`test_pqpair`) |
 | `golay24.c` | the Golay(24,12) code used by the in-band IV channel | the decoder against an exhaustive search of all 2²⁴ words |
 
 ## The CICADA layer
@@ -47,7 +49,7 @@ make -C crypto-core          # build and run every known-answer test, demo and f
 Everything the radios share comes from one 32-byte root, made by pairing.
 
 ```
-SPAKE2 shared point ──HKDF("AESFH/spake2/v1", salt = both elements)──► root (32 B, sealed on the NAND)
+SPAKE2 key K ‖ ML-KEM-1024 secret ss ──HKDF("AESFH/pair/v4", salt = both elements ‖ H(ek) ‖ H(ct))──► root (32 B, sealed on the NAND)
                                                                          │
             channel identity  net = (channel frequency in kHz << 4) | colour code
                                                                          │
@@ -100,8 +102,10 @@ as a broken test and the build stops.
 
 ## Using it from the firmware
 
-The firmware's Makefile compiles `sha256.c aes256.c kdf.c derive.c curve25519.c sha512.c ed25519.c spake2.c kex.c
-control.c golay24.c mi.c voice_session.c iv_lease.c ambe_fec.c` into the image with `-I crypto-core`. Nothing in
+The firmware's Makefile compiles `sha256.c aes256.c kdf.c derive.c sha512.c ed25519.c spake2.c control.c
+replay_window.c kex.c curve25519.c registry.c golay24.c mi.c voice_session.c iv_lease.c ambe_fec.c pqpair.c` into the
+image with `-I crypto-core`, and `mlkem1024.c` with pqm4's ML-KEM objects (`mlkem/`) as separate objects built with
+their own flags, outside the radio's real-time code: ML-KEM runs once per pairing, on the console thread. Nothing in
 crypto-core touches hardware; the firmware supplies the clock, the random numbers (hardware noise conditioned with
 SHA-256, with health tests) and the radio.
 

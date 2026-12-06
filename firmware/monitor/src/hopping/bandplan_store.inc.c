@@ -257,11 +257,11 @@ static void cmd_plan(int argc, char *argv[])
     const char *s = argc > 1 ? argv[1] : "show";
     if(streq(s, "show") || streq(s, "")){ plan_show(); return; }
     /* every plan edit waits for the pairing's answer too (as load/save do): an edit between the handover and
-     * `pair confirm` would be saved under the handover's version — one version, two plans */
+     * the pairing's confirm (pair_decide) would be saved under the handover's version — one version, two plans */
 #ifndef BPS_FAULT_EDIT_WHILE_PENDING     /* R-C3 */
     if((streq(s,"add") || streq(s,"on") || streq(s,"off") || streq(s,"del") || streq(s,"clear") || streq(s,"force") ||
         streq(s,"grant")) && (pair_pending() || pwz_active())){
-        puts_("plan: REFUSED — a pairing is undecided (`pair confirm`, `pair reject` or `pair cancel` first)\n"); return;
+        puts_("plan: REFUSED — a pairing is undecided (it finishes by itself, or `pair cancel`)\n"); return;
     }
 #endif
     /* `plan load`: re-read the STORED plan exactly as a boot does (bandplan_load: validated, arms the hopset). A bench
@@ -269,8 +269,8 @@ static void cmd_plan(int argc, char *argv[])
      * saved instead of whatever the last recipe left in RAM. */
     if(streq(s, "load")){
         /* not while a pairing awaits its answer (as `plan save`): the handover's plan would be replaced by the old
-         * stored ranges and `pair confirm` would then save those under the handover's version */
-        if(g_pend.pending){ puts_("plan load: REFUSED — a pairing is undecided (`pair confirm` / `pair reject` first)\n"); return; }
+         * stored ranges and the pairing's confirm would then save those under the handover's version */
+        if(g_pend.pending){ puts_("plan load: REFUSED — a pairing is undecided (it finishes by itself, or `pair cancel`)\n"); return; }
         uint32_t l = g_bps_loaded, r = g_bps_rejected, kl = g_bps_kept_live;
         bandplan_load(argc > 2 && streq(argv[2], "stored") ? 2 : 0);   /* `plan load stored` = the teardown's undo */
         puts_(g_bps_kept_live != kl ? "kept the live plan — it is NEWER than the stored one (the stored record is older)\n" :
@@ -377,7 +377,7 @@ static void cmd_plan(int argc, char *argv[])
         return;
     }
     if(streq(s, "save")){
-        if(g_pend.pending){ puts_("plan NOT saved: a pairing is awaiting confirmation (`pair confirm` / `pair reject`)\n"); return; }
+        if(g_pend.pending){ puts_("plan NOT saved: a pairing is undecided (it finishes by itself, or `pair cancel`)\n"); return; }
         /* not mid-call: saves stay off the call path */
         if(rid_busy()){ puts_("plan NOT saved: a call is up; try after the call\n"); return; }   /* a NAND program (IRQs on) */
         /* the bump, the save and its undo are plan_save_bumped() (above): the menu's Hop Plan page saves through it too */

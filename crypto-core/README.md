@@ -31,6 +31,8 @@ fixture differs from what its profile gives.
 | `identity.c` | fleet-CA mini-cert (Ed25519-signed identity) | `test_identity.c` |
 | `derive.c` | symmetric AESFH derivation API; voice key v2 (the sender's DMR ID in the derivation) | lockstep demo (`demo.c`); pinned vectors (`test_kdf_v2.c`) |
 | `kex.c` | pairing (pairwise + group), the SIV wrap with associated data, the join handover, forward ratchet | end-to-end demo (`demo_kex.c`); pinned vectors (`test_siv.c`) |
+| `pqpair.c` | the hybrid pairing root (#129): HKDF over the SPAKE2 key AND the ML-KEM-1024 secret, salted with the whole transcript | pinned vector + both-secrets and transcript properties, with fault injections (`test_pqpair.c`) |
+| `mlkem1024.c` + `mlkem/` | ML-KEM-1024 (FIPS 203): pqm4's Cortex-M4 code, vendored unmodified (`mlkem/PROVENANCE.md`), with the FIPS 203 input checks added. **Target-only** (Cortex-M4 assembly): not built by this Makefile | the firmware gate `mlkemkat`: NIST ACVP vectors + OpenSSL both ways, under `qemu-arm` |
 | `replay_window.c` | per-sender control-plane replay window (128 counters, 24 senders) | model check + edges (`test_replay_window.c`) |
 | `registry.c` | the net's member registry: index → DMR ID, merge, plan-object encoding | `test_registry.c` |
 | `voice_session.c` | the v3 voice codec: per-superframe v2 keys named for the sender, the in-band IV, the receiver's lock, hold and talker | `test_voice_v3_e2e.c`, `test_v3_*.c` (captured damage), `test_voice_talker.c` (pinned keystream, the talker) |

@@ -59,7 +59,7 @@ KEYING = ("dmr2 tx", "ptt", "rf keydown", "ctl send", "ctl ping", "pb advert", "
           # the range test's request keys this radio AND makes every answering radio key twice (its report and its
           # echo, on its own, with no harness command), so both need the guard. Bare `ctl echo` (the report) and
           # `ctl echo replies ...` (a RAM override) only read / set.
-          "ctl echo go", "ctl echo replay")
+          "ctl echo go", "ctl echo replay", "ctl bulk tx")
 READ_ONLY = ("ctl ping show",)   # a keying prefix whose subcommand only READS
 
 
@@ -140,10 +140,9 @@ def run(ctx, args):
             return 1
         ctx.log("  con fh=keep: both armed on one plan — keying on the stored hopping channel, nothing cleared")
     elif any(keys_pa(c) for c in cmds):
-        from mon_client import Mon
         tags = {s_: t_ for t_, s_ in B.bench_ids()}
         for s_ in near:
-            if not B.fh_clear_home(Mon(B.port_wait(s_)), ctx.log, "con-key " + tags.get(s_, s_), s_):
+            if not B.fh_clear_home(B.RadioMon(s_), ctx.log, "con-key " + tags.get(s_, s_), s_):
                 ctx.log("  ⛔ con: refusing a KEYING command — FH would not clear on %s" % s_)
                 return 1
     path, out = capture(ctx, sid, cmds, secs, gap, "con_%s.txt" % who)
@@ -186,11 +185,11 @@ def _selftest():
            "plan push", "plan advert", "call to 2", "call end", "pair auto", "dmr2 ber d11", "keys press GREEN", "hop tx 5",
            "hw atx 440000 2", "rf tx 440000",
            "rf txprobe 440000", "hw apply tx", "hw txlisten 3 2 1", "hw ambecap 4 1",
-           "ctl echo go", "ctl echo replay 2"]
+           "ctl echo go", "ctl echo replay 2", "ctl bulk tx 1584 p6"]
     no = ["dmr2 stat", "dmr2 rx", "hop", "id", "sct tape dump 0 3000", "ctl ping show", "pttx", "txpwr", "rtc sync",
           "plan show", "plan", "call", "pair", "keys", "hop txt",
           "hw mode analog", "rf txs", "rf tape on", "hw apply rx", "hw applyx",   # the read-only neighbours
-          "ctl echo", "ctl echo replies off", "ctl echo golf"]
+          "ctl echo", "ctl echo replies off", "ctl echo golf", "ctl bulk", "ctl bulk rx 1584", "ctl bulk off"]
     bad = [c for c in yes if not keys_pa(c)] + [c for c in no if keys_pa(c)]
     # `@wait N`: a host wait inside one session — never sent to the radio, capped, not a keying command
     sent, slept = [], []

@@ -82,6 +82,10 @@
 #define CTLB_CSBKO_PREAMBLE 0x3Du   /* ETSI CSBKO for Preamble; stock uses 0x3d */
 #define CTLB_PREAMBLES      5u      /* stock's data-call count (check_data_burst.py reads it from the image) */
 #define CTLB_FID_STANDARD   0x00u
+/* The key bracket's bound on an open RX transaction (ctl_burst_tx.inc.c ctlb_key_begin says why it holds and why
+ * 2000 ms). Here, with the transport's shared constants, because the pairing sizes its REPLY re-air gap from it
+ * (pair_wire.inc.c PAIR_RB_GAP_MS) and the pairing's host test builds without the emission layer. */
+#define CTLB_RXHOLD_MAX_MS  2000u
 
 /* The preamble CSBK, byte-for-byte as stock's CSBK builder lays it out. `to_follow` is the number
  * of bursts the receiver should still expect after this one. */
@@ -215,6 +219,93 @@ static unsigned ctlb_burst(uint8_t *out, uint8_t fp, const uint8_t *body, uint8_
     return 3u + len;
 }
 
+/* ── BULK (#129): one long blob in the same over, after the message ──────────────────────────────────────────────
+ * The hybrid pairing sends an ML-KEM-1024 encapsulation key (1,568 B) one way and a ciphertext (1,568 B) the other,
+ * each with a 16-byte integrity trailer: twenty times a pairing frame, and far past one data message (CTLB_MAX_MSG).
+ * They air in the SAME keyed over as the pairing frame, right after its blocks, as SEGMENTS. Each segment is an
+ * ordinary confirmed data message — header, unit blocks, and the block the SCT's CRC-32 lands in — whose header differs
+ * from control's in three fields: SAP 9 (ETSI "proprietary packet data") instead of 4, A = 0 (no Response is owed: a
+ * lost block is recovered by the pairing's own repeat airings), and N(S) = the segment's index.
+ *
+ * EVERY BLOCK CHECKS ITSELF. Its 10 payload bytes are one UNIT — 8 bytes of the blob — and a CRC-16 over (session,
+ * segment, index, those 8 bytes); the session, segment and index are not aired, both ends know them. Measured on the
+ * bench 2026-12-04 (#129 S2a, 25b04fd7; 24 airings, both directions, two power levels): the SCT gives no per-block
+ * verdict (its bit 6 marked correct and wrong blocks alike, and it delivers every CRC-9 as zero), ~1 % of received blocks
+ * were wrong, and a router that trusted a block's DBSN or its segment's header lost up to 193 blocks to one bad DBSN.
+ * So the receiver places a block wherever its CRC checks — a lost header or a wrong DBSN costs that block, never its
+ * segment — and a wrong block is never kept. Unit u (blob bytes u*8 .. u*8+7, zero past the end) airs as segment
+ * u / CTLB_BULK_UNITS_SEG, DBSN u % CTLB_BULK_UNITS_SEG. */
+#define CTLB_SAP_BULK       0x90u                                         /* SAP 9, byte1's high nibble */
+#define CTLB_BULK_UNIT      8u                                            /* blob bytes per block */
+#define CTLB_BULK_UNITS_SEG 63u                                           /* unit blocks per segment; + the CRC-32 one */
+#define CTLB_BULK_MAX       1600u                                         /* ek or ct (1,568) + its trailer (16) */
+#define CTLB_BULK_NUNITS(len) (((len) + CTLB_BULK_UNIT - 1u) / CTLB_BULK_UNIT)
+#define CTLB_BULK_NSEG(len)  ((CTLB_BULK_NUNITS(len) + CTLB_BULK_UNITS_SEG - 1u) / CTLB_BULK_UNITS_SEG)
+_Static_assert(CTLB_BULK_UNIT + 2u == CTLB_CONF_PAY, "a unit and its CRC-16 fill a confirmed block's payload");
+_Static_assert(CTLB_BULK_NSEG(CTLB_BULK_MAX) <= 8u, "a segment's index travels in the 3-bit N(S)");
+_Static_assert(CTLB_BULK_UNITS_SEG + 1u <= 128u, "a block's index in its segment travels in the 7-bit DBSN");
+typedef struct ctlb_bulk_tail { const uint8_t *data; unsigned len; uint8_t sess; } ctlb_bulk_tail;   /* a blob aired after the message */
+
+/* CRC-16/CCITT-FALSE (poly 0x1021, init 0xFFFF) over session, segment, index and the unit: an RF check, not a MAC — the
+ * pairing's transcript hash and key confirmation are what an attacker meets. */
+static uint16_t ctlb_bulk_crc(uint8_t sess, unsigned seg, unsigned idx, const uint8_t *unit)
+{
+    uint8_t pre[3]; uint16_t c = 0xFFFFu; unsigned i, b;
+    pre[0] = sess; pre[1] = (uint8_t)seg; pre[2] = (uint8_t)idx;
+    for (i = 0; i < 3u + CTLB_BULK_UNIT; i++) {
+#ifndef CTLB_FAULT_BULK_CRC_NO_SEG      /* R-C3: the CRC ignores the segment (a header-less block lands anywhere) */
+        uint8_t x = i < 3u ? pre[i] : unit[i - 3u];
+#else
+        uint8_t x = i < 3u ? (i == 1u ? 0u : pre[i]) : unit[i - 3u];
+#endif
+        c = (uint16_t)(c ^ ((uint16_t)x << 8));
+        for (b = 0; b < 8u; b++) c = (uint16_t)((c & 0x8000u) ? (((unsigned)c << 1) ^ 0x1021u) : ((unsigned)c << 1));
+    }
+    return c;
+}
+/* the unit blocks in segment s of a len-byte blob (0 past the last) */
+static unsigned ctlb_bulk_seg_units(unsigned len, unsigned s)
+{
+    unsigned n = CTLB_BULK_NUNITS(len), off = s * CTLB_BULK_UNITS_SEG;
+    if (off >= n) return 0u;
+    return (n - off > CTLB_BULK_UNITS_SEG) ? CTLB_BULK_UNITS_SEG : n - off;
+}
+/* segment s as a DMR message: its unit blocks' payload bytes (the SCT's CRC-32 then takes one more block) */
+static unsigned ctlb_bulk_seg_len(unsigned len, unsigned s) { return ctlb_bulk_seg_units(len, s) * CTLB_CONF_PAY; }
+/* the bursts a bulk tail adds to the over: one header and its blocks per segment */
+static unsigned ctlb_bulk_bursts(const ctlb_bulk_tail *bt)
+{
+    unsigned s, n = 0u;
+    if (!bt) return 0u;
+    for (s = 0; s < CTLB_BULK_NSEG(bt->len); s++) n += 1u + ctlb_blocks_for(ctlb_bulk_seg_len(bt->len, s));
+    return n;
+}
+/* a bulk segment's header: control's header with SAP 9, A = 0, N(S) = the segment index, and its own pad count */
+static void ctlb_bulk_hdr_build(uint8_t h[CTLB_HDR_LEN], uint32_t dst, uint32_t src, unsigned seglen, unsigned seg,
+                                int group)
+{
+    ctlb_hdr_build(h, dst, src, (uint8_t)ctlb_blocks_for(seglen), group);
+    h[0] = (uint8_t)(h[0] & (uint8_t)~CTLB_HDR_A);
+    h[1] = (uint8_t)(CTLB_SAP_BULK | (ctlb_pad_octets(seglen) & 0x0Fu));
+    ctlb_hdr_set_ns(h, (uint8_t)seg);
+}
+/* block i of segment s: unit s*63+i with its CRC-16, or — past the units — the block the SCT's CRC-32 fills (zeros) */
+static void ctlb_bulk_block_fill(uint8_t out[CTLB_BLK_LEN], const ctlb_bulk_tail *bt, unsigned s, unsigned i)
+{
+    unsigned j, u = s * CTLB_BULK_UNITS_SEG + i;
+    uint16_t c;
+    out[0] = (uint8_t)((i & 0x7Fu) << 1);     /* DBSN<<1; bit0 left 0 for the SCT's CRC-9 */
+    out[1] = 0u;
+    for (j = 2; j < CTLB_BLK_LEN; j++) out[j] = 0u;
+    if (i >= ctlb_bulk_seg_units(bt->len, s)) return;
+    for (j = 0; j < CTLB_BULK_UNIT; j++) {
+        unsigned at = u * CTLB_BULK_UNIT + j;
+        out[2 + j] = at < bt->len ? bt->data[at] : 0u;
+    }
+    c = ctlb_bulk_crc(bt->sess, s, i, out + 2);
+    out[2 + CTLB_BULK_UNIT] = (uint8_t)(c >> 8); out[3 + CTLB_BULK_UNIT] = (uint8_t)c;
+}
+
 /* ── RX classification: exactly the switch stock runs ────────────────────────────────────────────
  * Stock's LC-burst decoder dispatches on `burst[0] & 0x0f` — the same nibble the TX builders write. This mirrors the
  * arms the firmware cares about; everything else is not ours and must be left alone rather than guessed at, because
@@ -251,6 +342,149 @@ static ctlb_class ctlb_classify(uint8_t frame_property, uint8_t *len_out)
     case CTLB_T_RATE1:  if (len_out) *len_out = 24u;          return CTLB_C_BLOCK;
     default:                                                  return CTLB_C_OTHER;
     }
+}
+
+/* FrameProperty bit 6 on receive = the SCT's "failed validation" mark (as stock reads it). */
+#define CTLB_FP_FAILED 0x40u
+
+/* ── BULK RX: the units parked as they arrive ───────────────────────────────────────────────────────────────────
+ * Runs on the RX service thread for every control-class burst, before the stash (ctlb_rx_route77). It reads a header's
+ * SAP and N(S), and checks a block's CRC-16 against at most CTLB_BULK_SEGS candidate segments, then copies 8 bytes:
+ * never blocks, never decodes a message. A bulk header (SAP 9) starts a bulk train and names the segment to try first;
+ * the train ends at the next control header or a non-data burst (a preamble, the terminator, voice). Bulk blocks NEVER
+ * reach the stash: 200 blocks would overrun its six slots and flood control's reassembly with strays. Armed (a park in the
+ * arena), a block is placed where its CRC checks — the named segment first, then the others — so a block whose header
+ * was lost still lands, and a block that checks nowhere (damaged, or the SCT's CRC-32 block) is counted and dropped. An
+ * armed receiver also tries a block that arrives OUTSIDE a train (its segment's header lost before any other): a match
+ * is ours; a control block matches a candidate with probability ~4 in 65,536 and would cost one ARQ resend. Unarmed, a
+ * block inside a train is swallowed and one outside goes to the stash as before. The SCT's bit 6 is only counted
+ * (`flag`): it is no verdict (measured on the bench, 2026-12-04). */
+#define CTLB_BULK_UNITS_MAX CTLB_BULK_NUNITS(CTLB_BULK_MAX)            /* 200 */
+#define CTLB_BULK_SEGS      CTLB_BULK_NSEG(CTLB_BULK_MAX)              /* 4 */
+#define CTLB_BULK_MAP       ((CTLB_BULK_UNITS_MAX + 7u) / 8u)
+#define CTLB_BULK_CUR_NONE  0xFFu      /* not in a bulk train */
+#define CTLB_BULK_CUR_ANY   0xFEu      /* in a bulk train whose segment is unknown (its header was flagged or odd) */
+typedef struct {
+    uint8_t  unit[CTLB_BULK_UNITS_MAX][CTLB_BULK_UNIT];  /* the blob, in order: unit u at [u] */
+    uint8_t  seen[CTLB_BULK_MAP];                        /* unit parked */
+    uint16_t len;                                        /* the blob's length in bytes: what this park expects */
+    uint8_t  sess;                                       /* the session byte its CRCs are computed with */
+} ctlb_bulk_park;
+typedef struct {
+    ctlb_bulk_park *volatile park;     /* armed when non-0: in the arena (rf.inc.c) */
+    volatile uint8_t inflight;         /* 1 while a route may still write through a `park` it loaded (ctlb_bulk_disarm) */
+    uint8_t  cur;                      /* the segment the last bulk header named, or CTLB_BULK_CUR_* */
+    uint16_t hdr, hdr_flag, hdr_bad, blk, flag, dup, conflict, crcbad, tail, moved, lone;
+    uint32_t tk_first, tk_last;        /* the first and the last unit parked */
+    uint16_t miss_n;                   /* the last park disarmed: how many units it still lacked (#139) ... */
+    uint8_t  miss[8];                  /* ... and the first of them, by index — read after a pairing gives up */
+} ctlb_bulk_rx;
+static int ctlb_bulk_seen(const ctlb_bulk_park *p, unsigned u) { return (p->seen[u >> 3] >> (u & 7u)) & 1u; }
+
+/* the segment a block's CRC places it in, trying `first` before the others; -1 when it checks nowhere */
+static int ctlb_bulk_place(const ctlb_bulk_park *p, unsigned first, unsigned dbsn, const uint8_t *pay)
+{
+    unsigned k, seg, nseg = CTLB_BULK_NSEG(p->len);
+    const uint16_t got = (uint16_t)(((uint16_t)pay[CTLB_BULK_UNIT] << 8) | pay[CTLB_BULK_UNIT + 1u]);
+    for (k = 0; k <= nseg; k++) {
+        if (k == 0u) { if (first >= nseg) continue; seg = first; }
+        else { seg = k - 1u; if (seg == first) continue; }
+        if (dbsn >= ctlb_bulk_seg_units(p->len, seg)) continue;
+#ifndef CTLB_FAULT_BULK_NO_CRC          /* R-C3: a damaged block parked -> ctlbursthost FAILS */
+        if (ctlb_bulk_crc(p->sess, seg, dbsn, pay) != got) continue;
+#endif
+        return (int)seg;
+    }
+    return -1;
+}
+
+#ifndef CTLB_BULK_ROUTE_PROBE
+#define CTLB_BULK_ROUTE_PROBE(b) ((void)0)   /* a host test's look inside a route (ctlbursthost: inflight is set here) */
+#endif
+static int ctlb_bulk_route_(ctlb_bulk_rx *b, uint8_t fp, const uint8_t *body, unsigned len, uint32_t tk)
+{
+    uint8_t blen = 0;
+    ctlb_class c = ctlb_classify(fp, &blen);
+    ctlb_bulk_park *p = b->park;
+    CTLB_BULK_ROUTE_PROBE(b);
+    if (c == CTLB_C_OTHER) { b->cur = CTLB_BULK_CUR_NONE; return 0; }   /* a preamble, terminator, voice: a train ends */
+    if (c == CTLB_C_HEADER) {
+        unsigned seg, nb;
+        if (len < CTLB_HDR_LEN || (body[0] & 0x0Fu) != CTLB_DPF_CONFIRMED || (body[1] & 0xF0u) != CTLB_SAP_BULK) {
+            b->cur = CTLB_BULK_CUR_NONE; return 0; }                     /* control's header, or a Response */
+        b->hdr++;
+        b->cur = CTLB_BULK_CUR_ANY;
+        if (fp & CTLB_FP_FAILED) { b->hdr_flag++; return 1; }           /* still a bulk train; its N(S) is not trusted */
+        seg = (body[9] >> 4) & 7u; nb = body[8] & 0x7Fu;
+        if (seg >= CTLB_BULK_SEGS || nb == 0u || nb > CTLB_BULK_UNITS_SEG + 1u) { b->hdr_bad++; return 1; }
+        b->cur = (uint8_t)seg;
+        return 1;
+    }
+    {
+        const int train = b->cur != CTLB_BULK_CUR_NONE;
+        unsigned dbsn, u, i, diff = 0u;
+        int seg;
+        if (blen != CTLB_BLK_LEN || len < CTLB_BLK_LEN) return train;      /* not a rate-1/2 block: never ours to place */
+        if (!p) return train;                                              /* unarmed: swallow a train's, pass the rest */
+        if (fp & CTLB_FP_FAILED) b->flag++;
+        dbsn = (body[0] >> 1) & 0x7Fu;
+#ifdef CTLB_FAULT_BULK_NO_LONE           /* R-C3: a block whose segment's header was lost is not tried -> ctlbursthost FAILS */
+        if (!train) return 0;
+#endif
+        seg = ctlb_bulk_place(p, train ? b->cur : CTLB_BULK_CUR_NONE, dbsn, body + 2);
+        if (seg < 0) {
+            if (!train) return 0;                                          /* not ours: a control block, to the stash */
+            if (b->cur < CTLB_BULK_SEGS && dbsn == ctlb_bulk_seg_units(p->len, b->cur)) b->tail++;  /* the CRC-32 block */
+            else b->crcbad++;
+            return 1;
+        }
+        if (!train) b->lone++;                                             /* placed with its segment's header lost */
+        else if ((unsigned)seg != b->cur) b->moved++;                      /* placed in another segment than named */
+        u = (unsigned)seg * CTLB_BULK_UNITS_SEG + dbsn;
+        if (ctlb_bulk_seen(p, u)) {
+            for (i = 0; i < CTLB_BULK_UNIT; i++) diff |= (unsigned)(p->unit[u][i] ^ body[2 + i]);
+            if (diff) b->conflict++;                                       /* two copies that both check: a CRC collision */
+            b->dup++;
+            return 1;
+        }
+        for (i = 0; i < CTLB_BULK_UNIT; i++) p->unit[u][i] = body[2 + i];
+        p->seen[u >> 3] = (uint8_t)(p->seen[u >> 3] | (1u << (u & 7u)));
+        b->blk++;
+        if (!b->tk_first) b->tk_first = tk ? tk : 1u;
+        b->tk_last = tk;
+        return 1;
+    }
+}
+/* Returns 1 when the burst was bulk (consumed here), 0 when it is control's (or not ours) and goes on to the stash.
+ * `inflight` brackets the load of `park` and every write through it: the threads are round-robin, so the console can run
+ * between the two, and a caller that disarms to wipe or re-use the park waits until no route is inside (ctlb_bulk_disarm,
+ * ctl_bulk.inc.c). Set before the load, so a route that starts after the disarm loads 0. */
+static int ctlb_bulk_route(ctlb_bulk_rx *b, uint8_t fp, const uint8_t *body, unsigned len, uint32_t tk)
+{
+    int r;
+#ifndef CTLB_FAULT_BULK_NO_INFLIGHT      /* R-C3: the route never says it is inside -> ctlbursthost t_bulk_route FAILS */
+    b->inflight = 1u;
+#endif
+    r = ctlb_bulk_route_(b, fp, body, len, tk);
+    b->inflight = 0u;
+    return r;
+}
+/* units parked of the park's blob; complete when it equals CTLB_BULK_NUNITS(p->len) */
+static unsigned ctlb_bulk_have(const ctlb_bulk_park *p)
+{ unsigned u, n = 0u; for (u = 0; u < CTLB_BULK_NUNITS(p->len); u++) n += (unsigned)ctlb_bulk_seen(p, u); return n; }
+/* The units the park still lacks: their count, and the first `max` of them by index into out[]. #139: a join stalled
+ * one unit short through four airings (197 of 198 parked, 489 duplicates) — a unit lost every airing is systematic, and
+ * WHICH unit (a block position, or the bytes it carries) is the next question; the count alone cannot answer it. */
+static unsigned ctlb_bulk_missing(const ctlb_bulk_park *p, uint8_t *out, unsigned max)
+{
+    unsigned u, n = 0u;
+    for (u = 0; u < CTLB_BULK_NUNITS(p->len); u++)
+#ifndef CTLB_FAULT_MISS_COUNTS_SEEN        /* R-C3: the list names the units it HAS -> ctlbursthost t_bulk_route FAILS */
+        if (!ctlb_bulk_seen(p, u)) { if (n < max) out[n] = (uint8_t)u; n++; }
+#else
+        if (ctlb_bulk_seen(p, u)) { if (n < max) out[n] = (uint8_t)u; n++; }
+#endif
+    return n;
 }
 
 /* ── RX reassembly ───────────────────────────────────────────────────────────────────────────── */
