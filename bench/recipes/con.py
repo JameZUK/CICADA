@@ -50,8 +50,9 @@ KEYING = ("dmr2 tx", "ptt", "rf keydown", "ctl send", "ctl ping", "pb advert", "
           "hw atx", "rf tx",
           # the pairing beacon and a single offer (pair_wire.inc.c)
           "pair beacon", "pair offer",
-          # the mastership grant: bpw_service airs CFG_GRANT (BPW_GRANT_TRIES) as soon as `plan grant` arms it
-          "plan grant",
+          # the mastership grant: bpw_service airs CFG_GRANT (BPW_GRANT_TRIES) as soon as `plan grant` arms it; and the
+          # registry, which bpw_service airs to the net on its next quiet pass (bandplan_store.inc.c `plan net send`)
+          "plan grant", "plan net send",
           # four that reach hw_apply(HW_TX): the drive probe (APC 0x30, ~3 s), `hw apply tx` (5 s), and the two SCT
           # instruments whose `pa` argument keys (taken whole: the FH clear is harmless on their listen-only form, a
           # missed key is not)
@@ -185,9 +186,9 @@ def _selftest():
            "plan push", "plan advert", "call to 2", "call end", "pair auto", "dmr2 ber d11", "keys press GREEN", "hop tx 5",
            "hw atx 440000 2", "rf tx 440000",
            "rf txprobe 440000", "hw apply tx", "hw txlisten 3 2 1", "hw ambecap 4 1",
-           "ctl echo go", "ctl echo replay 2", "ctl bulk tx 1584 p6"]
+           "ctl echo go", "ctl echo replay 2", "ctl bulk tx 1584 p6", "plan net send"]
     no = ["dmr2 stat", "dmr2 rx", "hop", "id", "sct tape dump 0 3000", "ctl ping show", "pttx", "txpwr", "rtc sync",
-          "plan show", "plan", "call", "pair", "keys", "hop txt",
+          "plan show", "plan", "call", "pair", "keys", "hop txt", "plan net", "plan net sender",
           "hw mode analog", "rf txs", "rf tape on", "hw apply rx", "hw applyx",   # the read-only neighbours
           "ctl echo", "ctl echo replies off", "ctl echo golf", "ctl bulk", "ctl bulk rx 1584", "ctl bulk off"]
     bad = [c for c in yes if not keys_pa(c)] + [c for c in no if keys_pa(c)]

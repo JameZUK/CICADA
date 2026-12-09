@@ -128,6 +128,7 @@ static void cd_note(uint8_t fid, uint8_t len){ (void)fid; (void)len; }
  * here). Stubbed inert: the routing is not what these tests measure. (Inbound 0x43 is the SCT's TX ready-for-next, not a
  * delivery.) */
 static void ctlb_rx_route77(const uint8_t *b, int n){ (void)b; (void)n; }
+static void rxo_touch(uint8_t what){ (void)what; }   /* stub: the receive log (ctl_burst_rx.inc.c) */
 
 /* call_wire.inc.c is not part of this host test; sct.inc.c's lc77_note calls into it. No-op stub: the call accept decision
  * is proven against the real functions in callhost/callfsmhost, not here. */

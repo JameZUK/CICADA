@@ -106,12 +106,13 @@ manifest then writes itself, and the gate refuses a tool that has none.
 | `check_wdt_raw.py` | check_wdt_raw — nothing may reload the watchdog by hand except the wdt_* helpers and the tick. |
 | `check_ztext.py` | check_ztext — prove the compressed console text prints exactly what the source literals say, call by call. |
 
-## Bench recipes (77)
+## Bench recipes (78)
 
 | file | purpose |
 |---|---|
 | `accept.py` | accept — is a radio we have never run fit to use? Per-unit acceptance of a NEW unit, against the bench's reference radio. |
 | `audiotest.py` | audiotest — GROUND-TRUTH ear test of the monitor RX: start a listen, unplug the RX, key the TX, judge by ear. |
+| `bootarm.py` | bootarm — reboot bench radios n times, in parallel, and classify every boot's DMR arm from its HPI ring (idle? restart?). |
 | `bootrx.py` | bootrx — after a BOOT and nothing else, does the radio actually receive? |
 | `bootstate.py` | bootstate — READ-ONLY: what state did a radio come up in? Build, clock, links, faults, last TX. |
 | `caldump.py` | caldump — READ-ONLY dump of the per-unit NAND calibration blob from BOTH radios, and a DIFF. |
@@ -154,7 +155,7 @@ manifest then writes itself, and the gate refuses a tool that has none.
 | `pttdisable.py` | pttdisable — turn front-panel PTT keying OFF on both radios. SAFETY MITIGATION, non-keying. |
 | `qualify.py` | qualify — does the CURRENTLY FLASHED build produce working calls? Run this BEFORE measuring anything. |
 | `rearmrx.py` | rearmrx — does A DECODE an INCOMING call AFTER its OWN over + re-arm? The test the trace cannot do. |
-| `rescue.py` | rescue — patient, sync-free console probe for a radio that enumerates but will not talk. |
+| `rescue.py` | rescue — bring a bench radio back without the operator, from off USB (port, hub, host) or from a silent console. |
 | `retuneband.py` | retuneband — does a CROSS-BAND retune (VHF<->UHF) fail to lock where a same-band one does not? Non-keying. |
 | `rfarrive.py` | rfarrive — does RF actually REACH the receiver while the BACKGROUND SERVICE drives it? |
 | `rtcskew.py` | rtcskew — measure (and optionally correct) the RTC difference between the two radios. Non-keying. |
@@ -188,7 +189,7 @@ manifest then writes itself, and the gate refuses a tool that has none.
 | `wdgrx.py` | wdgrx — is the PLL WATCHDOG re-calibrating the VCO out from under the receiver? |
 | `wdtproof.py` | wdtproof — PROVE THE INDEPENDENT WATCHDOG ACTUALLY BITES. |
 
-## Tools (80)
+## Tools (79)
 
 | file | purpose |
 |---|---|
@@ -266,7 +267,6 @@ manifest then writes itself, and the gate refuses a tool that has none.
 | `tsacarrier.py` | tsacarrier.py — measure the TX carrier with the TINYSA, the project's designated frequency authority. |
 | `tu_coupling.py` | tu_coupling.py — measure what splitting the monitor's amalgamation TU would actually cost. |
 | `txrx_census.py` | txrx_census.py — enumerate the monitor's TX/RX paths and their SAFETY INTERLOCKS, |
-| `usb_portpower.py` | usb_portpower — cut and restore VBUS on one USB port, to POWER CYCLE a wedged radio. |
 | `vlc_pair.py` | vlc_pair.py — capture one PASS burst and one FAIL burst of the SAME build on the SAME radio. |
 | `vlc_rate.py` | vlc_rate.py — measure the Voice LC Header PASS RATE, with enough n to mean something. |
 | `wirehost_check.py` | wirehost_check.py — Tier 2 gate: run the host SCT wire harness and assert two things. |

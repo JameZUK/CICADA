@@ -29,11 +29,11 @@ static void t_constants(void)
     CK((CTLB_FP_RATE12 & 0x30u) == 0, "blocks must be DATA class (bits 5-4 clear)");
 }
 
-/* 2. header build/parse — every field, and the exact byte positions the D878 uses */
+/* 2. header build — every field, and the exact byte positions the D878 uses (v2's parse: t_v2_header) */
 static void t_header(void)
 {
     uint8_t h[CTLB_HDR_LEN];
-    uint32_t dst, src; uint8_t blocks, group;
+    uint32_t dst, src; unsigned k; uint8_t ns, group, resp;
 
     ctlb_hdr_build(h, 0x123456u, 0xABCDEFu, 4, 0);
     CK((h[0] & 0x0Fu) == CTLB_DPF_CONFIRMED, "DPF byte0 = 0x%02x (confirmed 0x3)", h[0]);
@@ -44,26 +44,21 @@ static void t_header(void)
     CK(h[5]==0xAB && h[6]==0xCD && h[7]==0xEF, "src at bytes 5-7: %02x %02x %02x", h[5],h[6],h[7]);
     CK(h[8] == (0x80u | 4u), "blocks-to-follow = 0x80|count (stock 0x84 for 4), got 0x%02x", h[8]);
 
-    CK(ctlb_hdr_parse(h, &dst, &src, &blocks, &group) == 1, "parses");
-    CK(dst == 0x123456u && src == 0xABCDEFu, "round-trip addresses %06x/%06x", dst, src);
-    CK(blocks == 4u && group == 0u, "round-trip blocks=%u group=%u", blocks, group);
-
     ctlb_hdr_build(h, 0xFFFFFFu, 1u, 1, 1);
     CK((h[0] & 0x80u) != 0, "group call sets G/I");
-    CK(ctlb_hdr_parse(h, &dst, &src, &blocks, &group) && group == 1u, "group round-trips");
-    CK(dst == 0xFFFFFFu, "the 24-bit broadcast address survives, got %06x", dst);
+    CK(h[2]==0xFF && h[3]==0xFF && h[4]==0xFF, "the 24-bit broadcast address survives: %02x %02x %02x", h[2],h[3],h[4]);
 
-    /* a foreign DPF must be refused, not parsed with our layout assumed (0x03 confirmed is ours) */
-    ctlb_hdr_build(h, 1, 2, 1, 0);
+    /* the receive side parses only v2 (transport v2, #146): a foreign DPF and nonsense block counts on an otherwise
+     * valid v2 header must be refused, not parsed with our layout assumed */
+    ctlb_v2_hdr_build(h, 1, 2, 4u, 0u, 0, 1);
+    CK(ctlb_v2_hdr_parse(h, &dst, &src, &k, &ns, &group, &resp) == 1, "the unaltered v2 header parses (the control)");
     h[0] = (uint8_t)((h[0] & 0xF0u) | CTLB_DPF_UNCONFIRMED);   /* DPF 2 = unconfirmed, not ours */
-    CK(ctlb_hdr_parse(h, &dst, &src, &blocks, &group) == 0, "a foreign DPF must be refused");
-
-    /* nonsense block counts must be refused, not trusted */
-    ctlb_hdr_build(h, 1, 2, 1, 0); h[8] = 0;            /* 0 blocks */
-    CK(ctlb_hdr_parse(h, &dst, &src, &blocks, &group) == 0, "0 blocks refused");
-    ctlb_hdr_build(h, 1, 2, 1, 0); h[8] = (uint8_t)(0x80u | 63u);
-    CK(ctlb_hdr_parse(h, &dst, &src, &blocks, &group) == 0,
-       "63 blocks exceeds our buffer and must be refused");
+    CK(ctlb_v2_hdr_parse(h, &dst, &src, &k, &ns, &group, &resp) == 0, "a foreign DPF must be refused");
+    ctlb_v2_hdr_build(h, 1, 2, 4u, 0u, 0, 1); h[8] = 0;            /* 0 blocks */
+    CK(ctlb_v2_hdr_parse(h, &dst, &src, &k, &ns, &group, &resp) == 0, "0 blocks refused");
+    ctlb_v2_hdr_build(h, 1, 2, 4u, 0u, 0, 1); h[8] = (uint8_t)(0x80u | (CTLB_V2_BLOCKS(CTLB_V2_MAXK) + 1u));
+    CK(ctlb_v2_hdr_parse(h, &dst, &src, &k, &ns, &group, &resp) == 0,
+       "more blocks than the largest v2 message exceeds the row store and must be refused");
 }
 
 /* 3. segmentation arithmetic — the boundaries are where this goes wrong */
@@ -81,20 +76,20 @@ static void t_segment(void)
            "blocks_for(%u) = %u, want %u", C[i].len, ctlb_blocks_for(C[i].len), C[i].want);
     CK(ctlb_blocks_for(CTLB_MAX_MSG) <= CTLB_MAX_BLOCKS, "the max message must fit the buffer");
 
-    /* CONFIRMED block body = {DBSN<<1, 0, 10 payload}; the tail must be ZERO-padded, not stack rubbish */
-    uint8_t msg[13], blk[CTLB_BLK_LEN];
+    /* a v2 airing's blocks (#146) = {DBSN<<1, 0, 8 row bytes, CRC-16}; a short last row ZERO-padded, then the SCT's
+     * CRC-32 block at DBSN 127 */
+    uint8_t msg[13], blk[CTLB_V2_BLOCKS(CTLB_V2_MAXK)][CTLB_BLK_LEN], pre[5];
     for (unsigned i = 0; i < 13; i++) msg[i] = (uint8_t)(i + 1);
     memset(blk, 0xAA, sizeof blk);
-    ctlb_block_fill(blk, msg, 13, 1);                    /* block 1: DBSN=1, payload = msg[10..] */
-    CK(blk[0] == (1u << 1), "block 1 DBSN<<1 in byte0, got 0x%02x", blk[0]);
-    CK(blk[1] == 0u, "CRC-9 slot (byte1) zeroed for the SCT, got 0x%02x", blk[1]);
-    CK(blk[2] == 11u && blk[3] == 12u && blk[4] == 13u, "payload = msg[10..12] (11 12 13)");
-    for (unsigned i = 5; i < CTLB_BLK_LEN; i++)
-        CK(blk[i] == 0u, "tail byte %u must be zero-padded, got 0x%02x", i, blk[i]);
-    ctlb_block_fill(blk, msg, 13, 0);                    /* block 0: DBSN=0, payload = msg[0..9] */
-    CK(blk[0] == 0u && blk[1] == 0u, "block 0 DBSN=0, CRC slot zeroed");
-    for (unsigned i = 0; i < CTLB_CONF_PAY; i++)
-        CK(blk[2 + i] == (uint8_t)(i + 1), "block 0 payload byte %u = %u", i, blk[2 + i]);
+    CK(ctlb_v2_blocks(blk, msg, 13, 0x010203u, 1u, 0u) == CTLB_V2_BLOCKS(2u), "13 B = 2 rows + 3 parity + the CRC block");
+    CK(blk[0][0] == 0u && blk[0][1] == 0u && blk[1][0] == (1u << 1), "rows at DBSN 0 and 1, the CRC-9 slot zeroed");
+    for (unsigned i = 0; i < 8u; i++) CK(blk[0][2 + i] == (uint8_t)(i + 1), "row 0 byte %u = msg[%u]", i, i);
+    CK(blk[1][2] == 9u && blk[1][6] == 13u && blk[1][7] == 0u && blk[1][9] == 0u, "row 1 = msg[8..12], zero-padded");
+    CK(ctlb_row_crc(pre, ctlb_v2_pre(pre, 0x010203u, 1u, 2u, 1u), blk[1] + 2)
+       == (uint16_t)((blk[1][10] << 8) | blk[1][11]), "row 1's CRC-16 binds (sender, N(S), k, its position)");
+    CK(blk[5][0] == (uint8_t)(CTLB_V2_TAIL_DBSN << 1) && blk[5][11] == 0u, "the CRC-32 block: DBSN 127, zeros");
+    CK(!ctlb_v2_blocks(blk, msg, 0, 1u, 0u, 0u) && !ctlb_v2_blocks(blk, msg, CTLB_MAX_MSG + 1u, 1u, 0u, 0u),
+       "an empty or oversize message has no blocks");
 }
 
 /* 4. the burst wrapper — the shape voice.inc.c already uses */
@@ -114,74 +109,7 @@ static void t_burst(void)
     CK(out[n] == 0x5A, "must not write past the burst");
 }
 
-/* 5. reassembly */
-static void t_reassembly(void)
-{
-    ctlb_rx r; uint8_t h[CTLB_HDR_LEN], blk[CTLB_BLK_LEN], msg[45];
-    unsigned i, nb;
-    for (i = 0; i < 45; i++) msg[i] = (uint8_t)(i * 7u + 3u);
-    nb = ctlb_blocks_for(45);
-
-    /* a block before any header is a stray, not a crash */
-    ctlb_rx_init(&r);
-    memset(blk, 0, sizeof blk);
-    CK(ctlb_rx_block(&r, blk, 0) == 0, "stray block");
-    CK(r.n_stray == 1 && r.got == 0, "counted, nothing stored");
-
-    /* in-order */
-    ctlb_rx_init(&r);
-    ctlb_hdr_build(h, 0x0000AAu, 0x0000BBu, (uint8_t)nb, 0);
-    CK(ctlb_rx_header(&r, h) == 1, "header accepted");
-    CK(r.want == nb && r.active, "want=%u active=%u", r.want, r.active);
-    for (i = 0; i < nb; i++) {
-        ctlb_block_fill(blk, msg, 45, i);
-        int done = ctlb_rx_block(&r, blk, i);
-        CK(done == (i == nb - 1u), "done flag at block %u = %d", i, done);
-    }
-    CK(!r.active && r.n_done == 1, "complete");
-    CK(memcmp(r.buf, msg, 45) == 0, "★ the reassembled message must be byte-identical");
-    for (i = 45; i < ctlb_rx_len(&r); i++) CK(r.buf[i] == 0, "padding byte %u must be zero", i);
-    CK(r.src == 0x0000BBu && r.dst == 0x0000AAu, "addresses carried through");
-
-    /* out of order — the air does not promise order; the DBSN places each block correctly (nb=5) */
-    ctlb_rx_init(&r); ctlb_rx_header(&r, h);
-    { const unsigned ord[] = {4, 1, 3, 0, 2};
-      for (i = 0; i < nb; i++) {
-          ctlb_block_fill(blk, msg, 45, ord[i]);
-          ctlb_rx_block(&r, blk, ord[i]);
-      } }
-    CK(r.n_done == 1 && memcmp(r.buf, msg, 45) == 0, "★ out-of-order reassembly must still match");
-
-    /* a duplicate must not count toward completion */
-    ctlb_rx_init(&r); ctlb_rx_header(&r, h);
-    ctlb_block_fill(blk, msg, 45, 0);
-    CK(ctlb_rx_block(&r, blk, 0) == 0, "first copy");
-    CK(ctlb_rx_block(&r, blk, 0) == 0, "duplicate");
-    CK(r.got == 1 && r.n_dup == 1, "★ a duplicate must not advance got (got=%u dup=%u)",
-       r.got, r.n_dup);
-
-    /* an out-of-range DBSN must be refused, never written past the buffer (the DBSN, not the idx arg, indexes a confirmed
-     * block) */
-    ctlb_rx_init(&r); ctlb_rx_header(&r, h);
-    blk[0] = (uint8_t)(nb << 1);            /* DBSN == want */
-    CK(ctlb_rx_block(&r, blk, 0) == 0, "DBSN == want refused");
-    blk[0] = (uint8_t)(0x7Fu << 1);         /* DBSN == 127 */
-    CK(ctlb_rx_block(&r, blk, 0) == 0, "wild DBSN refused");
-    CK(r.n_overrun == 2, "counted, got %u", r.n_overrun);
-
-    /* a second header abandons the first message rather than mixing them */
-    ctlb_rx_init(&r); ctlb_rx_header(&r, h);
-    ctlb_block_fill(blk, msg, 45, 0); ctlb_rx_block(&r, blk, 0);
-    CK(r.got == 1, "one block in");
-    CK(ctlb_rx_header(&r, h) == 1, "second header");
-    CK(r.got == 0 && r.seen == 0, "★ a restart must discard the partial message");
-
-    /* a malformed header must not start anything (DPF 0x02 unconfirmed is foreign to us) */
-    ctlb_rx_init(&r);
-    h[0] = (uint8_t)((h[0] & 0xF0u) | CTLB_DPF_UNCONFIRMED);
-    CK(ctlb_rx_header(&r, h) == 0, "bad header refused");
-    CK(!r.active && r.n_bad_hdr == 1, "counted, not active");
-}
+/* 5. reassembly — transport v2's (#146): t_v2_* below */
 
 /* 6. end-to-end: segment then reassemble every length we care about */
 static void t_roundtrip(void)
@@ -189,15 +117,17 @@ static void t_roundtrip(void)
     const unsigned LENS[] = { 1, 10, 11, 29, 45, 76 };   /* confirmed capacity is CTLB_MAX_MSG = 76 */
     for (unsigned k = 0; k < sizeof LENS / sizeof LENS[0]; k++) {
         unsigned len = LENS[k], nb = ctlb_blocks_for(len), i;
-        uint8_t msg[CTLB_MAX_MSG], h[CTLB_HDR_LEN], blk[CTLB_BLK_LEN];
-        ctlb_rx r;
+        uint8_t msg[CTLB_MAX_MSG], h[CTLB_HDR_LEN], blk[CTLB_V2_BLOCKS(CTLB_V2_MAXK)][CTLB_BLK_LEN];
+        ctlb_rx r; int ready = 0;
+        (void)nb;
         for (i = 0; i < len; i++) msg[i] = (uint8_t)(i * 31u + k);
         ctlb_rx_init(&r);
-        ctlb_hdr_build(h, 0x00FF01u, 0x00FF02u, (uint8_t)nb, 0);
-        CK(ctlb_rx_header(&r, h) == 1, "len %u: header", len);
-        for (i = 0; i < nb; i++) { ctlb_block_fill(blk, msg, len, i); ctlb_rx_block(&r, blk, i); }
-        CK(r.n_done == 1, "len %u: completed", len);
+        ctlb_v2_hdr_build(h, 0x00FF01u, 0x00FF02u, (len + 7u) / 8u, 3u, 0, 1);
+        CK(ctlb_v2_rx_header(&r, h, 0u) == 1, "len %u: header", len);
+        for (i = 0; i < ctlb_v2_blocks(blk, msg, len, 0x00FF02u, 3u, 0u); i++) if (ctlb_v2_rx_block(&r, blk[i], 0u)) ready = 1;
+        CK(ready && ctlb_rx_complete(&r) && ctlb_rx_len(&r) >= len, "len %u: completed (%u B)", len, ctlb_rx_len(&r));
         CK(memcmp(r.buf, msg, len) == 0, "★ len %u: round-trip must be byte-identical", len);
+        CK(r.dst == 0x00FF01u && r.src == 0x00FF02u && r.ns == 3u && r.resp, "len %u: the header's fields kept for the ACK", len);
     }
 }
 
@@ -241,7 +171,7 @@ static void t_classify(void)
  * encoding. */
 static void t_response(void)
 {
-    uint8_t h[CTLB_HDR_LEN]; uint32_t d, s; uint8_t c, t, b, g;
+    uint8_t h[CTLB_HDR_LEN]; uint32_t d, s; unsigned k; uint8_t c, t, n, g, r;
     ctlb_resp_build(h, 0x105E6Fu, 0x107A8Bu, 0x4u, CTLB_RESP_ACK_CLS, CTLB_RESP_ACK_TYP, 0u);
     CK(h[0] == 0x01, "byte0 = DPF 1, individual, A=0: %02x", h[0]);
     CK(h[1] == 0x40, "byte1 = SAP<<4: %02x", h[1]);
@@ -253,30 +183,34 @@ static void t_response(void)
     ctlb_resp_build(h, 1, 2, 4, CTLB_RESP_NACK_CLS, CTLB_RESP_NACK_TYP, 5u);
     CK(h[9] == (uint8_t)((1u << 6) | (1u << 3) | 5u), "NACK class/type + N(S): %02x", h[9]);
     /* the two header kinds must refuse each other: a Response is not a data header, and vice versa */
-    CK(!ctlb_hdr_parse(h, &d, &s, &b, &g), "a data-header parse refuses a Response");
+    CK(!ctlb_v2_hdr_parse(h, &d, &s, &k, &n, &g, &r), "a data-header parse refuses a Response");
     ctlb_hdr_build(h, 1, 2, 3, 0);
     CK(!ctlb_resp_parse(h, &d, &s, &c, &t), "a Response parse refuses a data header");
 }
 
 /* 9. BULK (#129): self-checked units, the segment header, and the receive router that places a block by its CRC */
-static uint8_t g_blob[CTLB_BULK_MAX];
+static uint8_t g_blob[CTLB_BULK_MAX], g_par[CTLB_BULK_PARB];   /* the blob and its parity units (#160) */
 #define SESS 0x3Cu
 static uint8_t bulk_pat(unsigned i) { return (uint8_t)(i * 37u + (i >> 8) * 11u + 0x5Au); }
 static void t_bulk_hdr(void)
 {
     uint8_t h[CTLB_HDR_LEN], blk[CTLB_BLK_LEN];
-    ctlb_bulk_tail bt = { g_blob, 1584u, SESS };
+    ctlb_bulk_tail bt = { g_blob, 1584u, SESS, g_par };
     unsigned i;
     for (i = 0; i < CTLB_BULK_MAX; i++) g_blob[i] = bulk_pat(i);
-    CK(CTLB_BULK_NUNITS(1584u) == 198u && CTLB_BULK_NSEG(1584u) == 4u, "1584 B = 198 units in 4 segments");
-    CK(ctlb_bulk_seg_units(1584u, 0) == 63u && ctlb_bulk_seg_units(1584u, 3) == 9u && ctlb_bulk_seg_units(1584u, 4) == 0u,
-       "63 + 63 + 63 + 9 units");
+    CK(ctlb_bulk_par_make(g_blob, 1584u, g_par) == 0, "the parity units are made");
+    CK(ctlb_bulk_par_make(g_blob, 0u, g_par) != 0 && ctlb_bulk_par_make(g_blob, CTLB_BULK_MAX + 1u, g_par) != 0
+       && ctlb_bulk_par_make(0, 1584u, g_par) != 0, "a length the code cannot carry, or no data, makes none");
+    CK(CTLB_BULK_NUNITS(1584u) == 198u && CTLB_BULK_TUNITS(1584u) == 230u && CTLB_BULK_NSEG(1584u) == 4u,
+       "1584 B = 198 data + 32 parity units in 4 segments");
+    CK(ctlb_bulk_seg_units(1584u, 0) == 63u && ctlb_bulk_seg_units(1584u, 3) == 41u && ctlb_bulk_seg_units(1584u, 4) == 0u,
+       "63 + 63 + 63 + 41 units (the last: 9 data + 32 parity)");
     CK(ctlb_blocks_for(ctlb_bulk_seg_len(1584u, 0)) == 64u, "a full segment is 63 unit blocks + the SCT's CRC-32 block");
-    CK(ctlb_bulk_bursts(&bt) == 4u + 64u * 3u + 10u, "bursts = 4 headers + 202 blocks (%u)", ctlb_bulk_bursts(&bt));
+    CK(ctlb_bulk_bursts(&bt) == 4u + 64u * 3u + 42u, "bursts = 4 headers + 234 blocks (%u)", ctlb_bulk_bursts(&bt));
     CK(ctlb_bulk_bursts(0) == 0u, "no tail, no bursts");
     ctlb_bulk_hdr_build(h, 0x000009u, 0x107A8Bu, ctlb_bulk_seg_len(1584u, 3), 3u, 1);
     CK((h[0] & 0x0Fu) == CTLB_DPF_CONFIRMED && (h[0] & CTLB_HDR_A) == 0u, "confirmed data, A = 0");
-    CK((h[1] & 0xF0u) == CTLB_SAP_BULK && (h[8] & 0x7Fu) == 10u && ((h[9] >> 4) & 7u) == 3u, "SAP 9, 10 blocks, N(S) 3");
+    CK((h[1] & 0xF0u) == CTLB_SAP_BULK && (h[8] & 0x7Fu) == 42u && ((h[9] >> 4) & 7u) == 3u, "SAP 9, 42 blocks, N(S) 3");
     /* a unit block: DBSN, the 8 blob bytes, the CRC-16 over (session, segment, index, unit) */
     ctlb_bulk_block_fill(blk, &bt, 2u, 5u);
     CK(blk[0] == (5u << 1) && blk[1] == 0u, "DBSN 5, CRC-9 slot zero");
@@ -284,8 +218,14 @@ static void t_bulk_hdr(void)
     CK((((unsigned)blk[10] << 8) | blk[11]) == ctlb_bulk_crc(SESS, 2u, 5u, blk + 2), "its CRC-16 follows");
     CK(ctlb_bulk_crc(SESS, 2u, 5u, blk + 2) != ctlb_bulk_crc(SESS, 1u, 5u, blk + 2), "the CRC depends on the segment");
     CK(ctlb_bulk_crc(SESS, 2u, 5u, blk + 2) != ctlb_bulk_crc(SESS ^ 1u, 2u, 5u, blk + 2), "... and on the session");
+    /* #160: past the data, the parity units — unit 198 is parity unit 0, checked like any unit */
     ctlb_bulk_block_fill(blk, &bt, 3u, 9u);
-    { int z = 1; for (i = 2; i < CTLB_BLK_LEN; i++) z &= blk[i] == 0u; CK(z && blk[0] == (9u << 1), "past the units: the CRC-32 block, zeros"); }
+    CK(blk[0] == (9u << 1) && memcmp(blk + 2, g_par, 8) == 0, "★ #160 segment 3 block 9 is parity unit 0");
+    CK((((unsigned)blk[10] << 8) | blk[11]) == ctlb_bulk_crc(SESS, 3u, 9u, blk + 2), "its CRC-16 follows, as a data unit's");
+    ctlb_bulk_block_fill(blk, &bt, 3u, 40u);
+    CK(memcmp(blk + 2, g_par + 31u * 8u, 8) == 0, "segment 3 block 40 is parity unit 31, the last");
+    ctlb_bulk_block_fill(blk, &bt, 3u, 41u);
+    { int z = 1; for (i = 2; i < CTLB_BLK_LEN; i++) z &= blk[i] == 0u; CK(z && blk[0] == (41u << 1), "past the units: the CRC-32 block, zeros"); }
     /* the last unit is zero-padded past the blob */
     { ctlb_bulk_tail t2 = { g_blob, 1583u, SESS };
       ctlb_bulk_block_fill(blk, &t2, 3u, 8u);
@@ -304,8 +244,9 @@ static void bulk_reset(int armed, unsigned len)
 static void air_seg(unsigned s, unsigned len, uint8_t sess, int hdr, unsigned lose_lo, unsigned lose_hi, int hit_i, unsigned hit_byte)
 {
     uint8_t h[CTLB_HDR_LEN], blk[CTLB_BLK_LEN];
-    ctlb_bulk_tail bt = { g_blob, len, sess };
+    ctlb_bulk_tail bt = { g_blob, len, sess, g_par };
     unsigned nb = ctlb_blocks_for(ctlb_bulk_seg_len(len, s)), i;
+    (void)ctlb_bulk_par_make(g_blob, len, g_par);
     ctlb_bulk_hdr_build(h, 9u, 0x107A8Bu, ctlb_bulk_seg_len(len, s), s, 1);
     if (hdr) CK(feed(CTLB_FP_HEADER, h, CTLB_HDR_LEN) == 1, "a bulk header is the router's");
     for (i = 0; i < nb; i++) {
@@ -338,16 +279,19 @@ static void t_bulk_route(void)
     air_all(L, SESS);
     CK(g_b.hdr == 4u && g_b.blk == 0u, "unarmed: 4 headers seen, nothing parked (hdr %u blk %u)", g_b.hdr, g_b.blk);
     CK(feed(CTLB_T_TERM, term, 9u) == 0 && g_b.cur == CTLB_BULK_CUR_NONE, "the terminator ends the train");
-    ctlb_block_fill(cb, msg, 20u, 0u);
+    { uint8_t vb[CTLB_V2_BLOCKS(CTLB_V2_MAXK)][CTLB_BLK_LEN];          /* a control message's v2 row */
+      ctlb_v2_blocks(vb, msg, 20u, 0x123456u, 0u, 0u); memcpy(cb, vb[0], CTLB_BLK_LEN); }
     CK(feed(CTLB_FP_RATE12, cb, CTLB_BLK_LEN) == 0, "unarmed, outside a train: a block is the stash's");
 
     /* one whole airing parks every unit, in order: the park IS the blob */
     bulk_reset(1, L);
     air_all(L, SESS);
-    CK(ctlb_bulk_have(&g_park) == 198u && g_b.blk == 198u && park_is_blob(L), "one airing: 198 units, the blob (have %u)", ctlb_bulk_have(&g_park));
+    CK(ctlb_bulk_have(&g_park) == 230u && g_b.blk == 230u && park_is_blob(L) && ctlb_bulk_data_whole(&g_park),
+       "one airing: 230 units, the blob whole as aired (have %u)", ctlb_bulk_have(&g_park));
+    CK(ctlb_bulk_rebuild(&g_park) == 0 && park_is_blob(L), "a whole blob rebuilds nothing");
     CK(g_b.tail == 4u && g_b.crcbad == 0u, "each segment's CRC-32 block counted as tail (%u), none bad (%u)", g_b.tail, g_b.crcbad);
-    CK(g_b.flag == 202u, "the SCT's mark counted on every block (%u) and judged nothing", g_b.flag);
-    CK(g_probe_n >= 206u && g_probe_out == 0u && g_b.inflight == 0u,
+    CK(g_b.flag == 234u, "the SCT's mark counted on every block (%u) and judged nothing", g_b.flag);
+    CK(g_probe_n >= 238u && g_probe_out == 0u && g_b.inflight == 0u,
        "★ every route is marked inside while it holds the park (%u routes, %u unmarked) and clears it after (%u)",
        g_probe_n, g_probe_out, g_b.inflight);
     air_seg(1, L, SESS, 1, 0, 0, -1, 0);
@@ -363,7 +307,7 @@ static void t_bulk_route(void)
        "★ none of them parked, everything parked is right");
     CK(ctlb_bulk_seen(&g_park, 126u + 21u), "the block after a wrong DBSN still lands: one block lost, not the segment");
     air_all(L, SESS);
-    CK(ctlb_bulk_have(&g_park) == 198u && park_is_blob(L), "the next airing fills the three places");
+    CK(ctlb_bulk_have(&g_park) == 230u && park_is_blob(L), "the next airing fills the three places");
 
     /* a lost segment header costs no block: the CRC finds the segment */
     bulk_reset(1, L);
@@ -376,9 +320,10 @@ static void t_bulk_route(void)
 
     /* control traffic is untouched: a control header + blocks go to the stash, before and after a bulk train */
     bulk_reset(1, L);
-    ctlb_hdr_build(ch, 9u, 0x107A8Bu, 2u, 1);
+    ctlb_v2_hdr_build(ch, 9u, 0x107A8Bu, 3u, 0u, 1, 1);                 /* control airs v2 (#146) */
     CK(feed(CTLB_FP_HEADER, ch, CTLB_HDR_LEN) == 0, "a control header is the stash's");
-    ctlb_block_fill(cb, msg, 20u, 0u);
+    { uint8_t vb[CTLB_V2_BLOCKS(CTLB_V2_MAXK)][CTLB_BLK_LEN];
+      ctlb_v2_blocks(vb, msg, 20u, 0x107A8Bu, 0u, 0u); memcpy(cb, vb[0], CTLB_BLK_LEN); }
     CK(feed(CTLB_FP_RATE12, cb, CTLB_BLK_LEN) == 0, "a control block is the stash's (its CRC checks nowhere)");
     air_seg(0, L, SESS, 1, 0, 0, -1, 0);
     CK(feed(CTLB_FP_HEADER, ch, CTLB_HDR_LEN) == 0 && g_b.cur == CTLB_BULK_CUR_NONE, "a control header ends the train");
@@ -389,19 +334,20 @@ static void t_bulk_route(void)
     /* another session's blob is never mixed in */
     bulk_reset(1, L);
     air_all(L, (uint8_t)(SESS ^ 0x81u));
-    CK(ctlb_bulk_have(&g_park) == 0u && g_b.crcbad == 198u, "★ another session's 198 units all rejected (crcbad %u)", g_b.crcbad);
+    CK(ctlb_bulk_have(&g_park) == 0u && g_b.crcbad == 230u, "★ another session's 230 units all rejected (crcbad %u)", g_b.crcbad);
 
     /* accumulation: two airings that each lose different blocks complete the blob */
     bulk_reset(1, L);
     for (i = 0; i < 4u; i++) air_seg(i, L, SESS, 1, 10, 30, -1, 0);
-    CK(ctlb_bulk_have(&g_park) == 198u - 20u * 3u - 0u, "airing 1 loses blocks 10..29 of each segment (have %u)", ctlb_bulk_have(&g_park));
+    CK(ctlb_bulk_have(&g_park) == 230u - 20u * 4u, "airing 1 loses blocks 10..29 of each segment (have %u)", ctlb_bulk_have(&g_park));
+    CK(ctlb_bulk_rebuild(&g_park) == -1 && !ctlb_bulk_data_whole(&g_park), "150 of 230: too few to rebuild, nothing written");
     /* #139: WHICH units — the count and the first indices, in order (segment 0's 10..17 first) */
     { uint8_t m[8]; unsigned n = ctlb_bulk_missing(&g_park, m, sizeof m), k, inorder = 1;
       for (k = 0; k < 8u; k++) inorder = inorder && m[k] == (uint8_t)(10u + k);
-      CK(n == 60u && inorder, "★ #139 the park lists what it lacks: %u units, first %u..%u", n, m[0], m[7]);
-      CK(ctlb_bulk_missing(&g_park, m, 0u) == 60u, "a zero-length list still counts them"); }
+      CK(n == 80u && inorder, "★ #139 the park lists what it lacks: %u units, first %u..%u", n, m[0], m[7]);
+      CK(ctlb_bulk_missing(&g_park, m, 0u) == 80u, "a zero-length list still counts them"); }
     for (i = 0; i < 4u; i++) air_seg(i, L, SESS, 1, 40, 64, -1, 0);
-    CK(ctlb_bulk_have(&g_park) == 198u && park_is_blob(L), "★ airing 2, losing others, completes it");
+    CK(ctlb_bulk_have(&g_park) == 230u && park_is_blob(L), "★ airing 2, losing others, completes it");
     { uint8_t m[8]; CK(ctlb_bulk_missing(&g_park, m, sizeof m) == 0u, "a whole park lacks nothing"); }
 
     /* a flagged or impossible header still opens a train (its N(S) is not trusted) */
@@ -414,9 +360,304 @@ static void t_bulk_route(void)
       CK(feed(CTLB_FP_HEADER, h, CTLB_HDR_LEN) == 1 && g_b.hdr_bad == 1u, "N(S) 6 is no segment of a 1600-B blob"); }
 }
 
+static uint8_t blob_byte(unsigned at, unsigned arg) { return (uint8_t)(g_blob[at] ^ (arg ? 0x33u : 0u)); }
+/* 9b. #160: the key blob's parity units — any 198 of the 230 rebuild it, in place; 197 do not */
+static void t_bulk_par(void)
+{
+    const unsigned L = 1584u;
+    unsigned i, s;
+    for (i = 0; i < CTLB_BULK_MAX; i++) g_blob[i] = bulk_pat(i);
+
+    /* 32 data units lost in one airing (10..19 of segments 0-2, and 0..1 of segment 3): exactly the parity's reach */
+    bulk_reset(1, L);
+    for (s = 0; s < 3u; s++) air_seg(s, L, SESS, 1, 10, 20, -1, 0);
+    air_seg(3, L, SESS, 1, 0, 2, -1, 0);
+    CK(ctlb_bulk_have(&g_park) == 198u && !ctlb_bulk_data_whole(&g_park), "198 of 230 parked, 32 of them parity (have %u)",
+       ctlb_bulk_have(&g_park));
+    CK(ctlb_bulk_rebuild(&g_park) == 32, "★ #160 the 32 lost data units are rebuilt from the parity");
+    CK(ctlb_bulk_data_whole(&g_park) && park_is_blob(L), "★ #160 the park IS the blob: one airing completes it");
+    CK(memcmp(g_park.unit, g_blob, L) == 0, "byte for byte");
+
+    /* 33 lost: one past the reach — refused, nothing written, the next airing still completes it */
+    bulk_reset(1, L);
+    for (s = 0; s < 3u; s++) air_seg(s, L, SESS, 1, 10, 20, -1, 0);
+    air_seg(3, L, SESS, 1, 0, 3, -1, 0);
+    CK(ctlb_bulk_have(&g_park) == 197u && ctlb_bulk_rebuild(&g_park) == -1, "★ 197 of 230: refused");
+    CK(!ctlb_bulk_seen(&g_park, 10u) && park_is_blob(L), "the refused rebuild wrote nothing and marked nothing");
+    air_seg(0, L, SESS, 1, 0, 0, -1, 0);
+    CK(ctlb_bulk_have(&g_park) >= 198u && ctlb_bulk_rebuild(&g_park) >= 0 && park_is_blob(L) && ctlb_bulk_data_whole(&g_park),
+       "the next airing's units complete it");
+
+    /* parity units lost too: what counts is any 198 — data and parity alike */
+    bulk_reset(1, L);
+    for (s = 0; s < 3u; s++) air_seg(s, L, SESS, 1, 0, 5, -1, 0);   /* 15 data units */
+    air_seg(3, L, SESS, 1, 20, 37, -1, 0);                           /* 17 parity units (indices 20..36 of segment 3) */
+    CK(ctlb_bulk_have(&g_park) == 198u && ctlb_bulk_rebuild(&g_park) == 15 && park_is_blob(L),
+       "★ 15 data + 17 parity lost: rebuilt from the 198 that came");
+
+    /* a wrong unit the CRC-16 let in rebuilds wrong data: the blob's trailer hash judges it (pq_trailer_ok), as for a
+     * blob that arrived whole — the rebuild never claims more than the code can */
+    bulk_reset(1, L);
+    for (s = 0; s < 3u; s++) air_seg(s, L, SESS, 1, 10, 20, -1, 0);
+    air_seg(3, L, SESS, 1, 0, 2, -1, 0);
+    g_park.unit[198][3] ^= 0x10u;                                   /* parity unit 0, as if a CRC collision parked it */
+    CK(ctlb_bulk_rebuild(&g_park) == 32 && !park_is_blob(L), "a wrong parity unit rebuilds wrong data (the trailer judges)");
+
+    /* an unarmed park rebuilds nothing */
+    { ctlb_bulk_park z; memset(&z, 0, sizeof z); CK(ctlb_bulk_rebuild(&z) == -1 && !ctlb_bulk_data_whole(&z), "a zero park: nothing");
+      CK(ctlb_bulk_par_bad(&z, blob_byte, 0u) == 0u, "...and has no parity unit to judge"); }
+
+    /* `ctl bulk`'s check of the parity units it parked, against the parity of the blob it expects (ctlb_bulk_par_bad) */
+    bulk_reset(1, L);
+    air_all(L, SESS);
+    CK(ctlb_bulk_par_bad(&g_park, blob_byte, 0u) == 0u, "★ #160 one whole airing: every parked parity unit is what was aired");
+    g_park.unit[198 + 5][0] ^= 0x01u; g_park.unit[198 + 31][7] ^= 0x80u;
+    CK(ctlb_bulk_par_bad(&g_park, blob_byte, 0u) == ((1u << 5) | (1u << 31)), "★ #160 two wrong parity units named (%08x)",
+       (unsigned)ctlb_bulk_par_bad(&g_park, blob_byte, 0u));
+    CK(ctlb_bulk_par_bad(&g_park, blob_byte, 1u) != 0u, "a check against another blob finds them all wrong");
+    bulk_reset(1, L);
+    air_seg(3, L, SESS, 1, 9, 20, -1, 0);                           /* parity units 0..10 never parked */
+    g_park.unit[198 + 3][2] ^= 0x10u;                               /* a wrong byte in a row that was never parked */
+    CK(ctlb_bulk_par_bad(&g_park, blob_byte, 0u) == 0u, "a parity unit never parked is not judged");
+}
+
+/* ── transport v2 (#146): the block CRC, Reed-Solomon parity, fresh parity on retries, identity binding ───────── */
+static uint32_t v2_rng = 146u;
+static unsigned v2_rnd(void) { v2_rng = v2_rng * 1103515245u + 12345u; return (v2_rng >> 16) & 0x7FFFu; }
+
+/* air one airing of msg into s: its header, then its blocks except those whose index in the airing is set in `drop` */
+static int v2_air(ctlb_v2_rx *s, const uint8_t *msg, unsigned len, uint32_t src, uint8_t ns, unsigned air, uint32_t drop,
+                  uint32_t now, int hdr)
+{
+    uint8_t h[CTLB_HDR_LEN], blk[CTLB_V2_BLOCKS(CTLB_V2_MAXK)][CTLB_BLK_LEN];
+    unsigned n = ctlb_v2_blocks(blk, msg, len, src, ns, air), i;
+    int ready = 0;
+    if (hdr) { ctlb_v2_hdr_build(h, 0x111111u, src, (len + 7u) / 8u, ns, 0, 1); ctlb_v2_rx_header(s, h, now); }
+    for (i = 0; i < n; i++) if (!((drop >> i) & 1u) && ctlb_v2_rx_block(s, blk[i], now)) ready = 1;
+    return ready;
+}
+static int v2_got(ctlb_v2_rx *s, const uint8_t *msg, unsigned len)
+{
+    uint8_t out[CTLB_V2_MAXK * CTLB_BULK_UNIT]; unsigned n = ctlb_v2_rx_decode(s, out), i;
+    if (n < len) return 0;
+    for (i = 0; i < n; i++) if (out[i] != (i < len ? msg[i] : 0u)) return 0;
+    return 1;
+}
+
+static void t_v2_header(void)
+{
+    uint8_t h[CTLB_HDR_LEN]; uint32_t dst, src; unsigned k; uint8_t ns, grp, resp;
+    ctlb_v2_hdr_build(h, 0x123456u, 0xABCDEFu, 7u, 5u, 0, 1);
+    CK(ctlb_v2_hdr_parse(h, &dst, &src, &k, &ns, &grp, &resp) && dst == 0x123456u && src == 0xABCDEFu && k == 7u
+       && ns == 5u && !grp && resp, "a v2 header must read back its fields (k %u ns %u)", k, ns);
+    CK((h[1] & 0xF0u) == CTLB_SAP_V2 && (h[8] & 0x7Fu) == CTLB_V2_BLOCKS(7u), "SAP 10, blocks-to-follow k + 4");
+    ctlb_v2_hdr_build(h, 1u, 2u, 3u, 0u, 1, 0);
+    CK(ctlb_v2_hdr_parse(h, &dst, &src, &k, &ns, &grp, &resp) && grp && !resp, "group, no Response owed");
+    ctlb_hdr_build(h, 1u, 2u, 7u, 0);
+    CK(!ctlb_v2_hdr_parse(h, &dst, &src, &k, &ns, &grp, &resp), "a v1 control header (SAP 4) is not v2");
+    { ctlb_v2_rx s; ctlb_rx_init(&s);
+      CK(ctlb_v2_rx_header(&s, h, 0u) == 0 && s.n_oldver == 1u, "a v1 control header is counted oldver"); }
+    ctlb_v2_hdr_build(h, 1u, 2u, 3u, 0u, 0, 1); h[8] = (uint8_t)(0x80u | 4u);
+    CK(!ctlb_v2_hdr_parse(h, &dst, &src, &k, &ns, &grp, &resp), "blocks-to-follow below k = 1 is refused");
+}
+
+static void t_v2_rows(void)
+{
+    unsigned k, a, i, b, bad = 0u;
+    for (k = 1u; k <= CTLB_V2_MAXK; k++) {
+        uint8_t seen[128]; memset(seen, 0, sizeof seen);
+        for (a = 0; a < CTLB_V2_AIRS; a++)
+            for (i = 0; i < CTLB_V2_ROWS(k); i++) {
+                const unsigned r = ctlb_v2_row(k, a, i);
+                if (r >= k + CTLB_V2_NSYM(k) || seen[r]) bad++;
+                seen[r] = 1u;
+            }
+        for (i = 0; i < CTLB_V2_ROWS(k); i++) if (ctlb_v2_row(k, CTLB_V2_AIRS, i) != ctlb_v2_row(k, 0u, i)) bad++;
+        for (b = 0; b < k; b++) if (ctlb_v2_row(k, 0u, b) != b) bad++;
+    }
+    CK(!bad, "every row of the 5 airings is distinct and inside the code; the first airing starts with the data (%u bad)", bad);
+}
+
+/* every length 1..76, every airing loses 0..3 random blocks: the message is rebuilt from that one airing */
+static void t_v2_roundtrip(void)
+{
+    unsigned len, t, wrong = 0u, rebuilt = 0u;
+    for (len = 1u; len <= CTLB_MAX_MSG; len++)
+        for (t = 0; t < 8u; t++) {
+            uint8_t msg[CTLB_MAX_MSG]; ctlb_v2_rx s; uint32_t drop = 0u; unsigned i, nd = v2_rnd() % 4u, k = (len + 7u) / 8u;
+            ctlb_rx_init(&s);
+            for (i = 0; i < len; i++) msg[i] = (uint8_t)v2_rnd();
+            while (nd) { unsigned p = v2_rnd() % CTLB_V2_ROWS(k); if (!((drop >> p) & 1u)) { drop |= 1u << p; nd--; } }
+            if (!v2_air(&s, msg, len, 0x2A2A2Au, (uint8_t)(t & 7u), 0u, drop, 1000u, 1) || !v2_got(&s, msg, len)) wrong++;
+            rebuilt = s.n_rebuilt;
+            (void)rebuilt;
+        }
+    CK(!wrong, "lengths 1..76, 0..3 blocks lost in the airing: every message rebuilt from it (%u wrong)", wrong);
+}
+
+/* 4 of the first airing's 7 rows lost -> 3 held, not enough; the retry's 4 first blocks lost too -> 3 more, all NEW
+ * (fresh parity) -> rebuilt. A retry that re-aired the first airing's rows would deliver only duplicates. */
+static void t_v2_fresh(void)
+{
+    uint8_t msg[30]; ctlb_v2_rx s; unsigned i;
+    ctlb_rx_init(&s);
+    for (i = 0; i < sizeof msg; i++) msg[i] = (uint8_t)(i * 7u + 1u);
+    CK(!v2_air(&s, msg, sizeof msg, 0x123456u, 3u, 0u, 0x0Fu, 1000u, 1) && s.held == 3u,
+       "4 of 7 lost: 3 rows held, nothing to decode yet (held %u)", s.held);
+    CK(v2_air(&s, msg, sizeof msg, 0x123456u, 3u, 1u, 0x0Fu, 8500u, 1) && s.n_retry == 1u && v2_got(&s, msg, sizeof msg),
+       "the retry's fresh parity completes it (held %u, dup %u)", s.held, s.n_dup);
+    CK(s.n_rebuilt == 1u, "it was rebuilt from parity rows");
+}
+
+/* a row of another message is refused by its CRC (another sender, another N(S)) — never held */
+static void t_v2_identity(void)
+{
+    uint8_t a[24], b[24], h[CTLB_HDR_LEN], blk[CTLB_V2_BLOCKS(CTLB_V2_MAXK)][CTLB_BLK_LEN]; ctlb_v2_rx s; unsigned i, n;
+    ctlb_rx_init(&s);
+    for (i = 0; i < 24u; i++) { a[i] = (uint8_t)i; b[i] = (uint8_t)(0xF0u ^ i); }
+    ctlb_v2_hdr_build(h, 1u, 0x0A0A0Au, 3u, 2u, 0, 1); ctlb_v2_rx_header(&s, h, 0u);
+    n = ctlb_v2_blocks(blk, b, 24u, 0x0B0B0Bu, 2u, 0u);     /* same k and N(S), another sender */
+    for (i = 0; i < n; i++) ctlb_v2_rx_block(&s, blk[i], 0u);
+    CK(s.held == 0u && s.n_bad == 6u, "another sender's rows are refused (held %u bad %u)", s.held, s.n_bad);
+    n = ctlb_v2_blocks(blk, b, 24u, 0x0A0A0Au, 6u, 0u);     /* same sender and k, another N(S) */
+    for (i = 0; i < n; i++) ctlb_v2_rx_block(&s, blk[i], 0u);
+    CK(s.held == 0u, "another message of the same sender is refused (held %u)", s.held);
+    CK(v2_air(&s, a, 24u, 0x0A0A0Au, 2u, 0u, 0u, 0u, 0) && v2_got(&s, a, 24u), "its own rows are taken");
+}
+
+/* 2026-12-07's defect: a half-built message must never absorb a later one's blocks. A's header + 5 of its 10 rows; B's
+ * header lost, its rows refused; B's next airing (with its header) is rebuilt as B — nothing of A in it. (S3: A is
+ * shelved by B's header, not lost — t_v2_shelf brings it back.) */
+static void t_v2_stale(void)
+{
+    uint8_t a[56], b[56]; ctlb_v2_rx s; unsigned i;
+    ctlb_rx_init(&s);
+    for (i = 0; i < 56u; i++) { a[i] = (uint8_t)(0x11u * i); b[i] = (uint8_t)(0x5Au + 3u * i); }
+    v2_air(&s, a, 56u, 0x0C0C0Cu, 1u, 0u, 0x3E0u, 0u, 1);   /* 7 data rows + 3 parity; airing positions 5..9 lost */
+    CK(s.held == 5u, "A part-built: 5 rows held (%u)", s.held);
+    CK(!v2_air(&s, b, 56u, 0x0C0C0Cu, 2u, 0u, 0u, 3000u, 0) && s.held == 5u, "B's rows without its header: refused (held %u)", s.held);
+    CK(v2_air(&s, b, 56u, 0x0C0C0Cu, 2u, 1u, 0u, 11000u, 1) && v2_got(&s, b, 56u), "★ B's next airing is rebuilt as B");
+    CK(s.n_lost == 0u && s.n_shelved == 1u, "A shelved, not lost (lost %u shelved %u)", s.n_lost, s.n_shelved);
+}
+
+/* a retry after delivery (its sender missed the ACK) is built again — the control layer's replay window tells it */
+static void t_v2_again(void)
+{
+    uint8_t m[12]; ctlb_v2_rx s; unsigned i;
+    ctlb_rx_init(&s);
+    for (i = 0; i < 12u; i++) m[i] = (uint8_t)(200u - i);
+    CK(v2_air(&s, m, 12u, 0x777777u, 4u, 0u, 0u, 0u, 1) && v2_got(&s, m, 12u), "delivered");
+    CK(v2_air(&s, m, 12u, 0x777777u, 4u, 1u, 0u, 7500u, 1) && v2_got(&s, m, 12u) && s.n_done == 2u,
+       "its retry is delivered again (done %u)", s.n_done);
+    CK(!v2_air(&s, m, 12u, 0x777777u, 4u, 2u, 0x1Fu, 15000u, 1) && s.held == 0u && s.n_tail >= 1u,
+       "a retry with every row lost holds nothing (tail %u)", s.n_tail);
+}
+
+/* ── S3 (#146): the shelf, the expected identity, the pairing identity ─────────────────────────────────────────── */
+static void fill(uint8_t *m, unsigned n, uint8_t seed) { unsigned i; for (i = 0; i < n; i++) m[i] = (uint8_t)(seed + 7u * i); }
+
+/* A join's CONFIRM re-airs are interleaved with the master's handover messages (2026-12-07): a part-built CONFIRM must
+ * survive another message's header and whole message, and come back — its rows from BOTH airings rebuild it. */
+static void t_v2_shelf(void)
+{
+    uint8_t c[64], h[24]; ctlb_v2_rx s;
+    const uint8_t PNS = (uint8_t)(CTLB_NS_PAIR | 3u);
+    fill(c, 64u, 0x31u); fill(h, 24u, 0xA5u);
+    ctlb_rx_init(&s);
+    /* the CONFIRM (k=8, 11 rows): airing 0 keeps only 5 rows */
+    CK(!v2_air(&s, c, 64u, 0x0D0D0Du, PNS, 0u, 0x03Fu, 0u, 1) && s.held == 5u, "CONFIRM airing 0: 5 of 8 rows (%u)", s.held);
+    /* a handover message from the same sender, whole: delivered from the slot, the CONFIRM shelved */
+    CK(v2_air(&s, h, 24u, 0x0D0D0Du, 4u, 0u, 0u, 2000u, 1) && v2_got(&s, h, 24u), "the handover message between is delivered");
+    CK(s.n_shelved == 1u && s.n_lost == 0u && g_ctlb_v2_shelf.held == 5u, "the CONFIRM waited on the shelf (shelved %u lost %u held %u)",
+       s.n_shelved, s.n_lost, g_ctlb_v2_shelf.held);
+    /* CONFIRM airing 1, header and all: brought back; airing 1 alone (3 rows kept) could not rebuild it */
+    CK(v2_air(&s, c, 64u, 0x0D0D0Du, PNS, 1u, 0x0FFu, 20000u, 1) && v2_got(&s, c, 64u),
+       "★ the CONFIRM is rebuilt from the rows of both airings");
+    CK(s.n_swap == 1u, "brought back from the shelf once (%u)", s.n_swap);
+}
+
+/* the shelved message's own ROWS (an airing whose header was lost) also land there, and complete it into the slot */
+static void t_v2_shelf_rows(void)
+{
+    uint8_t c[64], h[24]; ctlb_v2_rx s; unsigned shelf0;
+    const uint8_t PNS = (uint8_t)(CTLB_NS_PAIR | 3u);
+    fill(c, 64u, 0x11u); fill(h, 24u, 0x77u);
+    ctlb_rx_init(&s);
+    (void)v2_air(&s, c, 64u, 0x0E0E0Eu, PNS, 0u, 0x03Fu, 0u, 1);              /* 5 rows held */
+    (void)v2_air(&s, h, 24u, 0x0E0E0Eu, 4u, 0u, 0x07u, 1000u, 1);             /* a control message, part-built: it is in the slot */
+    shelf0 = s.n_shelf;
+    CK(v2_air(&s, c, 64u, 0x0E0E0Eu, PNS, 1u, 0u, 3000u, 0) && v2_got(&s, c, 64u), "★ header-less rows complete the shelved CONFIRM");
+    CK(s.n_shelf > shelf0 && s.n_swap == 1u, "they were placed on the shelf (%u) and swapped in (%u)", s.n_shelf - shelf0, s.n_swap);
+    CK(g_ctlb_v2_shelf.held == 3u && g_ctlb_v2_shelf.ns == 4u, "the control message now waits on the shelf (held %u ns %u)",
+       g_ctlb_v2_shelf.held, g_ctlb_v2_shelf.ns);
+}
+
+/* the joiner knows the CONFIRM it waits for: rows of airings whose headers were ALL lost are placed by their CRC */
+static void t_v2_expect(void)
+{
+    uint8_t c[64]; ctlb_v2_rx s;
+    const uint8_t PNS = (uint8_t)(CTLB_NS_PAIR | 3u);
+    fill(c, 64u, 0x5Cu);
+    ctlb_rx_init(&s);
+    CK(!v2_air(&s, c, 64u, 0x0F0F0Fu, PNS, 0u, 0u, 0u, 0), "no expectation: header-less rows are not placed");
+    CK(s.n_stray >= 8u, "they were strays (%u)", s.n_stray);
+    ctlb_rx_expect(&s, 0x0F0F0Fu, PNS, 8u, 1000u);
+    CK(!v2_air(&s, c, 64u, 0x0F0F0Fu, PNS, 1u, 0x03Fu, 1500u, 0) && g_ctlb_v2_shelf.held == 5u, "expected: airing 1's rows kept (%u)",
+       g_ctlb_v2_shelf.held);
+    ctlb_rx_expect(&s, 0x0F0F0Fu, PNS, 8u, 30000u);                          /* still waiting: refreshes, keeps the rows */
+    CK(g_ctlb_v2_shelf.held == 5u, "a later expectation keeps the rows held (%u)", g_ctlb_v2_shelf.held);
+    CK(v2_air(&s, c, 64u, 0x0F0F0Fu, PNS, 2u, 0x0F8u, 60000u, 0) && v2_got(&s, c, 64u),
+       "★ two header-less airings rebuild the expected CONFIRM");
+    /* another sender's (or another kind's) rows never land in the expectation */
+    ctlb_rx_init(&s); ctlb_rx_expect(&s, 0x0F0F0Fu, PNS, 8u, 0u);
+    CK(!v2_air(&s, c, 64u, 0x0F0F0Eu, PNS, 0u, 0u, 10u, 0) && g_ctlb_v2_shelf.held == 0u, "another sender's rows: refused");
+    CK(!v2_air(&s, c, 64u, 0x0F0F0Fu, (uint8_t)(CTLB_NS_PAIR | 2u), 0u, 0u, 20u, 0) && g_ctlb_v2_shelf.held == 0u,
+       "another kind's rows: refused");
+    /* an expectation that has aged past the hold is not used */
+    ctlb_rx_init(&s); ctlb_rx_expect(&s, 0x0F0F0Fu, PNS, 8u, 0u);
+    CK(!v2_air(&s, c, 64u, 0x0F0F0Fu, PNS, 0u, 0u, CTLB_V2_HOLD_MS + 1u, 0) && g_ctlb_v2_shelf.held == 0u, "an aged expectation: refused");
+}
+
+/* a pairing frame and a control message of the same sender, N(S) and length are DIFFERENT identities */
+static void t_v2_pair(void)
+{
+    uint8_t m[40]; ctlb_v2_rx s;
+    fill(m, 40u, 0x42u);
+    ctlb_rx_init(&s);
+    (void)v2_air(&s, m, 40u, 0x0A1B2Cu, (uint8_t)(CTLB_NS_PAIR | 2u), 0u, 0u, 0u, 1);   /* the header + a whole airing */
+    ctlb_rx_init(&s);
+    CK(!v2_air(&s, m, 40u, 0x0A1B2Cu, 2u, 0u, 0xFFu, 0u, 1) && s.held == 0u, "a control header N(S)=2 opens its own message");
+    CK(!v2_air(&s, m, 40u, 0x0A1B2Cu, (uint8_t)(CTLB_NS_PAIR | 2u), 0u, 0u, 10u, 0) && s.held == 0u,
+       "★ the pairing frame's rows do not check as the control message's (held %u)", s.held);
+    { uint8_t h[CTLB_HDR_LEN]; uint32_t d, src; unsigned k; uint8_t ns, g, r;
+      ctlb_v2_hdr_build(h, 1u, 0x0A1B2Cu, 5u, (uint8_t)(CTLB_NS_PAIR | 2u), 1, 0);
+      CK((h[1] & 0xF0u) == CTLB_SAP_V2P && ctlb_v2_hdr_parse(h, &d, &src, &k, &ns, &g, &r) && ns == (CTLB_NS_PAIR | 2u),
+         "a pairing header is SAP 11 and reads back its pairing N(S) (%02x)", ns); }
+}
+
+/* the shelf ranks a pairing frame over a control message: a control part-built message does not evict it */
+static void t_v2_rank(void)
+{
+    uint8_t c[64], a[24], b[24]; ctlb_v2_rx s;
+    const uint8_t PNS = (uint8_t)(CTLB_NS_PAIR | 3u);
+    fill(c, 64u, 0x21u); fill(a, 24u, 0x90u); fill(b, 24u, 0x60u);
+    ctlb_rx_init(&s);
+    (void)v2_air(&s, c, 64u, 0x0C0C0Cu, PNS, 0u, 0x03Fu, 0u, 1);              /* CONFIRM part-built (5) */
+    (void)v2_air(&s, a, 24u, 0x0C0C0Cu, 4u, 0u, 0x07u, 1000u, 1);             /* control A part-built; CONFIRM shelved */
+    (void)v2_air(&s, b, 24u, 0x0C0C0Cu, 5u, 0u, 0x07u, 2000u, 1);             /* control B's header: A must not take the shelf */
+    CK(g_ctlb_v2_shelf.ns == PNS && g_ctlb_v2_shelf.held == 5u && s.n_lost == 1u,
+       "★ the CONFIRM keeps the shelf, control A is lost (shelf ns %02x held %u lost %u)", g_ctlb_v2_shelf.ns,
+       g_ctlb_v2_shelf.held, s.n_lost);
+    /* nor does a joiner's expectation of another identity evict it */
+    ctlb_rx_expect(&s, 0x0C0C0Cu, (uint8_t)(CTLB_NS_PAIR | 2u), 8u, 3000u);
+    CK(g_ctlb_v2_shelf.ns == PNS && g_ctlb_v2_shelf.held == 5u, "an expectation does not evict a pairing frame's rows");
+}
+
 int main(void)
 {
-    t_constants(); t_header(); t_segment(); t_burst(); t_reassembly(); t_roundtrip(); t_classify(); t_response(); t_bulk_hdr(); t_bulk_route();
+    t_constants(); t_header(); t_segment(); t_burst(); t_roundtrip(); t_classify(); t_response(); t_bulk_hdr(); t_bulk_route(); t_bulk_par();
+    t_v2_header(); t_v2_rows(); t_v2_roundtrip(); t_v2_fresh(); t_v2_identity(); t_v2_stale(); t_v2_again();
+    t_v2_shelf(); t_v2_shelf_rows(); t_v2_expect(); t_v2_pair(); t_v2_rank();
     if (fails) { printf("ctlbursthost: %d FAILED\n", fails); return 1; }
     printf("ctlbursthost: all checks passed (hdr %u B, block %u B, max %u B / %u blocks)\n",
            CTLB_HDR_LEN, CTLB_BLK_LEN, CTLB_MAX_MSG, CTLB_MAX_BLOCKS);

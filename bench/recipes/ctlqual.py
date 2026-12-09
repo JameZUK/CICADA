@@ -29,11 +29,19 @@ READING THE OUTPUT
     private=N and the two must never be conflated.
 
 Args: what=call|pb|ts|tsnet|tsauto|tsstage|plan|ping|tsramp|tsback|arq|flag|conover|apclock|aplaw|tsair|bulk|voice|all (default all)
-        bulk [levels=p6,vlow n=3 pair=tx,rx seeds=0 airings=2] = #129: a 1,584-B blob aired `airings` times per trial,
+        bulk [levels=p6,vlow n=3 pair=tx,rx seeds=0 airings=2 len=1584] = #129: a 1,584-B blob aired `airings` times per trial,
           both directions between the two radios of pair= (any bench tags, e.g. tx,m3), each level (p<n> = n/8 of Very
           Low) and each pattern seed; blocks lost per airing and WHICH units are missing (#139), complete within the
           airings, parked blocks checked against the pattern; control (armed, nothing keyed) first and last. seeds=0,7:
-          a unit missing at the same index under both seeds is a position on the air, one that moves is the bytes
+          a unit missing at the same index under both seeds is a position on the air, one that moves is the bytes.
+          len=40 makes each airing a SHORT over (5 units: preambles, header, 5 blocks + the CRC tail, ~11 bursts — the
+          size of a plan-handover message, #145): whether its HEADER is heard is then the question (`header heard`)
+        rxctx [n=10 level=p6 len=40 arms=idle,pair,pairlisten,listen,idle pair=tx,m2] = #145: the same short bulk overs
+          from the first radio, scored by the second's RECEIVE LOG (`ctl rxlog`: bursts the chip passed up, header heard)
+          while it is idle | armed to join (`pair join`, no master) | armed and inside a console listen (`dmr2 rx ... data`,
+          as joinota's joiner) | only in the listen | aftertx: the receiver first airs a 13.6 s bulk over (a REPLY airing's
+          size, same level), and each short over follows ~1.5 s after it ends. A nothing-keyed control first. Needs `ctl
+          rxlog reset` (6ffffd82+)
         tsair = both parked, slave asks 4x, HackRF records the master's replies (capqual, CRC-32 per message,
           served/aired/taken)
         apclock = Auto Power holds its level on a clock fault (control, peer skewed, own clock bad, control)
@@ -49,7 +57,13 @@ Args: what=call|pb|ts|tsnet|tsauto|tsstage|plan|ping|tsramp|tsback|arq|flag|cono
         plan [plan_edit=0 = push the master's CURRENT plan unchanged: a restore]
         voice = the RX-state CONTROL arm, a 4 s voice key
       settle=6 (seconds to wait for the far end)
-      n=5 (ping: Radio Checks per direction; a detuned-peer NO REPLY control runs first and last)
+      n=5 (ping: Radio Checks per direction; a detuned-peer NO REPLY control runs first and last). Each radio's `ctl`
+           is read once before and once after the checks: CMAC rejects, flagged headers and transport v2's repairs
+           (rows refused by their CRC, messages rebuilt from parity) are logged as deltas. A check is scored on its
+           responder's reply only, by the responder's net index (`cfg show`): in a net of more than two every member
+           answers a group PING, and another member's reply is logged, never counted. Each radio's receive log
+           (`ctl rxlog`) is read after every check and tallied BY SENDER (messages, rebuilt from parity, refused, lost),
+           cross-checked against the `ctl` rebuilt count
       hackrf=1 (ping) watch every Radio Check ON AIR with the HackRF: one capture per check (hsecs=30) over ONE
            band's hop set (hackbase=145000 hackstep=25000 hacknch=32), logged as messages "t= bursts= on kHz x n": the
            ping is the first message, an aired reply the next ~1.7 s later. The counters say a reply was SENT; this says
@@ -64,7 +78,7 @@ Args: what=call|pb|ts|tsnet|tsauto|tsstage|plan|ping|tsramp|tsback|arq|flag|cono
                Note: at Low the bench OVERLOADS the receivers (a stock D878 is clean on 3/12 data messages at Low vs
                6/6 at link), so a Radio Check figure at Low measures overload, not the link.
 """
-import os, re, sys, time
+import os, re, sys, threading, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 try:
@@ -1115,8 +1129,27 @@ def _tape_timeline(ctx, path, tag):
             ctx.log("       ... (truncated — full tape in %s)" % os.path.basename(path)); break
 
 
-def _ping_once(ctx, pinger, responder, tag, tape=False):
-    """One Radio Check from `pinger`. Returns (replied, rtt_ms, we, they) or None if unreadable.
+def _pick_reply(reps, ridx):
+    """Pure (--selftest): the pinger's reply list (PNG_REPLY tuples, idx first) -> (the intended responder's reply or None,
+    [every other member's]). In a net of more than two every member answers a group PING (#144, 2026-12-08: the deaf-peer
+    control "failed" on a third member's reply while the detuned responder heard nothing), so a check is the RESPONDER's reply,
+    by its own net index — never the first in the list. ridx None (its index unread) -> (None, reps): no attribution."""
+    if ridx is None:
+        return None, list(reps)
+    mine = [r for r in reps if int(r[0]) == ridx]
+    return (mine[0] if mine else None), [r for r in reps if int(r[0]) != ridx]
+
+
+def _net_idx(sid):
+    """One radio's own net index from `cfg show`'s NET line (joinota.parse_nid, the one reader), or None when unread."""
+    import joinota as JO
+    n = JO.parse_nid(B.mon(sid, "cfg show", read_secs=8) or "")
+    return n["idx"] if n else None
+
+
+def _ping_once(ctx, pinger, responder, tag, tape=False, ridx=None):
+    """One Radio Check from `pinger`, scored on the reply from `responder` (net index ridx, _pick_reply). Returns
+    (replied, rtt_ms, we, they) or None if unreadable or unattributable.
 
     Note: neither radio may hold a console command during the window. Delivery (ctlm_deliver) and the PONG
     (png_service) run from the console thread's IDLE loop (the front-panel path, boot-armed, no listen
@@ -1171,10 +1204,17 @@ def _ping_once(ctx, pinger, responder, tag, tape=False):
     reps = PNG_REPLY.findall(out)
     if st.group(1) != "DONE":
         ctx.log("     %s  state=%s (expected DONE within %d s)" % (tag, st.group(1), PING_DONE_S))
-    if not reps:
-        ctx.log("     %s  NO REPLY   (responder heard %s, answered %s)" % (tag, d_prx, d_ptx))
+    mine, others = _pick_reply(reps, ridx)
+    for o in (others if ridx is not None else []):
+        ctx.log("     %s  (another member answered too: idx=%s %s at %s rtt=%s ms — not this check's responder)"
+                % (tag, o[0], o[1], o[5], o[2]))
+    if ridx is None and reps:
+        ctx.log("     %s  the responder's net index is UNREAD — %d reply(ies) cannot be attributed: INVALID" % (tag, len(reps)))
+        return None
+    if not mine:
+        ctx.log("     %s  NO REPLY from the responder   (responder heard %s, answered %s)" % (tag, d_prx, d_ptx))
         return (False, None, None, None)
-    idx, name, rtt, we, they, lvl = reps[0]
+    idx, name, rtt, we, they, lvl = mine
     ctx.log("     %s  REPLY from idx=%s %s  at %s  rtt=%s ms  we=%s dB  they=%s dB (above each receiver's RSSI cal anchor)  (%s/%s answered, last step %s)"
             % (tag, idx, name, lvl, rtt, we, they, st.group(2), st.group(3), st.group(4)))
     return (True, int(rtt), int(we), int(they), lvl)
@@ -1269,9 +1309,10 @@ def _channel_check(ctx, tag):
     return a
 
 
-def _ping_control(ctx, pinger, responder, tag):
-    """The NON-FIRING case: detune the responder so it cannot hear, ping, and require NO REPLY — then
-    restore. A Radio Check that 'replies' with the peer deaf is fabricating its answer.
+def _ping_control(ctx, pinger, responder, tag, ridx=None):
+    """The NON-FIRING case: detune the responder so it cannot hear, ping, and require NO REPLY FROM IT (index ridx) — then
+    restore. A Radio Check that 'replies' with the peer deaf is fabricating its answer. Another member's reply is not
+    the responder's and does not fail it (_pick_reply).
     Under plan= (FH) a detune is undone by the next hop, so this control cannot be made here: it returns "n/a" and the
     stored-plan arms run before and after the batch are the controls."""
     if _FH_PLAN[0]:
@@ -1280,39 +1321,144 @@ def _ping_control(ctx, pinger, responder, tag):
     f0 = _channel_check(ctx, tag)                   # the CHANNEL — never the responder's own (maybe detuned) freq
     _retune_verified(ctx, responder, f0 + PING_DETUNE_KHZ, tag + " detune")
     try:
-        r = _ping_once(ctx, pinger, responder, tag + " (peer detuned)")
+        r = _ping_once(ctx, pinger, responder, tag + " (peer detuned)", ridx=ridx)
     finally:
         _retune_verified(ctx, responder, f0, tag + " restore")
     if r is None:
         return None
     ok = not r[0]
     ctx.log("   => control %s" % ("PASSED — a deaf peer gives NO REPLY" if ok else
-                                  "⛔ FAILED — a reply arrived from a peer that could not hear the ping"))
+                                  "⛔ FAILED — a reply arrived from the peer that could not hear the ping"))
     return ok
+
+
+# one recorded entry, as the harness receives it: "-42.30 OVER 0.00s …" — the age has NO unit (rxo_print: "  -" + seconds
+# + ' '), the leading spaces are stripped in transit; "-0.30 (open) OVER" is not an entry
+RXLOG_ENT = re.compile(r"^[ \t]*-\d+\.\d+ (?:OVER|MSG|LOST|TX)\b.*$", re.M)
+RXLOG_ANY = re.compile(r"^[ \t]*-\d", re.M)   # any line that looks like an entry: the cross-check on RXLOG_ENT
+RXLOG_LOST = re.compile(r"LOST got=(\d+)/(\d+) src=([0-9a-fA-F]+)")
+
+
+def _rxlog_new(text, n_prev):
+    """Pure (--selftest): one `ctl rxlog` reply + the entry count the last read saw -> (n_now, [the entry lines recorded
+    since], missed), or None when it did not read, recording is held, or an entry-like line did not parse (UNPARSED is
+    not "missed": 2026-12-08 s_p161b read 175 entries as missed because the age has no unit). The header's count is
+    every entry since the last reset; the log keeps the newest RXO_N (48) in write order, so the new ones are the last
+    n_now - n_prev — any beyond what it still holds are `missed`, counted, never guessed. joinota's regexes (one reader)."""
+    import joinota as JO
+    m = JO.RXLOG_HEAD.search(text or "")
+    if not m or m.group(2) != "recording":
+        return None
+    n = int(m.group(1))
+    new = (n - n_prev) & 0xFFFF                      # the firmware's count is a uint16_t
+    body = text[m.end():]
+    ents = RXLOG_ENT.findall(body)
+    if len(ents) != len(RXLOG_ANY.findall(body)) - body.count(" (open) "):
+        return None                                  # a line shaped like an entry that the entry pattern did not take
+    take = min(new, len(ents))
+    return n, (ents[len(ents) - take:] if take else []), new - take
+
+
+def _rxlog_tally(lines, tally):
+    """Pure (--selftest): receive-log entry lines -> tally {sender's DMR ID low byte: [messages, rebuilt from parity,
+    refused, lost half-built]} (MSG and LOST lines; OVER/TX lines carry no sender)."""
+    import joinota as JO
+    for ln in lines:
+        mm = JO.RXLOG_MSG.search(ln)
+        if mm:
+            t = tally.setdefault(int(mm.group(3), 16), [0, 0, 0, 0])
+            t[0] += 1; t[1] += int(mm.group(5)) != 0; t[2] += mm.group(6) == "refused"
+            continue
+        lm = RXLOG_LOST.search(ln)
+        if lm:
+            tally.setdefault(int(lm.group(3), 16), [0, 0, 0, 0])[3] += 1
+    return tally
+
+
+def _rxlog_step(ctx, sid, st):
+    """Read one radio's receive log and add the entries since the last read to st = {"n", "tally", "missed", "unread"}."""
+    r = _rxlog_new(B.mon(sid, "ctl rxlog", read_secs=15, idle_gap=4.0) or "", st["n"])
+    if r is None:
+        st["unread"] += 1
+        return
+    st["n"], lines, miss = r
+    st["missed"] += miss
+    _rxlog_tally(lines, st["tally"])
+
+
+def _sender_names():
+    """{DMR ID low byte: tag} for the bench's members (tx, rx, m<index>), from the site's DMR IDs; a byte two members
+    share is "?" — an attribution the receive log cannot make."""
+    out = {}
+    for sid in [B.TX_ID, B.RX_ID] + list(B.MORE_IDS):
+        d = BL.member_dmr_id(sid)
+        if d is None:
+            continue
+        tag = "tx" if sid == B.TX_ID else "rx" if sid == B.RX_ID else "m%s" % BL.member_index(sid)
+        out[d & 0xFF] = "?" if (d & 0xFF) in out else tag
+    return out
 
 
 def _phase_ping(ctx, settle, n=5, tape=False):
     """Radio Check, both directions, n each, bracketed by a detuned-peer control FIRST and LAST."""
     ctx.log("── RADIO CHECK: authenticated PING -> PONG, n=%d each way ──" % n)
     _channel_check(ctx, "start")
-    c_first = _ping_control(ctx, B.TX_ID, B.RX_ID, "control-first")
+    # each radio's own net index, read once: a check is scored on its responder's reply only (_pick_reply)
+    nidx = {sid: _net_idx(sid) for sid in (B.TX_ID, B.RX_ID)}
+    ctx.log("   net index: %s" % "  ".join("%s=%s" % (sid, "UNREAD" if v is None else v) for sid, v in nidx.items()))
+    c_first = _ping_control(ctx, B.TX_ID, B.RX_ID, "control-first", ridx=nidx[B.RX_ID])
     # the DATA-GRADE quality of the same traffic: every PING/PONG is an authenticated control message, so a CMAC reject
     # on either radio across the checks is a corrupted delivery (overload's signature), counted beside the RSSI the
     # checks report. Deltas over the checks only (R-M1).
-    q0 = {sid: _flagstat(sid) for sid in (B.TX_ID, B.RX_ID)}
+    # ONE `ctl` read per radio per side (R-M2): the quality line and the transport line are two readings of it
+    c0 = {sid: _ctl_text(sid) for sid in (B.TX_ID, B.RX_ID)}
+    q0 = {sid: _flagparse(c0[sid]) for sid in (B.TX_ID, B.RX_ID)}
+    # #146 S5e: the receive log (`ctl rxlog`) names each message's SENDER and whether parity rebuilt it — the `ctl`
+    # counters cannot, and in a net of four three senders reach each radio. Reset here (it is held after any pairing),
+    # then read after every check: one check is ~7 entries, the log keeps 48.
+    rlog = {}
+    for sid in (B.TX_ID, B.RX_ID):
+        rr = B.mon(sid, "ctl rxlog reset", read_secs=6) or ""
+        rlog[sid] = {"n": 0, "tally": {}, "missed": 0, "unread": 0 if "reset, recording" in rr else 1}
     tally = {}
     for pinger, responder in ((B.TX_ID, B.RX_ID), (B.RX_ID, B.TX_ID)):
         key = "%s->%s" % (pinger, responder)
-        rs = [_ping_once(ctx, pinger, responder, "%s #%d" % (key, i + 1), tape) for i in range(n)]
+        rs = []
+        for i in range(n):
+            rs.append(_ping_once(ctx, pinger, responder, "%s #%d" % (key, i + 1), tape, ridx=nidx[responder]))
+            for sid in (B.TX_ID, B.RX_ID):
+                _rxlog_step(ctx, sid, rlog[sid])
         tally[key] = rs
-    q1 = {sid: _flagstat(sid) for sid in (B.TX_ID, B.RX_ID)}
+    c1 = {sid: _ctl_text(sid) for sid in (B.TX_ID, B.RX_ID)}
+    q1 = {sid: _flagparse(c1[sid]) for sid in (B.TX_ID, B.RX_ID)}
+    import pairota as PO   # the ONE `ctl` counter table (CTLN_RE) and its delta, as joinota reads it (R-S5)
     for sid in (B.TX_ID, B.RX_ID):
         if q0[sid] and q1[sid]:
             ctx.log("   %s over the checks: authenticated %+d  CMAC-rejected %+d  flagged headers %+d"
                     % (sid, q1[sid][1] - q0[sid][1], q1[sid][2] - q0[sid][2], q1[sid][0] - q0[sid][0]))
         else:
             ctx.log("   %s over the checks: quality counters UNREADABLE" % sid)
-    c_last = _ping_control(ctx, B.TX_ID, B.RX_ID, "control-last")
+        # #146 S5e: transport v2's repairs over the same checks — rows refused by their CRC (rows_bad) and messages
+        # rebuilt from parity (rebuilt) FIRE on a damaged link and stay +0 on a clean one; on a v1.2.0 radio the v2
+        # fields are absent and read "?" (not zero)
+        ctx.log("   %s transport over the checks: %s" % (sid, PO._ctl_delta(c0[sid], c1[sid])))
+        st, names = rlog[sid], _sender_names()
+        ctx.log("   %s received, by sender (rxlog): %s   (missed %d, unread or UNPARSED reads %d)"
+                % (sid, "  ".join("%s(%02x) msgs=%d rebuilt=%d refused=%d lost=%d" % ((names.get(b, "?"), b) + tuple(v))
+                                  for b, v in sorted(st["tally"].items())) or "none", st["missed"], st["unread"]))
+        r0, r1 = (PO.CTLN_RE["rebuilt"].search(t_ or "") for t_ in (c0[sid], c1[sid]))
+        if r0 and r1 and not st["missed"] and not st["unread"]:
+            dr, lr = int(r1.group(1)) - int(r0.group(1)), sum(v[1] for v in st["tally"].values())
+            ctx.log("   %s rebuilt: rxlog %d vs `ctl` %+d — %s" % (sid, lr, dr, "agree" if lr == dr else
+                    "DIFFER (a message rebuilt but never delivered, or delivered outside the log): read the rxlog"))
+        # a CMAC refusal over the checks: WHO sent the last one and whether parity rebuilt it (`rejbuf`, its header is in
+        # the clear) — a net member's PING/PONG with par=1 is a v2 decode that mixed rows; another index or key is not ours
+        a0, a1 = (PO.CTLN_RE["rej_auth"].search(t_ or "") for t_ in (c0[sid], c1[sid]))
+        if a0 and a1 and int(a1.group(1)) > int(a0.group(1)):
+            rb = _rejparse(c1[sid])
+            ctx.log("   %s last CMAC refusal: %s" % (sid, ("T=0x%02x idx=%d ctr=%d len=%d of %d bytes, k=%d par=%d"
+                    % (rb["type"], rb["idx"], rb["ctr"], rb["plen"], rb["n"], rb["k"], rb["par"])) if rb else "rejbuf UNREAD"))
+    c_last = _ping_control(ctx, B.TX_ID, B.RX_ID, "control-last", ridx=nidx[B.RX_ID])
     ok = (c_first is True or c_first == "n/a") and (c_last is True or c_last == "n/a")
     for key, rs in tally.items():
         valid = [r for r in rs if r is not None]
@@ -1324,9 +1470,22 @@ def _phase_ping(ctx, settle, n=5, tape=False):
                     % (rt[0], rt[len(rt) // 2], rt[-1], sorted(r[2] for r in hit), sorted(r[3] for r in hit),
                        [r[4] for r in hit]))
         ok = ok and len(valid) == len(rs) and len(hit) == len(valid)
-    ctx.log("   => %s" % ("Radio Check works both ways, and the deaf-peer control said NO REPLY."
-                          if ok else "NOT DEMONSTRATED — see the per-ping lines above."))
+    ctx.log("   => %s" % _ping_verdict(ok, c_first, c_last))
     return ok
+
+
+def _ping_verdict(ok, c_first, c_last):
+    """Pure (--selftest): the ping phase's closing line. It claims only the controls that RAN: under an FH plan both are
+    "n/a" (_ping_control), and 2026-12-08 s_p161b's plan arm still printed "the deaf-peer control said NO REPLY"."""
+    if not ok:
+        return "NOT DEMONSTRATED — see the per-ping lines above."
+    ran = [c for c in (c_first, c_last) if c is True]
+    if len(ran) == 2:
+        return "Radio Check works both ways, and the deaf-peer control said NO REPLY (first and last)."
+    if ran:
+        return "Radio Check works both ways; the deaf-peer control said NO REPLY once, the other was n/a."
+    return ("Radio Check works both ways; NO deaf-peer control ran here (n/a under the FH plan) — the stored-plan arms "
+            "before and after this one are its controls.")
 
 
 # ══ THE POWER RAMPS, PROVOKED ON HARDWARE, each with its non-firing control, first AND last.
@@ -1554,10 +1713,36 @@ FLAG_STEPS = (0x30, 0x2c, 0x2a, 0x28, 0x26)
 FLAG_SENDS = 4
 
 
-def _flagstat(sid):
-    t = B.mon(sid, "ctl", read_secs=8) or ""
-    h = HDRFLAG.search(t); o = CTLOK.search(t)
+def _ctl_text(sid):
+    """One radio's `ctl` reply ('' when unread)."""
+    return B.mon(sid, "ctl", read_secs=8) or ""
+
+
+def _flagparse(t):
+    """Pure (--selftest): `ctl` text -> (flagged headers, authenticated, CMAC-rejected), or None when either line is absent."""
+    h = HDRFLAG.search(t or ""); o = CTLOK.search(t or "")
     return (int(h.group(1)), int(o.group(1)), int(o.group(2))) if h and o else None
+
+
+def _flagstat(sid):
+    return _flagparse(_ctl_text(sid))
+
+
+REJBUF = re.compile(r"rejbuf\[(\d+)\] k=(\d+) par=(\d+):((?: [0-9a-fA-F]{2})*)")
+
+
+def _rejparse(t):
+    """Pure (--selftest): `ctl`'s rejbuf line (the last CMAC-refused message, ctl_msg.inc.c) -> {n, k, par, type, idx, ctr,
+    plen} from its clear header (TYPE FLAGS idx16 ctr32 LEN, little-endian: control.c put16/put32), or None when the
+    line is absent or holds fewer than the 9 header bytes."""
+    m = REJBUF.search(t or "")
+    if not m:
+        return None
+    b = [int(x, 16) for x in m.group(4).split()]
+    if len(b) < 9:
+        return None
+    return {"n": int(m.group(1)), "k": int(m.group(2)), "par": int(m.group(3)), "type": b[0], "idx": b[2] | (b[3] << 8),
+            "ctr": b[4] | (b[5] << 8) | (b[6] << 16) | (b[7] << 24), "plen": b[8]}
 
 
 def _flag_step(ctx, sender, receiver, cap):
@@ -1905,8 +2090,23 @@ def run(ctx, args):
         return _phase_conover(c, st, n)
 
     def _phase_bulk_l(c, st):          # carries n= (default 3 here) and levels=; named so the results line reads `_phase_bulk_l`
+        bl = bulk_len(args.get("len", str(BULK_LEN)))
+        if bl is None:
+            c.log("   => NOT RUN — len= must be 8..1600 B in whole 8-B units (got %r): nothing keyed" % args.get("len"))
+            return False
         return _phase_bulk(c, st, int(args.get("n", "3")), args.get("levels", "p6,vlow"), args.get("pair", "tx,rx"),
-                           args.get("seeds", "0"), int(args.get("airings", "2")))
+                           args.get("seeds", "0"), int(args.get("airings", "2")), blen=bl)
+    def _phase_rxctx_l(c, st):         # carries n=/level=/len=/arms=/pair=; named so the results line reads `_phase_rxctx_l`
+        bl, ar = bulk_len(args.get("len", "40")), rxctx_arms(args.get("arms", "idle,pair,pairlisten,listen,idle"))
+        lv = args.get("level", "p6")
+        try:
+            af = float(args.get("after", RXCTX_AFTER_S))
+        except ValueError:
+            af = -1.0
+        if bl is None or ar is None or not re.fullmatch(r"p[5-8]|vlow|low|mid|high|turbo", lv) or not 5.0 <= af <= 30.0:
+            c.log("   => NOT RUN — len= (8..1600, whole units), arms= (%s), level= (p5..p8|vlow..turbo) or after= (5..30 s) "
+                  "refused: nothing keyed" % ",".join(RXCTX_ARMS)); return False
+        return _phase_rxctx(c, st, int(args.get("n", "10")), lv, bl, ar, args.get("pair", "tx,m2"), after=af)
     phases = {"call": [_phase_call], "pb": [_phase_pb], "ts": [_phase_ts], "tsnet": [_phase_tsnet], "tsstage": [_phase_tsstage],
               "tsauto": [_phase_tsauto_a],
               "plan": [_phase_plan_e], "voice": [_phase_voice],
@@ -1919,6 +2119,7 @@ def run(ctx, args):
               "aplaw": [_phase_aplaw],                                 # Auto Power does not ratchet (peer deaf)
               "tsair": [_phase_tsair_g],                                 # the reply leg on air (HackRF SOP)
               "bulk": [_phase_bulk_l],                                 # #129: long-train loss per airing
+              "rxctx": [_phase_rxctx_l],                               # #145: the joiner's state vs what it hears
               "all": [_phase_call, _phase_pb, _phase_ts, _phase_plan]}.get(what)
     if phases is None:
         ctx.log("what= must be call, pb, ts, tsnet, tsstage, tsauto, plan, ping, tsramp, tsback, arq, flag, conover, apclock, aplaw, tsair, bulk, voice (the control arm) or all "
@@ -2376,7 +2577,9 @@ _BULK_TX = re.compile(r"bulk tx: ok=(\d+) over_ms=(\d+) key_ms=(\d+) unkey_ms=(\
                       r"pl1=0x([0-9a-fA-F]+)(?: khz=(\d+))?")
 _BULK_RX = re.compile(r"bulk rx: armed=(\d) hdr=(\d+) hdrflag=(\d+) hdrbad=(\d+) parked=(\d+) dup=(\d+) crcbad=(\d+) "
                       r"tail=(\d+) moved=(\d+) lone=(\d+) conflict=(\d+) flag=(\d+) span_ms=(\d+)")
-_BULK_BLK = re.compile(r"units=(\d+)/(\d+) missing=(\d+) bad=(\d+) complete=(\d)")
+# #160: units= counts the 32 parity units too (230 for a key blob); complete = any data-units' count parked, none bad (what
+# a pairing rebuilds); data= = the data units parked as aired (absent on older firmware, where complete meant data whole)
+_BULK_BLK = re.compile(r"units=(\d+)/(\d+) missing=(\d+) bad=(\d+) complete=(\d)(?: data=(\d+)/(\d+))?")
 # #139: WHICH units the armed park lacks (ctl_bulk.inc.c, ctlb_bulk_list: "N units [a,b,...]"); absent on older firmware
 _BULK_LACK = re.compile(r"armed park lacks (\d+) units?(?: \[([0-9,.]*)\])?")
 _BULK_KEYS = ("armed", "hdr", "hdrflag", "hdrbad", "parked", "dup", "crcbad", "tail", "moved", "lone", "conflict", "flag",
@@ -2391,7 +2594,9 @@ def bulk_parse(text):
     d = dict(zip(_BULK_KEYS, (int(x) for x in a.groups())))
     b = _BULK_BLK.search(text)
     if b:
-        d.update(zip(("got", "want", "missing", "bad", "complete"), (int(x) for x in b.groups())))
+        d.update(zip(("got", "want", "missing", "bad", "complete"), (int(x) for x in b.groups()[:5])))
+        if b.group(6) is not None:
+            d["dgot"], d["dwant"] = int(b.group(6)), int(b.group(7))
     k = _BULK_LACK.search(text)
     if k:
         d["lack"] = int(k.group(1))
@@ -2399,11 +2604,20 @@ def bulk_parse(text):
     return d
 
 
-def _bulk_trial(ctx, tx, rx, lvl, tag, airings=2, key=True, seed=0):
+def bulk_len(v):
+    """len= as an int in the firmware's range (8..1600 B, whole 8-B units), or None: a refused length keys nothing."""
+    try:
+        n = int(str(v), 10)
+    except (TypeError, ValueError):
+        return None
+    return n if 8 <= n <= 1600 and n % 8 == 0 else None
+
+
+def _bulk_trial(ctx, tx, rx, lvl, tag, airings=2, key=True, seed=0, blen=BULK_LEN):
     """One trial: arm, `airings` overs (or the same window unkeyed), read after each. Returns [(tx, rx)] or None.
     seed= picks the measurement pattern on both radios (0 = the pattern every earlier run used): a unit lost every airing
     that stays at its index under another seed is a position on the air; one that moves is the bytes (#139)."""
-    r = B.mon(rx, "ctl bulk rx %d %d" % (BULK_LEN, seed), read_secs=8) or ""
+    r = B.mon(rx, "ctl bulk rx %d %d" % (blen, seed), read_secs=8) or ""
     if "ARMED" not in r:
         ctx.log("     %s  receiver did not arm — VOID: %s" % (tag, " ".join(r.split())[:80]))
         return None
@@ -2420,9 +2634,11 @@ def _bulk_trial(ctx, tx, rx, lvl, tag, airings=2, key=True, seed=0):
                 # the over is ~12 s of SILENCE on the console between "KEYING" and the result line: the read must outlast
                 # it (idle_gap), or it ends early, the result is lost, and the next command lands mid-over — a console
                 # byte aborts an over (#240). Measured 2026-12-04: every trial VOID until this.
-                m = _BULK_TX.search(B.mon(tx, "ctl bulk tx %d %s %d" % (BULK_LEN, lvl, seed), read_secs=60, idle_gap=40) or "")
+                # a short over (len=40: ~1 s) is silent for ~1 s, so its read waits 6 s, not a long over's 40
+                m = _BULK_TX.search(B.mon(tx, "ctl bulk tx %d %s %d" % (blen, lvl, seed), read_secs=60,
+                                          idle_gap=40 if blen > 400 else 6) or "")
             else:
-                time.sleep(16)                            # one over's length, nothing keyed
+                time.sleep(16 if blen > 400 else 3)       # one over's length, nothing keyed
             time.sleep(2)
             d = bulk_parse(B.mon(rx, "ctl bulk", read_secs=8))
             if d is None or (key and m is None):
@@ -2435,14 +2651,15 @@ def _bulk_trial(ctx, tx, rx, lvl, tag, airings=2, key=True, seed=0):
                        ("tx ok=%s %s ms naks+%s @%s kHz" % (m.group(1), m.group(2), m.group(6), m.group(8) or "?")) if m else "nothing keyed",
                        d.get("got", -1), d.get("want", -1), d.get("missing", -1), d.get("bad", -1), d["crcbad"], d["tail"],
                        d["moved"], d["lone"], d["dup"], d["hdr"], d["hdrflag"], d["span"],
-                       "  COMPLETE" if d.get("complete") else
+                       ("  COMPLETE" + ("  (by parity: data %d/%d as aired)" % (d["dgot"], d["dwant"])
+                                        if d.get("dwant") and d["dgot"] < d["dwant"] else "")) if d.get("complete") else
                        ("  lacks %s" % d["lacklist"] if d.get("lacklist") else "")))
     finally:
         B.mon(rx, "ctl bulk off", read_secs=6)
     return out
 
 
-def _phase_bulk(ctx, settle, n=3, levels="p6,vlow", pair="tx,rx", seeds="0", airings=2):
+def _phase_bulk(ctx, settle, n=3, levels="p6,vlow", pair="tx,rx", seeds="0", airings=2, blen=BULK_LEN):
     """pair= names the two bench radios (tx,rx by default; e.g. tx,m3 for #139's join leg); both directions run.
     seeds= the measurement patterns to cycle through (0 = the original); airings= the overs per trial."""
     import _common as C
@@ -2454,21 +2671,22 @@ def _phase_bulk(ctx, settle, n=3, levels="p6,vlow", pair="tx,rx", seeds="0", air
     sd = [int(x) for x in seeds.split(",") if x.strip().isdigit()] or [0]
     a, b = sids
     ctx.log("── BULK TRANSPORT LOSS: %d-B blob, %d airings per trial, levels %s, seeds %s, %s<->%s, n=%d per level per "
-            "direction per seed ──" % (BULK_LEN, airings, "/".join(lv), sd, tags[0], tags[1], n))
-    c0 = _bulk_trial(ctx, a, b, None, "control-first", key=False)
+            "direction per seed ──" % (blen, airings, "/".join(lv), sd, tags[0], tags[1], n))
+    c0 = _bulk_trial(ctx, a, b, None, "control-first", key=False, blen=blen)
     rows = []                                             # (dir, level, airing-1 got, want, flag, bad, complete-in-2)
     for i in range(n):
         for l in lv:
           for seed in sd:
             for tx, rx, dname in ((a, b, "%s->%s" % (tags[0], tags[1])), (b, a, "%s->%s" % (tags[1], tags[0]))):
-                t = _bulk_trial(ctx, tx, rx, l, "%s %s s%d #%d" % (dname, l, seed, i + 1), airings=airings, seed=seed)
+                t = _bulk_trial(ctx, tx, rx, l, "%s %s s%d #%d" % (dname, l, seed, i + 1), airings=airings, seed=seed,
+                                blen=blen)
                 if t is None:
                     rows.append((dname, l, None)); continue
                 d1, d2 = t[0][1], t[-1][1]
                 rows.append((dname, l, (d1.get("got", 0), d1.get("want", 0), d2["crcbad"], d2.get("bad", 0),
                                         d1.get("complete", 0), d2.get("complete", 0), d2["moved"] + d2["lone"],
-                                        d2["conflict"])))
-    c1 = _bulk_trial(ctx, a, b, None, "control-last", key=False)
+                                        d2["conflict"], 1 if d1["hdr"] > d1["hdrflag"] else 0)))
+    c1 = _bulk_trial(ctx, a, b, None, "control-last", key=False, blen=blen)
     ctl_ok = all(c is not None and all(d["hdr"] == 0 and d["parked"] == 0 and d["crcbad"] == 0 for _, d in c) for c in (c0, c1))
     ctx.log("   => controls (armed, nothing keyed, first and last): %s" %
             ("PASSED — nothing parked" if ctl_ok else "⛔ FAILED — the park moved with no sender (or a control was VOID)"))
@@ -2480,10 +2698,11 @@ def _phase_bulk(ctx, settle, n=3, levels="p6,vlow", pair="tx,rx", seeds="0", air
             if not ok:
                 ctx.log("   %-7s %-5s VOID (no trial answered)" % (dname, l)); gate = False; continue
             lost1 = [w - g for g, w, *_ in ok]
-            ctx.log("   %-7s %-5s n=%d/%d  airing 1: complete %d/%d, units lost %s (of %d)  |  after all: complete %d/%d  "
-                    "|  CRC-rejected %d, wrong-but-parked %d, placed without their header %d, conflicts %d"
-                    % (dname, l, len(ok), len(rs), sum(r[4] for r in ok), len(ok), lost1, ok[0][1],
-                       sum(r[5] for r in ok), len(ok), sum(r[2] for r in ok), sum(r[3] for r in ok),
+            ctx.log("   %-7s %-5s n=%d/%d  airing 1: header heard %d/%d, complete %d/%d, units lost %s (of %d)  |  after "
+                    "all: complete %d/%d  |  CRC-rejected %d, wrong-but-parked %d, placed without their header %d, "
+                    "conflicts %d"
+                    % (dname, l, len(ok), len(rs), sum(r[8] for r in ok), len(ok), sum(r[4] for r in ok), len(ok), lost1,
+                       ok[0][1], sum(r[5] for r in ok), len(ok), sum(r[2] for r in ok), sum(r[3] for r in ok),
                        sum(r[6] for r in ok), sum(r[7] for r in ok)))
             if l.startswith("p") and not (len(ok) == len(rs) and all(r[5] for r in ok)):
                 gate = False
@@ -2491,6 +2710,159 @@ def _phase_bulk(ctx, settle, n=3, levels="p6,vlow", pair="tx,rx", seeds="0", air
                 ctx.log("   ⛔ %s %s: a parked unit differs from the pattern — a CRC-16 passed a wrong block" % (dname, l))
     ctx.log("   => GATE (every pairing-power trial complete within %d airings): %s" % (airings, "MET" if gate else "NOT MET"))
     return ctl_ok and all(r[2] is not None for r in rows)
+
+
+# ── #145 THE JOIN CONTEXT, A/B ─────────────────────────────────────────────────────────────────────────────────────────
+# Isolated, the inviter's 40-B overs reached the joiner 32 of 40 (`bulk len=40`, 2026-12-06 22:19Z); inside three joins ~1 of 33 of
+# the master's overs after the joiner's REPLY reached its pairing code. A join differs from the survey in two ways on the
+# joiner: it is armed to pair (park on the rendezvous, Cc/slot take-over, the key-blob park in the arena), and its console
+# is inside a receive listen (joinota's `dmr2 rx d<secs> data`). Each arm isolates them; the receiver's receive log scores
+# every over the same way in every arm (the `ctl bulk` park is refused while a pairing holds the arena, so it cannot be the
+# instrument here).
+RXCTX_ARMS = ("idle", "pair", "pairlisten", "listen", "aftertx")
+RXCTX_LONG = 1584                                         # aftertx: the receiver's own over first, a REPLY airing's size
+RXCTX_AFTER_S = 15.5                                      # ...and the sender's over this long after it began (~1.5 s after it ends)
+# after= moves the sender's command earlier: below ~13.6 s the sender's key bracket holds it until the long over ends and it
+# keys at once, as a master does in a join (2026-12-07: 0.00-0.32 s after the joiner's REPLY, n=7). The TURNAROUND each
+# short over really had is read from the SENDER's own receive log (turnaround_gaps), not inferred from the command time.
+RXCTX_CODE = "123456"                                     # a join code no master offers: the joiner arms and waits
+_RXO_OVER = re.compile(r"-\s*(\d+)\.(\d+) (\(open\) )?OVER (\d+)\.(\d+)s lc=(\d+) slot=(\d+) hdr=(\d+) blk=(\d+) "
+                       r"bulk=(\d+) flag=(\d+) drop=(\d+) cc=(\d+) cl=(\d+)")
+_RXO_TX = re.compile(r"-\s*\d+\.\d+ TX \d+\.\d+s type=([0-9a-fA-F]{2})")
+_RENDEZVOUS = re.compile(r"rendezvous (\d+) kHz.*?Cc (\d+) Slot (\d+)")
+_CC_LIVE = re.compile(r"colour code (\d+)")
+
+
+def rxlog_overs(text):
+    """The receive log's OVER entries (ctl_burst_rx.inc.c, rxo_print), the one still being received included — the last
+    over of a block is still open when the log is read, because only the next burst closes it."""
+    out = []
+    for m in _RXO_OVER.finditer(text or ""):
+        g = m.groups()
+        out.append({"open": bool(g[2]), "dur": int(g[3]) + int(g[4]) / 100.0, "lc": int(g[5]), "slot": int(g[6]),
+                    "hdr": int(g[7]), "blk": int(g[8]), "bulk": int(g[9]), "flag": int(g[10]), "drop": int(g[11]),
+                    "cc": int(g[12]), "cl": int(g[13])})
+    return out
+
+
+_RXO_T_OVER = re.compile(r"-\s*(\d+\.\d+) (?:\(open\) )?OVER (\d+\.\d+)s lc=(\d+)")
+_RXO_T_TX = re.compile(r"-\s*(\d+\.\d+) TX (\d+\.\d+)s type=")
+
+
+def turnaround_gaps(text, min_lc=100):
+    """The sender's receive log -> for each of its own TXs that followed a LONG over it heard (lc >= min_lc), the seconds
+    between that over's last burst and its own key (TX start - (OVER start + duration)); a TX with no long over ending in
+    the 5 s before it gives nothing. Entry times are printed as seconds ago (`-t`)."""
+    ov = [(-float(a), float(d)) for a, d, lc in _RXO_T_OVER.findall(text or "") if int(lc) >= min_lc]
+    out = []
+    for a, _ in _RXO_T_TX.findall(text or ""):
+        t = -float(a)
+        ends = [s + d for s, d in ov if s + d <= t + 0.05 and t - (s + d) < 5.0]
+        if ends:
+            out.append(round(t - max(ends), 2))
+    return out
+
+
+def rxctx_arms(v):
+    """arms= as a list of known arm names, or None (an unknown arm keys nothing)."""
+    a = [x.strip() for x in str(v or "").split(",") if x.strip()]
+    return a if a and all(x in RXCTX_ARMS for x in a) else None
+
+
+def _rxctx_block(ctx, tx, rx, arm, n, level, blen, tag, after=RXCTX_AFTER_S):
+    """One block: the receiver into `arm`'s state, n short bulk overs from tx, the receiver's log read after.
+    -> dict or None (VOID)."""
+    pairing, listen = arm in ("pair", "pairlisten"), arm in ("pairlisten", "listen")
+    if pairing:
+        j = B.mon(rx, "pair join %s" % RXCTX_CODE, read_secs=8) or ""
+        rv = _RENDEZVOUS.search(j)
+        if not rv:
+            ctx.log("     %s  `pair join` did not arm (no rendezvous line) — VOID: %s" % (tag, " ".join(j.split())[:90]))
+            B.mon(rx, "pair cancel", read_secs=8); return None
+    else:
+        r = B.mon(rx, "ctl rxlog reset", read_secs=6) or ""
+        if "rx log: reset" not in r:
+            ctx.log("     %s  `ctl rxlog reset` not answered (firmware before 6ffffd82's successor?) — VOID" % tag)
+            return None
+    if arm == "aftertx" and "rx log: reset" not in (B.mon(tx, "ctl rxlog reset", read_secs=6) or ""):
+        ctx.log("     %s  the sender's `ctl rxlog reset` not answered — its turnaround cannot be read — VOID" % tag)
+        return None
+    box, th = {}, None
+    if listen:
+        secs = n * 11 + 15
+        th = threading.Thread(target=lambda: box.update(rx=B.mon(rx, "dmr2 rx d%d data" % secs, read_secs=secs + 20,
+                                                                  idle_gap=8.0) or ""), daemon=True)
+        th.start()
+        time.sleep(4.0)
+    sent, khz, own = 0, None, 0
+    try:
+        for _ in range(n):
+            if arm == "aftertx":     # the receiver's own long over, then the sender's short one just after it ends
+                ob = {}
+                ot = threading.Thread(target=lambda: ob.update(r=B.mon(rx, "ctl bulk tx %d %s 0" % (RXCTX_LONG, level),
+                                                                       read_secs=40, idle_gap=16) or ""), daemon=True)
+                ot.start(); time.sleep(after)
+            m = _BULK_TX.search(B.mon(tx, "ctl bulk tx %d %s 0" % (blen, level), read_secs=30, idle_gap=6) or "")
+            if arm == "aftertx":
+                ot.join(timeout=45)
+                own += 1 if (_BULK_TX.search(ob.get("r", "")) or [None, None])[1] == "1" else 0
+            if m and m.group(1) == "1":
+                sent += 1; khz = m.group(8) or khz
+            time.sleep(2.0)
+        if th is not None:
+            th.join(timeout=n * 11 + 60)
+        log = B.mon(rx, "ctl rxlog", read_secs=10) or ""
+        gaps = sorted(turnaround_gaps(B.mon(tx, "ctl rxlog", read_secs=10) or "")) if arm == "aftertx" else []
+    finally:
+        if pairing:
+            B.mon(rx, "pair cancel", read_secs=8)
+    if pairing and khz and rv.group(1) != khz:
+        ctx.log("     %s  the sender keyed %s kHz, the joiner listened on %s — VOID" % (tag, khz, rv.group(1))); return None
+    ov = [o for o in rxlog_overs(log) if o["lc"] or o["cc"]]
+    d = {"sent": sent, "overs": len(ov), "hdr": sum(1 for o in ov if o["hdr"] >= 1),
+         "full": sum(1 for o in ov if o["hdr"] >= 1 and o["blk"] >= 6), "lc": [o["lc"] for o in ov],
+         "slot": sum(o["slot"] for o in ov), "own_tx": len(_RXO_TX.findall(log)),
+         "rv": (rv.group(1), rv.group(2), rv.group(3)) if pairing else None, "own_long": own, "gaps": gaps}
+    if arm == "aftertx" and own != n:
+        ctx.log("     %s  the receiver aired %d of its %d long overs — VOID" % (tag, own, n)); return None
+    ctx.log("     %s  sent %d/%d  overs logged %d  header %d  whole %d  bursts %s  slot-refused %d  own TX %d%s"
+            % (tag, sent, n, d["overs"], d["hdr"], d["full"], d["lc"], d["slot"], d["own_tx"],
+               ("  rendezvous %s kHz Cc %s Slot %s" % d["rv"]) if pairing else ""))
+    if arm == "aftertx":
+        ctx.log("     %s  turnaround (the sender keyed this long after the receiver's long over ended, its own log): %s"
+                % (tag, ("%d of %d read, min %.2f s, median %.2f s, max %.2f s  %s" % (len(gaps), n, gaps[0],
+                    gaps[len(gaps) // 2], gaps[-1], gaps)) if gaps else "NONE READ"))
+    return d
+
+
+def _phase_rxctx(ctx, settle, n=10, level="p6", blen=40, arms=("idle", "pair", "pairlisten", "listen", "idle"),
+                 pair="tx,m2", after=RXCTX_AFTER_S):
+    """#145: does the joiner's state (armed to pair, inside a console listen) change what it hears of short overs?"""
+    import _common as C
+    tags = [x.strip() for x in pair.split(",") if x.strip()]
+    sids = [C.by_tag(t) for t in tags]
+    if len(tags) != 2 or None in sids or sids[0] == sids[1]:
+        ctx.log("   => NOT RUN — pair= must name two different bench radios (got %r)" % pair); return False
+    tx, rx = sids
+    cc = _CC_LIVE.search(B.mon(tx, "dmr2 cc", read_secs=6) or "")
+    ctx.log("── JOIN CONTEXT A/B: %d x %d-B overs at %s per block, %s -> %s, arms %s; sender colour code %s ──"
+            % (n, blen, level, tags[0], tags[1], "/".join(arms), cc.group(1) if cc else "?"))
+    # the control: the receiver reset and listening, nothing keyed — a log that fills without a sender is no instrument
+    B.mon(rx, "ctl rxlog reset", read_secs=6); time.sleep(20)
+    c0 = [o for o in rxlog_overs(B.mon(rx, "ctl rxlog", read_secs=10) or "") if o["lc"]]
+    ctx.log("   control (nothing keyed, 20 s): %d overs with bursts %s" % (len(c0), "— PASSED" if not c0 else "⛔ FAILED"))
+    res = []
+    for i, arm in enumerate(arms):
+        res.append((arm, _rxctx_block(ctx, tx, rx, arm, n, level, blen, "%s #%d" % (arm, i + 1), after=after)))
+    ctx.log("   %-11s %-8s %-8s %-8s %s" % ("arm", "overs", "header", "whole", "bursts per over (median)"))
+    for arm in RXCTX_ARMS:
+        ok = [d for a, d in res if a == arm and d is not None]
+        if not ok:
+            continue
+        sent = sum(d["sent"] for d in ok); lcs = sorted(x for d in ok for x in d["lc"])
+        ctx.log("   %-11s %3d/%-4d %3d/%-4d %3d/%-4d %s" % (arm, sum(d["overs"] for d in ok), sent, sum(d["hdr"] for d in ok),
+                sent, sum(d["full"] for d in ok), sent, lcs[len(lcs) // 2] if lcs else "-"))
+    return not c0 and all(d is not None and d["sent"] == n for _, d in res)
 
 
 def _run_phases(ctx, phases, settle):
@@ -2745,6 +3117,93 @@ def selftest():
     if not _tn or "_tsnet_presync(ctx, slave, settle)" not in _tn.group(0) or \
             _tn.group(0).find("_tsnet_presync(") > _tn.group(0).find('master_asks("control-first")'):
         print("  _phase_tsnet: the net must be brought into step (_tsnet_presync) BEFORE control-first"); ok = False
+    # #146 S5e: the ping phase's quality line on transport v2's `ctl` (ctl_msg.inc.c: `hdrflag=` now sits on the rows: line)
+    # and a v1 `ctl`; absent lines are None, never zeros. Then the phase itself: ONE `ctl` read per radio per side feeds
+    # both the quality line and the transport line (R-M2), and the transport line is pairota's _ctl_delta (R-S5).
+    v2ctl = ("ctl: rx ok=31 reject=2 (auth=2 len=0 replay=0 self=0 twin=0) dup=0 noseed=0 lastT=4\n  burst: parked=40 drop=0 "
+             "trunc=0 notours=2 msgs=6\n  rows: ok=50 bad=4 dup=7 stray=1 tail=6 | msgs: done=6 rebuilt=2 fail=0 lost=1 | "
+             "hdrs=9 retry=3 oldver=0 held=0/0 hdrflag=5 oldver-said=0 | shelf: rows=12 back=1 put=2 late=4\n")
+    if _flagparse(v2ctl) != (5, 31, 2):
+        print("  _flagparse: the v2 `ctl` misread: %r" % (_flagparse(v2ctl),)); ok = False
+    v1ctl = ("ctl: rx ok=7 reject=1 (auth=1 air=1 len=0 replay=0 self=0 twin=0 reclaimed=0 stale=0 last idx=1 T=82 ctr=9 hw=0)"
+             " ts-oow=0 dup=0 noseed=0 nospace=0 lastT=82\n  burst: parked=20 drop=0 trunc=0 notours=0 msgs=3\n  reasm: "
+             "active=0 want=7 got=7 seen=0x00fe flag=0x0000 hdrs=3 stray=0 overrun=0 badhdr=0 hdrflag=1\n")   # v1.2.0's layout
+    if _flagparse(v1ctl) != (1, 7, 1):
+        print("  _flagparse: a v1.2.0 `ctl` misread: %r" % (_flagparse(v1ctl),)); ok = False
+    if _flagparse("") is not None or _flagparse("ctl: rx ok=3 reject=0\n") is not None:
+        print("  _flagparse: an unread or partial `ctl` must be None, never zeros"); ok = False
+    rb = _rejparse(v2ctl + "  rejbuf[40] k=5 par=1: 50 00 02 00 78 56 34 12 0c" + " 00" * 31 + "\n")
+    if rb != {"n": 40, "k": 5, "par": 1, "type": 0x50, "idx": 2, "ctr": 0x12345678, "plen": 12}:
+        print("  _rejparse: the rejbuf header misread (LE idx/ctr): %r" % (rb,)); ok = False
+    if _rejparse(v2ctl) is not None or _rejparse("  rejbuf[0] k=0 par=0:\n") is not None:
+        print("  _rejparse: no rejbuf line, or one with no header bytes, must be None"); ok = False
+    # #146 S5e: the receive log by sender — only the entries since the last read, missed ones counted, "(open)" excluded
+    _h = os.path.dirname(os.path.abspath(__file__))            # joinota (the rxlog regexes) imports benchctl: give it
+    for _p in (os.path.dirname(_h), os.path.join(os.path.dirname(os.path.dirname(_h)), "tools")):   # the repo layout
+        if _p not in sys.path:
+            sys.path.append(_p)
+    # the first four entry lines are a REAL reply as the harness received it (20261208T160000Z-joinota joiner_rxlog.txt);
+    # the MSG/LOST/(open) lines after them follow the same print (rxo_print), sender bytes changed
+    rlx = ("rx log: 5 entries, recording\r\n"
+           "-42.30 OVER 0.00s lc=0 slot=0 hdr=0 blk=0 bulk=0 flag=0 drop=0 cc=1 cl=0\r\n"
+           "-36.28 MSG type=41 len=56 src=9c rows=7 par=0 -> ok hdr+0.44s\r\n"
+           "-32.89 TX 0.76s type=ff bursts=6/6 key=152ms unkey=224ms rearm=40ms\r\n"
+           "-26.56 MSG type=13 len=48 src=52 rows=6 par=1 -> refused hdr+0.38s\r\n"
+           "-1.20 LOST got=1/2 src=85 seen=0000\r\n"
+           "-0.30 (open) OVER 0.20s lc=3 slot=0 hdr=1 blk=2 bulk=0 flag=0 drop=0 cc=1 cl=0\r\n")
+    try:
+        r = _rxlog_new(rlx, 3)
+        if not r or r[0] != 5 or len(r[1]) != 2 or r[2] != 0 or "src=52" not in r[1][0] or "LOST" not in r[1][1]:
+            print("  _rxlog_new: entries 4-5 of 5 must be the two newest recorded lines, '(open)' excluded: %r" % (r,))
+            ok = False
+        r = _rxlog_new(rlx.replace("5 entries", "9 entries"), 0)
+        if not r or len(r[1]) != 5 or r[2] != 4:
+            print("  _rxlog_new: 9 new entries with 5 held -> 5 taken, 4 MISSED (never guessed): %r" % (r,)); ok = False
+        r = _rxlog_new(rlx.replace("5 entries", "1 entries"), 65535)
+        if not r or len(r[1]) != 2 or r[2] != 0:
+            print("  _rxlog_new: the uint16 count wraps (65535 -> 1 = 2 new): %r" % (r,)); ok = False
+        for args_, want in (((True, "n/a", "n/a"), "NO deaf-peer control ran"), ((True, True, True), "first and last"),
+                            ((True, True, "n/a"), "once, the other was n/a"), ((False, True, True), "NOT DEMONSTRATED")):
+            if want not in _ping_verdict(*args_) or (args_[1] == "n/a" and args_[2] == "n/a"
+                                                     and "control said NO REPLY" in _ping_verdict(*args_)):
+                print("  _ping_verdict%r must say %r: %r" % (args_, want, _ping_verdict(*args_)))
+                ok = False
+        if _rxlog_new(rlx.replace("-26.56 MSG", "-26.56s MSG"), 0) is not None:
+            print("  _rxlog_new: an entry-like line the pattern did not take must read UNPARSED (None), never 'missed'")
+            ok = False
+        if _rxlog_new(rlx.replace("recording", "held (a pairing ended)"), 0) is not None or _rxlog_new("", 0) is not None:
+            print("  _rxlog_new: a held or unread log must read None, never an empty tally"); ok = False
+        r0 = _rxlog_new(rlx, 0)
+        tl = _rxlog_tally(r0[1], {}) if r0 else "UNREAD/UNPARSED (the real reply's entries did not parse)"
+        if tl != {0x9c: [1, 0, 0, 0], 0x52: [1, 1, 1, 0], 0x85: [0, 0, 0, 1]}:
+            print("  _rxlog_tally: per sender [msgs, rebuilt, refused, lost] wrong: %r" % (tl,)); ok = False
+    except ImportError as e:
+        print("  rxlog: joinota (the rxlog regexes) did not import from the repo layout: %s" % e); ok = False
+    _pp2 = re.search(r"def _phase_ping\(.*?\n(?=def )", _src, re.S)
+    _loop = re.search(r"for i in range\(n\):(.*?)tally\[key\] = rs", _pp2.group(0), re.S) if _pp2 else None
+    if not _pp2 or "ctl rxlog reset" not in _pp2.group(0) or _pp2.group(0).count("_rxlog_step(") != 1 \
+            or not _loop or "_rxlog_step(" not in _loop.group(1):
+        print("  _phase_ping: the receive log must be reset once and read after EVERY check"); ok = False
+    # #144: four members answer one group PING — a check is its responder's reply, by net index, never the first listed
+    rl = [("2", "R-x", "5744", "+91", "+99", "VLO"), ("0", "R-y", "1700", "+80", "+79", "LOW")]
+    if _pick_reply(rl, 0) != (rl[1], [rl[0]]):
+        print("  _pick_reply: the responder's reply must be picked by its index, not the list order: %r" % (_pick_reply(rl, 0),))
+        ok = False
+    if _pick_reply(rl, 1) != (None, rl) or _pick_reply([], 0) != (None, []):
+        print("  _pick_reply: another member's reply must never stand in for the responder's"); ok = False
+    if _pick_reply(rl, None) != (None, rl):
+        print("  _pick_reply: an unread index attributes nothing"); ok = False
+    _po = re.search(r"def _ping_once\(.*?\n(?=def )", _src, re.S)
+    if not _po or "reps[0]" in _po.group(0) or "_pick_reply(reps, ridx)" not in _po.group(0):
+        print("  _ping_once: the check must be scored through _pick_reply, never reps[0]"); ok = False
+    _pp = re.search(r"def _phase_ping\(.*?\n(?=def )", _src, re.S)
+    _pb = _pp.group(0) if _pp else ""
+    if _pb.count("_ctl_text(") != 2 or "_flagstat(" in _pb or "B.mon(sid, \"ctl\"" in _pb:
+        print("  _phase_ping: `ctl` must be read exactly once per side (_ctl_text), not again by _flagstat"); ok = False
+    if _pb.count("ridx=nidx[") != 3:
+        print("  _phase_ping: both controls and every check must name the responder's net index (ridx=nidx[...])"); ok = False
+    if "PO._ctl_delta(c0[sid], c1[sid])" not in _pb:
+        print("  _phase_ping: the transport line must be pairota's _ctl_delta over the SAME two snapshots"); ok = False
     # the bulk report parser on the firmware's own lines (ctl_bulk.inc.c): an armed park with its blob line, an unarmed
     # one without, and a reply that is not a bulk report at all must read as None (absence is not zero)
     armed = ("bulk rx: armed=1 hdr=8 hdrflag=0 hdrbad=0 parked=198 dup=190 crcbad=3 tail=8 moved=2 lone=1 conflict=0 flag=402 "
@@ -2763,6 +3222,14 @@ def selftest():
     d = bulk_parse(armed.replace("span_ms=9876\n", "span_ms=9876\n  armed park lacks 9 units [1,2,3,4,5,6,7,8,...]\n"))
     if not d or d.get("lack") != 9 or d.get("lacklist") != [1, 2, 3, 4, 5, 6, 7, 8]:
         print("  bulk_parse: #139 a truncated missing list misread: %r" % (d,)); ok = False
+    # #160: the parity build's line — units of 230, complete by parity with data short, data= parsed; the old line has no data
+    par = armed.replace("seg3=9/9", "seg3=30/41").replace("units=198/198 missing=0 bad=0 complete=1",
+                                                          "units=219/230 missing=11 bad=0 complete=1 data=190/198")
+    d = bulk_parse(par)
+    if not d or d["got"] != 219 or d["want"] != 230 or d["complete"] != 1 or d.get("dgot") != 190 or d.get("dwant") != 198:
+        print("  bulk_parse: #160 the parity report misread: %r" % (d,)); ok = False
+    if "dgot" in (bulk_parse(armed) or {"dgot": 1}):
+        print("  bulk_parse: #160 a report without data= must leave no 'dgot' (older firmware)"); ok = False
     if "lack" in (bulk_parse(armed) or {"lack": 1}):
         print("  bulk_parse: #139 no missing-unit line must leave no 'lack' (older firmware)"); ok = False
     if bulk_parse("ctl: unknown subcommand\n") is not None or bulk_parse(None) is not None:
@@ -2770,6 +3237,41 @@ def selftest():
     m = _BULK_TX.search("bulk tx: ok=1 over_ms=12345 key_ms=40 unkey_ms=120 rearm_ms=32 naks=+0 pl1=0x86 khz=440000")
     if not m or m.group(1) != "1" or m.group(7).lower() != "86" or m.group(8) != "440000":
         print("  _BULK_TX: the transmit line misread"); ok = False
+    # len= (#145): a length the firmware refuses, or one that is not whole units, must be refused here — keying nothing
+    for good, want in (("40", 40), ("1584", 1584), ("8", 8), ("1600", 1600)):
+        if bulk_len(good) != want:
+            print("  bulk_len: %r must read %d, got %r" % (good, want, bulk_len(good))); ok = False
+    for bad in ("0", "7", "41", "1601", "1608", "x", "", None, "-8", "0x28"):
+        if bulk_len(bad) is not None:
+            print("  bulk_len: %r must be refused, got %r" % (bad, bulk_len(bad))); ok = False
+    # the receive log's reader (#145): the open over counts (the block's last over is still open when read), TX and MSG
+    # lines are not overs, and an unknown arm is refused
+    rl = ("rx log: 4 entries, recording\n  -12.40 OVER 1.08s lc=12 slot=0 hdr=1 blk=7 bulk=0 flag=0 drop=0 cc=1 cl=1\n"
+          "  -11.03 MSG type=50 len=70 src=9c blocks=7 flagged=0 -> pair hdr+0.38s\n"
+          "  -9.80 TX 1.08s type=40 bursts=11/11 key=152ms unkey=224ms rearm=40ms\n"
+          "  -3.07 (open) OVER 0.64s lc=2 slot=1 hdr=0 blk=1 bulk=0 flag=1 drop=0 cc=0 cl=1\n")
+    ov = rxlog_overs(rl)
+    if len(ov) != 2 or ov[0]["open"] or not ov[1]["open"] or (ov[0]["lc"], ov[0]["hdr"], ov[0]["blk"]) != (12, 1, 7) \
+            or (ov[1]["lc"], ov[1]["slot"], ov[1]["flag"]) != (2, 1, 1) or len(_RXO_TX.findall(rl)) != 1:
+        print("  rxlog_overs: misread the receive log: %r" % (ov,)); ok = False
+    if rxlog_overs("ctl: unknown subcommand") or rxlog_overs(None):
+        print("  rxlog_overs: a non-log must give no overs"); ok = False
+    if rxctx_arms("idle,pair,pairlisten,listen,idle") is None or rxctx_arms("idle,aftertx,idle") is None \
+            or rxctx_arms("idle,bogus") is not None or rxctx_arms("") is not None:
+        print("  rxctx_arms: a known list must pass and an unknown arm must be refused"); ok = False
+    # the master's own log from the 2026-12-07 09:01 join (abridged): it keyed 0.00 / 0.06 s after the joiner's REPLY
+    jl = ("-334.84 OVER 14.01s lc=222 slot=0 hdr=5 blk=211 bulk=206 flag=140 drop=0 cc=1 cl=1\n"
+          "-320.83 TX 1.21s type=50 bursts=13/13 key=152ms unkey=224ms rearm=32ms\n"
+          "-318.20 OVER 13.44s lc=221 slot=0 hdr=5 blk=209 bulk=206 flag=138 drop=0 cc=1 cl=0\n"
+          "-304.70 TX 1.21s type=50 bursts=13/13 key=160ms unkey=224ms rearm=32ms\n"
+          "-303.42 TX 1.15s type=10 bursts=11/11 key=152ms unkey=224ms rearm=32ms\n"
+          "-183.10 OVER 1.08s lc=12 slot=0 hdr=1 blk=5 bulk=0 flag=5 drop=0 cc=1 cl=1\n"
+          "-180.41 TX 1.15s type=10 bursts=11/11 key=152ms unkey=224ms rearm=32ms\n")
+    g = turnaround_gaps(jl)
+    if g != [0.0, 0.06, 1.34]:   # -303.42 follows the -318.20 over by 1.34 s; -180.41 follows only a SHORT over: none
+        print("  turnaround_gaps: misread the master's log: %r (want [0.0, 0.06, 1.34])" % (g,)); ok = False
+    if turnaround_gaps("-10.00 TX 1.00s type=50 bursts=13/13") or turnaround_gaps(None):
+        print("  turnaround_gaps: a TX with no long over before it must give nothing"); ok = False
     print("ctlqual selftest:", "PASS" if ok else "FAIL")
     return 0 if ok else 1
 

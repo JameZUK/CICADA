@@ -965,6 +965,7 @@ static char wait_key(void){
             /* USB just enumerated (flagged from the ISR-context presence callback): announce it here,
              * where the UI and the console are safe to touch. */
             if(g_console_usb_new){ g_console_usb_new = 0; ui_notify(UI_INFO, "CONSOLE USB"); }
+            ctlm_oldver_service();   /* a radio of an earlier transport version heard: say so (rate-limited) */
             g_con_sec = CON_SEC_PTT;   /* the PTT poll, and an over a press runs inside it */
             { static uint16_t ptt_tick=0; static uint8_t ptt_db=0; static uint8_t ptt_last=0; /* PTT-key-TX: PA10 front-panel PTT (active-low). The PA10 pull-up is re-applied every poll so any sct_boot/mode-change cannot clobber it. Debounce: 3 consecutive pressed polls (~30 ms) for the noisy PA10/crosstalk. km_lcd shows the PTT state on the LCD on each press/release. */
               if(!g_ptt_key_tx || g_sctcap) g_ptt_down = 0u;   /* a poll that is off publishes no press */

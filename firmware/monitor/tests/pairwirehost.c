@@ -73,6 +73,10 @@ static void k_mutex_unlock(k_mutex *m) { m->n--; }
  * constant, not a copy of it. */
 #include "ctl_burst.inc.c"
 static void putdec(uint32_t v)   { (void)v; }   /* puts_ already exists above */
+static void putc_(char c)        { (void)c; }   /* the pair log's printer (#143) */
+static void puthex(uint32_t v, int digits) { (void)v; (void)digits; }
+static inline uint32_t mon_irq_save(void) { return 0u; }   /* mon.h's host form */
+static inline void mon_irq_restore(uint32_t pm) { (void)pm; }
 /* the channel-activity record ctl_xch reads for background jobs (rf/sct/mode_dmr in firmware) */
 static volatile uint8_t  g_tx_active;
 static volatile uint32_t g_pahot_seq;
@@ -89,6 +93,13 @@ static unsigned g_host_bulk_tx; static const struct ctlb_bulk_tail *g_host_bulk_
 static int ctlb_tx_message_bulk(const uint8_t *m, unsigned l, uint32_t d, uint32_t s, int g, uint8_t pl1,
                                 const struct ctlb_bulk_tail *bt)
 { g_host_bulk_tx++; g_host_bulk_last = bt; return ctlb_tx_message_pl1(m, l, d, s, g, pl1); }
+/* #146 S3: a fixed-identity send (a pairing frame): its N(S) and airing index, recorded per call */
+static uint8_t g_host_frame_ns[32], g_host_frame_air[32]; static unsigned g_host_frame_n;
+static int ctlb_tx_frame(const uint8_t *m, unsigned l, uint32_t d, uint32_t s, int g, uint8_t pl1,
+                         const struct ctlb_bulk_tail *bt, uint8_t ns, uint8_t air)
+{ if (g_host_frame_n < 32u) { g_host_frame_ns[g_host_frame_n] = ns; g_host_frame_air[g_host_frame_n] = air; }
+  g_host_frame_n++;
+  return bt ? ctlb_tx_message_bulk(m, l, d, s, g, pl1, bt) : ctlb_tx_message_pl1(m, l, d, s, g, pl1); }
 #include "ctl_xch.inc.c"          /* the real engine — pairing's frames are its jobs */
 /* ---- the SPAKE2 surface, stubbed. The crypto itself is covered by crypto-core's own KATs; what this file tests is the
  * carrier and the policy around it. ---- */
@@ -127,7 +138,8 @@ static int bpw_pair_master_push(uint32_t peer){ g_pair_master_push++; g_pair_mas
 static int bpw_pair_handover_state(void){ return g_host_has_plan ? g_host_ho : 0; }
 static int bpw_pair_handover_noclock(void){ return g_host_noclock; }
 static unsigned g_host_ho_abort;
-static void bpw_pair_handover_abort(void){ g_host_ho_abort++; }
+/* the real one stops the handover and clears its outcome (bpw_ho_set(0)): modelled, so a test sees what an abort leaves */
+static void bpw_pair_handover_abort(void){ g_host_ho_abort++; g_host_ho = 0; }
 /* the real one clears the outcome a finished handover left (#141): modelled, so a test can leave one behind */
 static unsigned g_host_ho_new; static void bpw_pair_handover_new(void){ g_host_ho_new++; g_host_ho = 0; }
 static unsigned g_host_refused_clear;
@@ -153,7 +165,8 @@ static unsigned g_host_admit_n; static uint32_t g_host_admit_id;
 static int nreg_admit(uint32_t id, uint16_t *idx){ g_host_admit_n++; g_host_admit_id = id; if (g_host_admit == AESFH_REG_OK) *idx = g_host_admit_idx; return g_host_admit; }
 static int g_host_paircheck = AESFH_REG_OK; static unsigned g_host_paircheck_n;
 static int nreg_pair_check(uint32_t a, uint32_t b){ (void)a; (void)b; g_host_paircheck_n++; return g_host_paircheck; }
-static unsigned g_host_bcast; static void nreg_bcast_soon(uint32_t d, uint8_t t){ (void)d; (void)t; g_host_bcast++; }
+static unsigned g_host_bcast; static uint32_t g_host_bcast_to;
+static void nreg_bcast_soon(uint32_t d, uint8_t t, uint32_t j){ (void)d; (void)t; g_host_bcast++; g_host_bcast_to = j; }
 static int g_host_member = 1, g_host_master = 1;
 static int nid_member(uint16_t *i, uint32_t *d, int *j){ (void)i; (void)d; (void)j; return g_host_member; }
 /* net_ident.inc.c: the granted index in force for a join's root in use (nreghost proves the index itself) */
@@ -162,7 +175,8 @@ static void nid_join_live(uint16_t idx, const uint8_t root[32]){ g_host_live_idx
 static int bp_is_master(void){ return g_host_master; }
 static int g_host_plan_ready = 1; static int bp_plan_ready(void){ return g_host_plan_ready; }
 static unsigned g_host_join_push; static uint32_t g_host_join_peer;
-static int bpw_join_push(uint32_t peer){ g_host_join_push++; g_host_join_peer = peer; return g_host_has_plan; }
+/* the real one starts the handover (bpw_ho_set(1)) when there is a plan: modelled, so an abort and a restart are seen */
+static int bpw_join_push(uint32_t peer){ g_host_join_push++; g_host_join_peer = peer; if (g_host_has_plan) g_host_ho = 1; return g_host_has_plan; }
 enum { CTLM_ENC_OK = 0, CTLM_ENC_NOSEED, CTLM_ENC_NOCLOCK, CTLM_ENC_NOROLE, CTLM_ENC_CTR_OUT, CTLM_ENC_IDX };   /* ctl_msg.inc.c's */
 static int g_host_enc_why = CTLM_ENC_OK; static int ctlm_enc_why(void){ return g_host_enc_why; }
 
@@ -228,6 +242,12 @@ static void pair_rx_follow(void) { g_host_rx_follow++; g_host_rx_follow_cc = g_d
 static uint32_t g_host_net = (439000u << 4) | 3u;   /* voice.inc.c hop_net(): the selected channel's net */
 static uint32_t hop_net(void) { return g_host_net; }
 #define pair_rx_frame pair_rx_frame_fw     /* the radio's fork; the test's wrapper (below) delivers a frame with its blob */
+/* the receive log lives in ctl_burst_rx.inc.c (not included here): pairing resets, holds and prints it */
+static void rxo_reset(void){}
+static unsigned g_host_rxbad;                 /* stub: `sct tape rxbad`'s trigger (sct.inc.c), counted */
+static void tape_note_rxbad(void){ g_host_rxbad++; }
+static void rxo_hold(void){}
+static void rxo_print(void){}
 #include "pair_wire.inc.c"
 #undef pair_rx_frame
 static int pair_pending(void) { return g_host_pend; }
@@ -266,24 +286,33 @@ static void host_blob(uint8_t b[PAIR_PQ_BLOB], int to_initiator)
 { uint8_t h[32];
   if (to_initiator) { uint8_t ss[32], ekh[32], cth[32]; host_kem(1, b, ss, ekh, cth); } else host_ek(b, 0);
   aesfh_mlkem_h(h, b, AESFH_MLKEM_EK); memcpy(b + AESFH_MLKEM_EK, h, 16u); }
-/* air a blob through the RX router, as the over's bulk segments: every header and block (`lose` = a unit not heard, -1 none),
- * then the terminator */
-static void air_blob(const uint8_t *blob, uint8_t sess, int lose)
-{ ctlb_bulk_tail bt = { blob, PAIR_PQ_BLOB, sess }; uint8_t h[CTLB_HDR_LEN], blk[CTLB_BLK_LEN], term[9] = {0}; unsigned sg, i;
+/* air a blob through the RX router, as the over's bulk segments with its parity units (#160): every header and block
+ * except `nlose` units from unit `lose` (-1 none), then the terminator */
+static void air_blob_n(const uint8_t *blob, uint8_t sess, int lose, unsigned nlose)
+{ static uint8_t par[CTLB_BULK_PARB]; ctlb_bulk_tail bt = { blob, PAIR_PQ_BLOB, sess, par };
+  uint8_t h[CTLB_HDR_LEN], blk[CTLB_BLK_LEN], term[9] = {0}; unsigned sg, i;
+  if (ctlb_bulk_par_make(blob, PAIR_PQ_BLOB, par) != 0) { printf("  FAIL air_blob_n: no parity units made\n"); exit(1); }
   for (sg = 0; sg < CTLB_BULK_NSEG(PAIR_PQ_BLOB); sg++) {
       unsigned nb = ctlb_blocks_for(ctlb_bulk_seg_len(PAIR_PQ_BLOB, sg));
       ctlb_bulk_hdr_build(h, 9u, 0x105E6Fu, ctlb_bulk_seg_len(PAIR_PQ_BLOB, sg), sg, 1);
       (void)ctlb_bulk_route(&g_bulk_rx, CTLB_FP_HEADER, h, CTLB_HDR_LEN, k_ticks);
       for (i = 0; i < nb; i++) {
-          if ((int)(sg * CTLB_BULK_UNITS_SEG + i) == lose) continue;
+          int u = (int)(sg * CTLB_BULK_UNITS_SEG + i);
+          if (lose >= 0 && u >= lose && u < lose + (int)nlose) continue;
           ctlb_bulk_block_fill(blk, &bt, sg, i);
           (void)ctlb_bulk_route(&g_bulk_rx, (uint8_t)(CTLB_FP_RATE12 | CTLB_FP_FAILED), blk, CTLB_BLK_LEN, k_ticks);
       } }
   (void)ctlb_bulk_route(&g_bulk_rx, CTLB_T_TERM, term, 9u, k_ticks); }
+static void air_blob(const uint8_t *blob, uint8_t sess, int lose) { air_blob_n(blob, sess, lose, 1u); }
+/* #160: the tail a frame aired carries its blob's parity units (the TX path refuses a tail without them) */
+static int tail_has_par(const struct ctlb_bulk_tail *bt)
+{ uint8_t want[CTLB_BULK_PARB];
+  return bt && bt->par && ctlb_bulk_par_make(bt->data, bt->len, want) == 0 && memcmp(bt->par, want, sizeof want) == 0; }
 /* the peer's blob, aired with its frame's session byte for its kind */
-static void air_peer(int to_initiator, int lose)
+static void air_peer_n(int to_initiator, int lose, unsigned nlose)
 { static uint8_t b[PAIR_PQ_BLOB]; host_blob(b, to_initiator);
-  air_blob(b, pair_pq_sess(to_initiator ? PAIR_PQ_SESS_CT : PAIR_PQ_SESS_EK), lose); }
+  air_blob_n(b, pair_pq_sess(to_initiator ? PAIR_PQ_SESS_CT : PAIR_PQ_SESS_EK), lose, nlose); }
+static void air_peer(int to_initiator, int lose) { air_peer_n(to_initiator, lose, 1u); }
 /* A test frame arrives with its blob, as on the air (the over carries both): the blob through the router first, then the
  * frame — the radio completes at once. g_host_autobulk = 0: the frame alone (t_pq airs the blob itself). */
 static int g_host_autobulk = 1;
@@ -324,7 +353,8 @@ static int fails;
                                  printf(__VA_ARGS__); printf("\n"); fails++; } }while(0)
 
 static void reset(void)
-{ pair_wire_init(); g_pw_rx=g_pw_refused=g_pw_tx=g_pw_txfail=g_pw_badframe=0;
+{ pair_wire_init(); ctlb_rx_init(&g_ctlb_rx);   /* both receive slots (the shelf too): no test inherits another's frame */
+  g_pw_rx=g_pw_refused=g_pw_tx=g_pw_txfail=g_pw_badframe=0;
   g_notify_info=g_notify_warn=0; g_tx_calls=0; g_loaded=0;
   g_pair_air_ms=0; g_pair_init_loaded=0; g_pair_replied=0; g_host_busy=0; g_pw_dup=0;
   g_key_depth=0; g_key_begins=0; g_key_unbracketed=0;
@@ -975,8 +1005,15 @@ static void t_kc(void)
     n = pair_frame_build(f, PAIR_KIND_CONFIRM, g_pair_session, 1, ELEM, proof_j());   /* its own 'B' tag, reflected */
     CK(pair_rx_frame(f, n, k_ticks) == 1 && !g_pwz.matched && g_pwz_badtag == 1u,
        "★ the joiner's own proof reflected back is NOT the initiator's (matched=%u badtag=%u)", g_pwz.matched, g_pwz_badtag);
+    { const pair_plog *e = &g_pair_plog[(uint16_t)(g_pair_plog_n - 1u) % PAIR_PLOG_N];
+      CK(e->ev == PLOG_CONF_BAD && e->kind == PAIR_KIND_CONFIRM && e->step == PWZ_CONFIRM,
+         "★ #143 the pair log says what was done with it: a CONFIRM, at step CONFIRM, its proof refused (ev %u)", e->ev); }
     n = pair_frame_build(f, PAIR_KIND_CONFIRM, g_pair_session ^ 1u, 1, ELEM, kc_a(1u, 0));
     CK(pair_rx_frame(f, n, k_ticks) == 1 && !g_pwz.matched, "a CONFIRM on another session is not ours");
+    { const pair_plog *e = &g_pair_plog[(uint16_t)(g_pair_plog_n - 1u) % PAIR_PLOG_N];
+      CK(e->ev == PLOG_CONF_STRAY && e->sess == (uint8_t)(g_pair_session ^ 1u) && e->rsess == (uint8_t)g_pair_reply_session,
+         "★ #143 ...a stray CONFIRM is logged as one, with both sessions, so a mismatch shows (ev %u s %02x r %02x)",
+         e->ev, e->sess, e->rsess); }
     /* a CONFIRM whose flags were rewritten on the air (plan-follows 1 -> 0, pair_sum recomputed by the builder) still
      * carries the proof over the original flags: refused */
     n = pair_frame_build(f, PAIR_KIND_CONFIRM, g_pair_session, 0, ELEM, kc_a(1u, 0));
@@ -984,6 +1021,9 @@ static void t_kc(void)
     n = pair_frame_build(f, PAIR_KIND_CONFIRM, g_pair_session, 1, ELEM, kc_a(1u, 0));
     g_pair_rung_n = 6u;                                  /* six replies aired: the last one in sweep 1 */
     CK(pair_rx_frame(f, n, k_ticks) == 1 && g_pwz.matched && g_pwz.plan_follows, "★ the initiator's proof is accepted");
+    { const pair_plog *e = &g_pair_plog[(uint16_t)(g_pair_plog_n - 1u) % PAIR_PLOG_N];
+      CK(e->ev == PLOG_CONF_OK && e->step == PWZ_CONFIRM, "★ #143 ...and logged as taken, at the step it arrived in (ev %u step %u)",
+         e->ev, e->step); }
     CK(g_pair_rung_n == 4u, "★ #464 the JOINER's answer (the confirm) holds sweep 1 for its ACKs (got %u)", g_pair_rung_n);
 }
 
@@ -1054,8 +1094,12 @@ static void t_wizard(void)
     n = pair_frame_build(f, PAIR_KIND_REPLY, g_pair_session, 1, ELEM, proof(0)); (void)pair_rx_frame(f, n, k_ticks);
     run_for(20000u);
     CK(!xch_busy(XCH_PAIR_CONFIRM), "the first CONFIRM airings are done");
-    (void)pair_rx_frame(f, n, k_ticks);
-    CK(xch_busy(XCH_PAIR_CONFIRM), "★ a repeat REPLY (the joiner has no proof yet) re-airs the CONFIRM");
+    { const unsigned ab0 = g_host_ho_abort; const uint32_t rs0 = g_pw_ho_restart;
+      (void)pair_rx_frame(f, n, k_ticks);
+      CK(xch_busy(XCH_PAIR_CONFIRM), "★ a repeat REPLY (the joiner has no proof yet) re-airs the CONFIRM");
+      CK(g_host_ho_abort == ab0 && g_pw_ho_restart == rs0,
+         "★ #143 ...and a PAIRING's handover runs on (its joiner holds the root from its own REPLY): aborts +%u restarts +%u",
+         g_host_ho_abort - ab0, g_pw_ho_restart - rs0); }
     /* the joiner: proof + plan, then saves, and lingers on the rendezvous for the last ACK */
     reset();
     pair_cmd_join(123456u); g_ctlb_rx.src = 0x1234567u;
@@ -1431,9 +1475,38 @@ static void t_join_master(void)
     run_for(20000u); pair_service();
     CK(g_host_join_push == 1u && g_host_join_peer == J_ID && g_pair_master_push == 0u,
        "★ then the plan goes to the joiner, without a seizure (join %u to %06x, master push %u)", g_host_join_push, g_host_join_peer, g_pair_master_push);
-    g_host_ho = 2; pair_service();
+    /* #143 (HW 2026-12-06 15:25Z/15:47Z, a join over a path that had passed): the CONFIRM was lost. The joiner, without the net's root, cannot
+     * open the handover's messages, and re-replies. That repeat must stop the handover — its tries were spent on messages
+     * nobody could open — and air the CONFIRM again; the handover starts afresh once that airing is done. A handover left
+     * running fails (every try went to a joiner without the key), and that must not end the join. */
+    CK(g_host_ho == 1, "the handover is running (state %d)", g_host_ho);
+    { const unsigned ab0 = g_host_ho_abort; const uint32_t rs0 = g_pw_ho_restart;
+      n = pair_frame_build(f, PAIR_KIND_REPLY, g_pair_session, 1u | PAIR_F_JOIN, ELEM, proof(0)); (void)pair_rx_frame(f, n, k_ticks);
+      CK(xch_busy(XCH_PAIR_CONFIRM), "★ #143 a repeat REPLY mid-handover airs the CONFIRM again");
+      CK(g_host_ho_abort == ab0 && g_host_ho == 1, "★ #143 ...the RX side only records it: the handover is stopped by pair_service (aborts +%u)",
+         g_host_ho_abort - ab0);
+      g_host_ho = 3;                          /* meanwhile its tries ran out: the joiner could open none of its messages (HW) */
+      pair_service();
+      CK(g_host_ho_abort == ab0 + 1u && g_pw_ho_restart == rs0 + 1u && g_host_ho == 0 && !g_pair_join_ho,
+         "★ #143 the next PLAN pass STOPS the handover, its failure included (aborts +%u, restarts +%u, state %d)",
+         g_host_ho_abort - ab0, g_pw_ho_restart - rs0, g_host_ho);
+      CK(g_pwz.step == PWZ_PLAN && g_host_join_push == 1u,
+         "★ #143 ...the join does NOT fail, and the plan waits for the CONFIRM's re-air (step %u fail %u push %u)",
+         g_pwz.step, g_pwz.fail, g_host_join_push);
+      run_for(20000u); pair_service();
+      CK(g_host_join_push == 2u && g_host_join_peer == J_ID && g_host_ho == 1 && g_pwz.step == PWZ_PLAN,
+         "★ #143 the handover starts again, fresh, once the CONFIRM has aired (push %u state %d step %u)",
+         g_host_join_push, g_host_ho, g_pwz.step); }
+    /* a delivered handover is the joiner's ACK under the root: a repeat REPLY then (a stale airing) must not undo it */
+    g_host_ho = 2;
+    { const unsigned ab0 = g_host_ho_abort;
+      (void)pair_rx_frame(f, n, k_ticks);
+      CK(g_host_ho_abort == ab0 && g_host_ho == 2, "★ #143 a repeat REPLY after delivery leaves the handover alone (aborts +%u state %d)",
+         g_host_ho_abort - ab0, g_host_ho); }
+    pair_service();
     CK(g_pwz.step == PWZ_DONE && g_dec_yes == 0u && g_dec_no == 0u, "★ delivered: DONE, with nothing of its own to save (step %u)", g_pwz.step);
     CK(g_host_bcast == 1u, "★ ...and the net is sent its registry with the new member (%u)", g_host_bcast);
+    CK(g_host_bcast_to == J_ID, "★ #155 ...and the joiner itself, under the ARQ (to %06x, want %06x)", g_host_bcast_to, J_ID);
     CK(g_pair_join == 0u, "the exchange's join state ends with it");
     /* #141 (HW 2026-12-06 03:43Z): this master's PREVIOUS join was delivered, and its outcome (2) is still in the plan
      * layer; this join's plan waits for its CONFIRM to air. Its first PLAN pass must not read that outcome as its own:
@@ -1566,6 +1639,34 @@ static void t_oldver(void)
     CK(g_loaded == 0u && g_pwz.step == PWZ_LISTEN && g_pq && !g_pq->pending, "...and it leaves nothing waiting");
     k_ticks += PAIR_WINDOW_MS + 1u; pair_service();
     CK(g_pwz.step == PWZ_FAIL && g_pwz.fail == PWZF_OLDVER, "★ the wizard says the other radio is older (fail %u)", g_pwz.fail);
+    /* #146 S4: a v1.2.0 radio's frames never reach pair_rx_frame — transport v2 counts its v1 headers oldver= and decodes
+     * nothing — so a give-up names it from that count. The control first: a give-up with nothing old heard is not it. */
+    reset(); pair_cmd_join(123456u);
+    k_ticks += PAIR_WINDOW_MS + 1u; pair_service();
+    CK(g_pwz.step == PWZ_FAIL && g_pwz.fail != PWZF_OLDVER, "control: nothing old heard, the give-up is not OLD VERSION (fail %u)", g_pwz.fail);
+    reset(); pair_cmd_join(123456u);
+    g_ctlb_rx.n_oldver++;
+    k_ticks += PAIR_WINDOW_MS + 1u; pair_service();
+    CK(g_pwz.step == PWZ_FAIL && g_pwz.fail == PWZF_OLDVER,
+       "★ #146 S4 a v1 transport header heard during the attempt: the wizard says the other radio is older (fail %u)", g_pwz.fail);
+}
+
+/* #145: a pairing frame damaged on the air — its magic arrived, its parse failed. It is not a pairing frame to act on (the
+ * trust boundary refuses it), but it is named: the pair log says `badframe aux=4`, and `sct tape rxbad` freezes on it. */
+static void t_corrupt(void)
+{
+    uint8_t f[80]; unsigned n0;
+    reset(); pair_cmd_join(123456u);
+    memset(f, 0, sizeof f); (void)pair_frame_build(f, PAIR_KIND_CONFIRM, g_pair_session, 0, ELEM, 0);
+    f[20] ^= 0x5Au;                                         /* one damaged byte: the checksum no longer holds */
+    n0 = g_pair_plog_n; g_host_rxbad = 0u;
+    CK(pair_rx_frame(f, PAIR_FRAME_LEN, k_ticks) == 0 && g_pw_rx == 0u, "★ a damaged frame is not taken (rx %u)", g_pw_rx);
+    CK(g_pair_plog_n == n0 + 1u && g_pair_plog[n0 % PAIR_PLOG_N].ev == PLOG_BADFRAME && g_pair_plog[n0 % PAIR_PLOG_N].aux == 4u,
+       "★ ...and the pair log names it (badframe aux=4)");
+    CK(g_host_rxbad == 1u, "★ ...and `sct tape rxbad` is told (%u)", g_host_rxbad);
+    memset(f, 0xC3, sizeof f); n0 = g_pair_plog_n; g_host_rxbad = 0u;
+    CK(pair_rx_frame(f, PAIR_FRAME_LEN, k_ticks) == 0 && g_pair_plog_n == n0 && g_host_rxbad == 0u,
+       "a message that is not a pairing frame at all is left alone");
 }
 
 /* #129, protocol v4: the hybrid half. What each radio airs after its frame, the frame waiting for its blob, the blob
@@ -1584,9 +1685,10 @@ static void t_pq(void)
     { static uint8_t ek[AESFH_MLKEM_EK]; uint8_t h[32]; host_ek(ek, 1); aesfh_mlkem_h(h, ek, AESFH_MLKEM_EK);
       CK(g_tx_kind == PAIR_KIND_OFFER && g_host_bulk_last && g_host_bulk_last->len == PAIR_PQ_BLOB
          && g_host_bulk_last->sess == pair_pq_sess(PAIR_PQ_SESS_EK) && memcmp(g_host_bulk_last->data, ek, AESFH_MLKEM_EK) == 0
-         && memcmp(g_host_bulk_last->data + AESFH_MLKEM_EK, h, 16u) == 0,
-         "★ the OFFER airs ek || H(ek)[0..15] after its frame, under the ek's session byte (bulk overs %u)", g_host_bulk_tx); }
-    /* 2 — the REPLY before its ct waits; a ct one unit short decides nothing; two airings together complete it */
+         && memcmp(g_host_bulk_last->data + AESFH_MLKEM_EK, h, 16u) == 0 && tail_has_par(g_host_bulk_last),
+         "★ the OFFER airs ek || H(ek)[0..15] after its frame, under the ek's session byte, with its parity units (#160) (bulk overs %u)", g_host_bulk_tx); }
+    /* 2 — the REPLY before its ct waits; a ct one unit past the parity's reach (33 lost, #160) decides nothing; two airings
+     * together complete it */
     g_ctlb_rx.src = 0x105E6Fu;
     n = pair_frame_build(f, PAIR_KIND_REPLY, g_pair_session, 1, ELEM, proof(0));
     const unsigned s0 = g_spake_finish;
@@ -1596,11 +1698,14 @@ static void t_pq(void)
          "★ #138 SPAKE2 runs on the frame alone, while the ct is still arriving (finish calls %u, k_set %u)",
          g_spake_finish - s0, g_pq->k_set); }
     { pair_wiz_view v; pair_wiz_get(&v); CK(v.key_pct == 0u, "S4 the wizard reads no key arriving before a unit is parked (%u%%)", v.key_pct); }
-    air_peer(1, 70); pair_service();
-    CK(g_loaded == 0u && g_pq->pending && g_pq_trailer_bad == 0u && g_kem_dec == 0u,
-       "★ a ct one unit short is not used (loaded %u trailer-bad %u decaps %u)", g_loaded, g_pq_trailer_bad, g_kem_dec);
+    { const uint32_t rb0 = g_pq_rebuilt;
+      air_peer_n(1, 70, 33u); pair_service();
+      CK(g_loaded == 0u && g_pq->pending && g_pq_trailer_bad == 0u && g_kem_dec == 0u && g_pq_rebuilt == rb0,
+         "★ a ct 33 units short (one past the parity) is not used or rebuilt (loaded %u trailer-bad %u decaps %u)",
+         g_loaded, g_pq_trailer_bad, g_kem_dec);
+      CK(g_bulk_rx.park == &g_pq->park, "...and its park stays armed for the next airing"); }
     { pair_wiz_view v; pair_wiz_get(&v);
-      CK(v.key_pct == 99u, "★ S4 the wizard reads the share parked: 197 of 198 units = 99%% (read %u%%)", v.key_pct); }
+      CK(v.key_pct == 99u, "★ S4 the wizard reads the share parked: 197 of the 198 needed = 99%% (read %u%%)", v.key_pct); }
     air_peer(1, 5); pair_service();
     { pair_wiz_view v; pair_wiz_get(&v); CK(v.key_pct == 100u, "★ S4 ...and 100%% once it is whole (read %u%%)", v.key_pct); }
     CK(g_loaded == 1u && g_kem_dec == 1u && memcmp(g_host_root, root4(1), 32) == 0,
@@ -1610,6 +1715,28 @@ static void t_pq(void)
     { int z = 1; for (i = 0; g_pq && i < AESFH_MLKEM_DK; i++) if (g_pq->u.dk[i]) z = 0;
       CK(g_pq && z, "★ the decapsulation key is wiped once used"); }
     CK(g_bulk_rx.park == 0, "the park is disarmed once its blob is in");
+    /* 2b — #160: a ct that lost 32 units in its one airing is rebuilt from its parity and used, no second airing */
+    { const uint32_t rb0 = g_pq_rebuilt, ru0 = g_pq_rebuilt_units;
+      reset(); g_host_autobulk = 0; pair_cmd_auto(); g_ctlb_rx.src = 0x105E6Fu;
+      n = pair_frame_build(f, PAIR_KIND_REPLY, g_pair_session, 1, ELEM, proof(0)); (void)pair_rx_frame(f, n, k_ticks);
+      air_peer_n(1, 70, 32u); pair_service();
+      CK(g_loaded == 1u && g_kem_dec == 1u && memcmp(g_host_root, root4(1), 32) == 0 && g_pq_trailer_bad == 0u,
+         "★ #160 a ct 32 units short in ONE airing: rebuilt, decapsulated, the v4 root in use (loaded %u decaps %u)",
+         g_loaded, g_kem_dec);
+      CK(g_pq_rebuilt == rb0 + 1u && g_pq_rebuilt_units == ru0 + 32u, "★ #160 ...and counted: rebuilt +%u, units +%u",
+         g_pq_rebuilt - rb0, g_pq_rebuilt_units - ru0); }
+    /* 2c — a rebuild from a wrong unit (what a CRC-16 that passed it leaves) is judged by the trailer, as a whole blob is */
+    { const uint32_t tb0 = g_pq_trailer_bad;
+      reset(); g_host_autobulk = 0; pair_cmd_auto(); g_ctlb_rx.src = 0x105E6Fu;
+      n = pair_frame_build(f, PAIR_KIND_REPLY, g_pair_session, 1, ELEM, proof(0)); (void)pair_rx_frame(f, n, k_ticks);
+      air_peer_n(1, 70, 32u); g_pq->park.unit[CTLB_BULK_NUNITS(PAIR_PQ_BLOB) + 3u][3] ^= 0x10u;   /* parity unit 3 */
+      pair_service();
+      CK(g_loaded == 0u && g_pq_trailer_bad == tb0 + 1u && ctlb_bulk_have(&g_pq->park) == 0u && g_bulk_rx.park == &g_pq->park
+         && g_pairst.attempts == 0u,
+         "★ #160 a rebuild from a wrong parity unit fails the trailer: nothing loaded, the park emptied and re-armed, no guess "
+         "spent (trailer-bad +%u)", g_pq_trailer_bad - tb0);
+      air_peer(1, -1); pair_service();
+      CK(g_loaded == 1u, "★ ...and the next airing completes it"); }
     /* 3 — a whole ct with a wrong unit (what a CRC-16 that passed it leaves): collected again, no guess spent */
     reset(); g_host_autobulk = 0; pair_cmd_auto(); g_ctlb_rx.src = 0x105E6Fu;
     n = pair_frame_build(f, PAIR_KIND_REPLY, g_pair_session, 1, ELEM, proof(0)); (void)pair_rx_frame(f, n, k_ticks);
@@ -1640,7 +1767,8 @@ static void t_pq(void)
     { static uint8_t ct[AESFH_MLKEM_CT]; uint8_t ss[32], ekh[32], cth[32]; host_kem(0, ct, ss, ekh, cth);
       CK(g_tx_kind == PAIR_KIND_REPLY && g_host_bulk_last && g_host_bulk_last->len == PAIR_PQ_BLOB
          && g_host_bulk_last->sess == pair_pq_sess(PAIR_PQ_SESS_CT) && memcmp(g_host_bulk_last->data, ct, AESFH_MLKEM_CT) == 0
-         && memcmp(g_host_bulk_last->data + AESFH_MLKEM_CT, cth, 16u) == 0, "★ the REPLY airs ct || H(ct)[0..15] under the ct's session byte"); }
+         && memcmp(g_host_bulk_last->data + AESFH_MLKEM_CT, cth, 16u) == 0 && tail_has_par(g_host_bulk_last),
+         "★ the REPLY airs ct || H(ct)[0..15] under the ct's session byte, with its parity units (#160)"); }
     { uint8_t rep[PAIR_FRAME_LEN], t[PAIR_TAG_LEN];
       (void)pair_build_reply(rep, 0, 0); (void)pair_frame_parse(rep, PAIR_FRAME_LEN, NULL, NULL, NULL, NULL, t, NULL);
       CK(memcmp(t, proof_j(), PAIR_TAG_LEN) == 0, "★ its proof is under the v4 root"); }
@@ -1713,12 +1841,98 @@ static void t_pq(void)
     g_host_air_ms = 4500u;
 }
 
+/* ── #146 S3: a pairing frame keeps ONE transport identity across its airings and jobs; its airings count on (fresh
+ * parity), from 0 in each session; the joiner expects its CONFIRM; a new session drops the last one's part-built frame ── */
+static int frames_are(uint8_t ns, unsigned from, unsigned to, unsigned air0)
+{ unsigned i; for (i = from; i < to && i < 32u; i++) if (g_host_frame_ns[i] != ns || g_host_frame_air[i] != air0 + (i - from)) return 0;
+  return to > from; }
+static void t_s3_identity(void)
+{
+    uint8_t f[PAIR_FRAME_LEN + 16], peer[PAIR_ELEM_LEN]; uint32_t n; unsigned n0;
+    const uint8_t RNS = (uint8_t)(CTLB_NS_PAIR | PAIR_KIND_REPLY), CNS = (uint8_t)(CTLB_NS_PAIR | PAIR_KIND_CONFIRM);
+    reset(); g_host_frame_n = 0u;
+    pair_arm(123456u, 1, k_ticks);
+    n = pair_frame_build(f, PAIR_KIND_OFFER, g_pair_session, 0, ELEM, 0); (void)pair_rx_frame(f, n, k_ticks);
+    run_for(20000u);
+    CK(g_host_frame_n == PAIR_RB_AIRS && frames_are(RNS, 0u, g_host_frame_n, 0u),
+       "★ every REPLY airing is one identity (%02x), airings 0.. (n %u: %02x/%u %02x/%u)", RNS, g_host_frame_n,
+       g_host_frame_ns[0], g_host_frame_air[0], g_host_frame_ns[1], g_host_frame_air[1]);
+    n0 = g_host_frame_n;
+    (void)pair_rx_frame(f, n, k_ticks); run_for(20000u);         /* a repeat OFFER: a second REPLY job */
+    CK(g_host_frame_n == 2u * PAIR_RB_AIRS && frames_are(RNS, n0, g_host_frame_n, n0),
+       "★ the next REPLY job continues the airing count — fresh parity, not a copy (air %u)", g_host_frame_air[n0]);
+    pair_arm(123456u, 1, k_ticks); n0 = g_host_frame_n;          /* a new session */
+    (void)pair_rx_frame(f, n, k_ticks); run_for(20000u);
+    CK(frames_are(RNS, n0, g_host_frame_n, 0u), "a new session counts its airings from 0 (air %u)", g_host_frame_air[n0]);
+    /* the initiator's CONFIRM */
+    reset(); g_host_frame_n = 0u; memcpy(peer, ELEM, sizeof peer);
+    g_ctlb_rx.src = 0x105E6Fu; pair_arm(123456u, 0, k_ticks);
+    CK(complete(peer, proof(0)) == 1, "initiator completes");
+    run_for(20000u);
+    CK(g_host_frame_n >= 1u && frames_are(CNS, 0u, g_host_frame_n, 0u), "★ every CONFIRM airing is one identity (%02x), airings 0.. (n %u: %02x/%u)",
+       CNS, g_host_frame_n, g_host_frame_ns[0], g_host_frame_air[0]);
+}
+/* a new session drops the last session's part-built pairing frame (same sender, kind and length — another session) */
+static void t_s3_session(void)
+{
+    reset();
+    ctlb_rx_expect(&g_ctlb_rx, 0x1234567u, (uint8_t)(CTLB_NS_PAIR | PAIR_KIND_CONFIRM), 8u, k_ticks);
+    g_ctlb_v2_shelf.held = 3u;                                     /* 3 rows of the last session's CONFIRM */
+    CK(g_ctlb_v2_shelf.active, "the last session's CONFIRM is part-built");
+    pair_arm(123456u, 1, k_ticks);
+    CK(!g_ctlb_v2_shelf.active && g_ctlb_v2_shelf.held == 0u, "★ a new session drops it (active %u held %u)",
+       g_ctlb_v2_shelf.active, g_ctlb_v2_shelf.held);
+}
+/* the joiner waiting for its CONFIRM declares it, so rows of airings whose header was lost are placed (ctlbursthost
+ * t_v2_expect proves the placement) */
+static void t_s3_expect(void)
+{
+    uint8_t f[PAIR_FRAME_LEN + 16]; uint32_t n;
+    reset();
+    pair_cmd_join(123456u); g_ctlb_rx.src = 0x1234567u;
+    n = pair_frame_build(f, PAIR_KIND_OFFER, g_pair_session, 0, ELEM, 0); (void)pair_rx_frame(f, n, k_ticks);
+    pair_service();
+    CK(g_pwz.step == PWZ_CONFIRM && g_pwz.peer == 0x1234567u, "the joiner waits for its CONFIRM (step %u)", g_pwz.step);
+    CK(g_ctlb_v2_shelf.active && g_ctlb_v2_shelf.src == g_pwz.peer && g_ctlb_v2_shelf.ns == (CTLB_NS_PAIR | PAIR_KIND_CONFIRM)
+       && g_ctlb_v2_shelf.k == (PAIR_FRAME_LEN + 7u) / 8u,
+       "★ ...and expects it: the initiator's, a CONFIRM, k=%u (src %x ns %02x k %u)", (PAIR_FRAME_LEN + 7u) / 8u,
+       g_ctlb_v2_shelf.src, g_ctlb_v2_shelf.ns, g_ctlb_v2_shelf.k);
+}
+/* #149: a joiner past its deadline still takes the CONFIRM answering its last REPLY — while that REPLY airs, and for
+ * PAIR_ANSWER_MS after it ends; then, nothing having come, it gives up */
+static void t_s3_answer(void)
+{
+    uint8_t f[PAIR_FRAME_LEN + 16]; uint32_t n, end;
+    reset();
+    pair_cmd_join(123456u); g_ctlb_rx.src = 0x1234567u;
+    n = pair_frame_build(f, PAIR_KIND_OFFER, g_pair_session, 0, ELEM, 0); (void)pair_rx_frame(f, n, k_ticks);
+    CK(xch_busy(XCH_PAIR_REPLY), "the REPLY job runs");
+    g_pwz_deadline = k_ticks; pair_service();
+    CK(g_pwz.step == PWZ_CONFIRM, "★ past the deadline while the REPLY airs: still waiting (step %u fail %u)", g_pwz.step, g_pwz.fail);
+    while (xch_busy(XCH_PAIR_REPLY)) { xch_service(); k_ticks += 50u; }
+    end = g_pair_reply_end;
+    k_ticks = end + PAIR_ANSWER_MS - 50u; pair_service();
+    CK(g_pwz.step == PWZ_CONFIRM, "★ inside the answer window: still waiting (step %u)", g_pwz.step);
+    n = pair_frame_build(f, PAIR_KIND_CONFIRM, g_pair_session, 0 /* no plan */, ELEM, kc_a(0u, 0));
+    (void)pair_rx_frame(f, n, k_ticks); pair_service();
+    CK(g_pwz.step == PWZ_DONE && g_dec_yes == 1, "★ #149 the CONFIRM landing after the deadline is TAKEN: saved (step %u)", g_pwz.step);
+    /* the non-firing case: nothing comes, the window ends -> LOST */
+    reset();
+    pair_cmd_join(123456u); g_ctlb_rx.src = 0x1234567u;
+    n = pair_frame_build(f, PAIR_KIND_OFFER, g_pair_session, 0, ELEM, 0); (void)pair_rx_frame(f, n, k_ticks);
+    while (xch_busy(XCH_PAIR_REPLY)) { xch_service(); k_ticks += 50u; }
+    g_pwz_deadline = k_ticks; k_ticks = g_pair_reply_end + PAIR_ANSWER_MS; pair_service();
+    CK(g_pwz.step == PWZ_FAIL && g_pwz.fail == PWZF_LOST && g_dec_no == 1, "after the window, silence: LOST and undone (step %u fail %u)",
+       g_pwz.step, g_pwz.fail);
+}
+
 int main(void)
 {
     t_session_leak(); t_answer_holds(); t_confirm_climbs();
     t_discriminate(); t_policy(); t_attempts(); t_tx(); t_rereply(); t_reply_stops(); t_pair_master(); t_pair_park();
     t_pair_channel(); t_key_net(); t_beacon(); t_take_fm(); t_take_over(); t_pair_undecided_panel(); t_menu_offer_repeats(); t_initiator_dup_reply(); t_kc(); t_wizard(); t_low_power(); t_leave_dmr(); t_mode_refused(); t_retune_refused();
-    t_invite(); t_join_master(); t_join_refused(); t_join_joiner(); t_oldver(); t_pq();
+    t_invite(); t_join_master(); t_join_refused(); t_join_joiner(); t_oldver(); t_corrupt(); t_pq();
+    t_s3_identity(); t_s3_session(); t_s3_expect(); t_s3_answer();
     if (fails) { printf("pairwirehost: %d FAILED\n", fails); return 1; }
     printf("pairwirehost: all checks passed (frame %u B, %u attempts, %u ms window)\n",
            PAIR_FRAME_LEN, PAIR_MAX_ATTEMPTS, PAIR_WINDOW_MS);

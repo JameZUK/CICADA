@@ -240,6 +240,29 @@ def check(s):
                                "run_table(front ? dmr_rx_enter : dmr_rx_armtail());"]):
         err.append("dmr_drv_arm: from FM with the front held -> receiver idle, the FM-changed records, then the TAIL "
                    "(whose CARRIER_READY 02 commits them); decided only on a full entry FROM analog")
+    # #159: "from analog" is the CHIP's receiver as well as g_mode. A DMR boot runs the analog channel entry
+    # (sct_replay_init: PROCESS_MODE 80, WORK_MODE 01, CARRIER_READY 02) while g_mode already reads DMR from the settings;
+    # asking g_mode alone sent the cold table onto that running receiver (the SCT silent ~1.94 s on 00 10 04, then 17 01:
+    # 23 of ~571 flash boots). The stamp is bound to the SCT lifetime and cleared by the receiver idle.
+    if not da or in_order(da, ["const int from_fm = (g_mode == MODE_ANALOG);",
+                               "const int from_analog = from_fm || sct_ana_rx_live();"]):
+        err.append("dmr_drv_arm: from_analog asks only g_mode — a DMR boot's arm skips the receiver idle and sends the "
+                   "cold table onto the analog receiver the boot's channel entry left running (#159)")
+    # ...but the FM-return counters (`audio ste` FM->DMR fast=/full=, the #389/#352 measurement) count the operator's FM
+    # switch only: keyed on the chip's state they would add one "full FM return" per boot that nobody made.
+    if not da or "if(from_fm){ if(fm_return) g_fmret_fast++; else g_fmret_full++;" not in da:
+        err.append("dmr_drv_arm: the FM->DMR counters must count FM switches (from_fm), not every arm that idles an "
+                   "analog receiver — each boot would read as a full FM return (#159)")
+    sri = body(aud, "static void sct_replay_init(void)")
+    if not sri or "g_sct_ana_rx = 1u; g_sct_ana_rx_gen = g_sct_gen;" not in sri:
+        err.append("sct_replay_init does not stamp the running analog receiver (g_sct_ana_rx / g_sct_ana_rx_gen) — #159")
+    live = body(sc, "static int sct_ana_rx_live(void)")
+    if not live or "g_sct_ana_rx && g_sct_ana_rx_gen == g_sct_gen" not in live:
+        err.append("sct_ana_rx_live: the analog-receiver stamp must be bound to the SCT lifetime (g_sct_gen) — a reset "
+                   "leaves no receiver running")
+    lv = body(dm, "static void dmr_drv_rx_leave(void)")
+    if not lv or in_order(lv, ["run_table(dmr_rx_leave_tbl);", "g_sct_ana_rx = 0u;"]):
+        err.append("dmr_drv_rx_leave: the receiver idle must clear the analog-receiver stamp after its table (#159)")
     # `hw mode analog|dmr` is not a second entry: it calls radio_mode_entry, whose analog case is analog_rx_entry
     # (checked above to run rf_ana_rx_entry) — the console and the button share ONE function (R-U1).
     hb = body(eng, "static int hw_set_mode(uint8_t mode)")
@@ -510,6 +533,14 @@ def selftest():
         ("mode_dmr.inc.c", "return g_radio_arm_gen != 0u && g_radio_arm_gen == g_sct_gen;", "return g_radio_arm_gen != 0u;", "front trusted across a reset"),
         ("mode_dmr.inc.c", "const int fm_return = front && from_analog && dmr_front_held();", "const int fm_return = front && dmr_front_held();", "every DMR entry skips the front"),
         ("mode_dmr.inc.c", "    if(fm_return) run_table(dmr_fm_return_front);", "", "tail without the FM-changed records"),
+        ("mode_dmr.inc.c", "const int from_analog = from_fm || sct_ana_rx_live();",
+         "const int from_analog = from_fm;", "#159: boot arm asks only g_mode"),
+        ("mode_dmr.inc.c", "if(from_fm){ if(fm_return) g_fmret_fast++;", "if(from_analog){ if(fm_return) g_fmret_fast++;",
+         "#159: every boot counted as an FM return"),
+        ("audio.inc.c", "    g_sct_ana_rx = 1u; g_sct_ana_rx_gen = g_sct_gen;", "", "#159: analog init leaves no stamp"),
+        ("sct.inc.c", "return g_sct_ana_rx && g_sct_ana_rx_gen == g_sct_gen;", "return g_sct_ana_rx;",
+         "#159: stamp trusted across an SCT reset"),
+        ("mode_dmr.inc.c", "    g_sct_ana_rx = 0u;", "", "#159: receiver idle leaves the stamp set"),
         ("engine.inc.c", "    if(mode == MODE_ANALOG || mode == MODE_DMR){ k_mutex_lock(&g_bus); r = radio_mode_entry(mode);", "    if(0){ k_mutex_lock(&g_bus); r = radio_mode_entry(mode);", "console mode switch is a second entry again"),
         ("engine.inc.c", "        case MODE_ANALOG: analog_rx_entry(); return g_sct_boot_status;", "        case MODE_ANALOG: return 1;", "radio_mode_entry's analog case skips the entry"),
         ("channels.inc.c", "if(g_mode == MODE_ANALOG){ rf_ana_rx_entry(khz);", "if(0){ rf_ana_rx_entry(khz);", "analog channel change skips the RX entry"),

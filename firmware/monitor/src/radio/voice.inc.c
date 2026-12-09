@@ -386,6 +386,8 @@ static void cd_new_event(uint8_t code){
     g_cd_last_ev = code; g_cd_ev_n++;
     if(code==0x0Cu){ g_cd_0c_tick = k_ticks;  /* when the SCT saw carrier (parse time) */
                      tape_trig_fire_rx(); }   /* `sct tape rx`: record the call start */
+    if(code==0x0Cu) rxo_touch(RXO_T_CC);      /* the receive log (#145): the SCT saw carrier */
+    if(code==0x0Du) rxo_touch(RXO_T_CL);      /* ...and lost it */
     if(code==0x0Du) g_cd_0d_n++;              /* the sender's carrier is gone: end of call */
     if(code==0x0Du) g_cd_0d_ms = k_ticks ? k_ticks : 1u;   /* the call-end timing (above) */
     if(code==0x08u) g_cd_08_ms = k_ticks ? k_ticks : 1u;

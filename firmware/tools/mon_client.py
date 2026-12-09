@@ -242,6 +242,17 @@ PROMPT = b"\r\n> "
 HOLD_ANNOUNCE = re.compile(rb"\b(?:hold|listen)=(\d+)s\r?\n")
 HOLD_SPAN = 32               # bytes of the previous read searched again for an announce that straddles two reads
 HOLD_MARGIN_S = 5.0          # the over's own tail after the hold: un-key, terminator wait, leave, re-arm (~0.5 s measured)
+# EVERY COMMAND WAITS FOR THE RADIO'S BUS AFTER ITS ECHO. The REPL echoes the line, then dispatch() takes g_bus for the
+# whole command (rtos.inc.c, the console thread), and t_service holds g_bus up to a second per pass through a call, 4 s
+# with a carrier (tones.inc.c, tone_poll). So a command sent while its radio is in a call says nothing for up to ~4 s
+# after its echo — and the idle fallback took that silence for the end of the reply. MEASURED (#153, wire.logs
+# 2026-12-01..07): 12 of 3,279 `cfg show` replies ended at the echo, all on lab-attached radios, several with the RX
+# service's "[audio-gate OPENED ...]" line after the echo (a call in progress); one of them scored a join that had
+# worked as "the master's key did not read". So the fallback never fires before BUS_WAIT_S after the send (4 s + a margin; benchctl's own `cfg show` reads
+# already waited 5). The prompt still ends every read at once; idle_gap=0 still means no fallback at all.
+BUS_WAIT_S = 5.0
+BUS_TEST_S = 1.0             # --selftest runs the bus-wait cases at this scale; their silences are FIXED fractions of it, so
+                             # the injected fault (BUS_WAIT_S = 0) shortens the floor and NOT the silences it must survive
 # THE CONSOLE LINE: main.c repl reads at most 95 characters (char line[96]). A longer line used to be
 # RUN CUT (`chan set ... burst=1` lost its last key and said OK); the firmware refuses it whole now, and Mon refuses to send
 # one at all (so a radio on an older build is never handed one). check_recipe_commands holds the same number, read from main.c.
@@ -359,7 +370,8 @@ class Mon:
         work (SCT drains, bit-bang buses, bridge latency) — those pauses used to trip a 0.3s idle-gap and
         return a PARTIAL reply, so the tail bled into the next command (the 'random garble'). read_secs =
         hard ceiling; idle_gap is now only a long fallback for commands that never return to the prompt
-        (e.g. `hop auto`, armed react loops)."""
+        (e.g. `hop auto`, armed react loops), and it never fires before BUS_WAIT_S after the send: the command may
+        still be waiting for the radio's bus (idle_gap=0: no fallback)."""
         if len(command.encode()) > LINE_MAX:   # never hand the console a line it would cut (or refuse): split it
             return "!! COMMAND TOO LONG (%d > %d chars): NOT sent — split it" % (len(command.encode()), LINE_MAX)
         if require_sync and not self._at_prompt and not self.sync():
@@ -384,6 +396,7 @@ class Mon:
         # bank loaded: an overnight soak lost 75 of 100 conversations to it (the reply was 62 ms from arriving). The
         # firmware's prompt is always "\r\n> ".
         buf = bytearray(); end = time.time() + read_secs; last = time.time()
+        bus_until = last + BUS_WAIT_S   # before this the command may still be waiting for the radio's bus (BUS_WAIT_S)
         quiet_floor = 0.0            # the silence this reply announced (HOLD_ANNOUNCE), after its own echo
         while time.time() < end:
             try:
@@ -392,7 +405,7 @@ class Mon:
                 if _done(buf):
                     self._at_prompt = True      # the monitor is idle at the prompt: next cmd may skip sync
                     break                       # PROMPT reached -> command complete (primary signal)
-                if buf and idle_gap and (time.time() - last) >= max(idle_gap, quiet_floor):
+                if buf and idle_gap and (time.time() - last) >= max(idle_gap, quiet_floor) and time.time() >= bus_until:
                     break                       # fallback: long silence, no prompt (non-returning cmd)
                 continue
             except Exception:
@@ -648,6 +661,21 @@ def _selftest(old_framing=False, honour_hold=True):
         # ...and the idle fallback still ends a reply that announced nothing (a non-returning command must not hang)
         r, p = run([b"hop auto\r\nhop auto: running\r\n", 1.2, b"late\r\n> "], cmd="hop auto", read_secs=4.0, idle_gap=0.6)
         ck(not p and "late" not in r, "no announcement: the idle fallback still ends the read (PARTIAL, as before)")
+        # #153 (s_n136a join 2, 2026-12-07 23:49:37Z): the master echoed `cfg show`, then said nothing while dispatch
+        # waited for g_bus behind its own call; the fallback cut the read at the echo and the join scored "key did not
+        # read". The silences are fractions of BUS_TEST_S, the floor main sets for the selftest: each is twice idle_gap (so
+        # the fallback WOULD fire) and 0.6 s short of the floor (a late sleep cannot reach it: the fake sleeps in one go).
+        body = b"cfg: stored=VALID  loaded-at-boot=yes  store=nand sealed\r\n  LIVE: freq=440000kHz seedkcv=kcv:0123abcd\r\n> "
+        r, p = run([b"cfg show\r\n", 0.4 * BUS_TEST_S, body], cmd="cfg show", read_secs=4.0, idle_gap=0.2)
+        ck(p and "seedkcv=kcv:0123abcd" in r, "the echo, then a bus wait longer than idle_gap: the reply is read WHOLE")
+        # a vbert run (2026-12-03 18:40:25Z): the RX service's own line landed between the echo and the wait
+        r, p = run([b"cfg show\r\n  [audio-gate OPENED: PA7=1 (audio ENABLED) PE3=0 PE4=0 HPL=unmuted]\r\n",
+                    0.4 * BUS_TEST_S, body], cmd="cfg show", read_secs=4.0, idle_gap=0.2)
+        ck(p and "seedkcv=kcv:0123abcd" in r, "an event line after the echo, then the bus wait: still read WHOLE")
+        # ...and a command that never returns is still ended by the fallback, once the bus wait is over
+        r, p = run([b"hop auto\r\nhop auto: running\r\n", 0.4 * BUS_TEST_S, b"tick\r\n", 0.8 * BUS_TEST_S, b"late\r\n> "],
+                   cmd="hop auto", read_secs=4.0, idle_gap=0.2)
+        ck(not p and "tick" in r and "late" not in r, "a non-returning command: not cut inside the bus wait, cut after it")
     return fails
 
 
@@ -685,11 +713,21 @@ def _selftest_wirelog(old=False):
 def main(argv):
     if len(argv) == 2 and argv[1] == "--selftest":
         print("mon_client --selftest — reply framing, from wire-captured bytes:")
+        global BUS_WAIT_S
+        BUS_WAIT_S, keep_bus = BUS_TEST_S, BUS_WAIT_S     # the bus-wait cases at the test scale (BUS_TEST_S)
+        try:
+            return _selftest_main()
+        finally:
+            BUS_WAIT_S = keep_bus
+    return _main(argv)
+
+
+def _selftest_main():
+        global PROMPT, HOLD_SPAN, BUS_WAIT_S
         f = _selftest()
         print(" fault injection (the older framing must FAIL):")
         g = _selftest(old_framing=True)
         print(" fault injection (a bare '> ' taken for the prompt must FAIL):")
-        global PROMPT
         PROMPT, keep = b"> ", PROMPT
         try:
             h = _selftest()
@@ -698,12 +736,17 @@ def main(argv):
         print(" fault injection (an over's announced hold= ignored must FAIL):")
         hh = _selftest(honour_hold=False)
         print(" fault injection (no overlap with the previous read: a split announce is missed, must FAIL):")
-        global HOLD_SPAN
         HOLD_SPAN, keep_span = 0, HOLD_SPAN
         try:
             hs = _selftest()
         finally:
             HOLD_SPAN = keep_span
+        print(" fault injection (no bus wait: the fallback fires inside a command's wait for g_bus, must FAIL):")
+        BUS_WAIT_S, keep_bw = 0.0, BUS_WAIT_S
+        try:
+            bw = _selftest()
+        finally:
+            BUS_WAIT_S = keep_bw
         # THE CONTRACT this reader now leans on: `dmr2 tx` and `dmr2 rx` announce their silence in exactly this shape.
         # Checked against the firmware source when it is beside us (the build); the lab copy has no source and SAYS so.
         # (This looked for mode_dmr.inc.c beside this file, where it has not been since the release layout moved the
@@ -725,11 +768,15 @@ def main(argv):
         w = _selftest_wirelog()
         print(" fault injection (the older logger, one line per EOF, must FAIL):")
         wo = _selftest_wirelog(old=True)
-        if f == 0 and g > 0 and h > 0 and hh > 0 and hs > 0 and w == 0 and wo > 0:
-            print("mon_client selftest: PASS (%d + %d + %d + %d + %d injected failure(s) detected)" % (g, h, hh, hs, wo)); return 0
-        print("mon_client selftest: FAILED (real %d+%d failures, injections %s/%s/%s/%s/%s)" % (f, w, "caught" if g else "NOT caught",
+        if f == 0 and g > 0 and h > 0 and hh > 0 and hs > 0 and bw > 0 and w == 0 and wo > 0:
+            print("mon_client selftest: PASS (%d + %d + %d + %d + %d + %d injected failure(s) detected)" % (g, h, hh, hs, bw, wo))
+            return 0
+        print("mon_client selftest: FAILED (real %d+%d failures, injections %s/%s/%s/%s/%s/%s)" % (f, w, "caught" if g else "NOT caught",
               "caught" if h else "NOT caught", "caught" if hh else "NOT caught", "caught" if hs else "NOT caught",
-              "caught" if wo else "NOT caught")); return 1
+              "caught" if bw else "NOT caught", "caught" if wo else "NOT caught")); return 1
+
+
+def _main(argv):
     if len(argv) == 3 and argv[1] == "--bridge":
         return bridge(argv[2])                   # remote half of an ssh: endpoint
     if len(argv) < 3:

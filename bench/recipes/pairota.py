@@ -105,6 +105,14 @@ import benchctl as B
 # exchange; iqpower's 20 ms trace is cut into AIRINGS (start UTC, length, dBFS: the two radios sit at different
 # distances from it, so the level says who keyed), and dsd-fme decodes the data headers.
 # Reuses oraclecap's capture/decode (R-S5). The IQ (~1 GB) is deleted after; the trace and the dsd text are kept.
+def hrf_recorded(nbytes, secs, rate):
+    """Pure (--selftest): did a capture of `secs` at `rate` complex 8-bit samples/s record at all? At least half the bytes it
+    should hold (2 per sample). A HackRF that is not attached leaves an empty file, which dsd-fme then reports as
+    "0 data lines" — an absent instrument read as an empty channel (2026-12-07: the join recording ran with no HackRF on
+    the lab)."""
+    return nbytes >= secs * rate  # 2 bytes/sample, half of them
+
+
 def _hrf_begin(ctx, args, I, J):
     import benchlib as BL, oraclecap as OC
     rtc = B.mon(I, "rtc", read_secs=8) or ""
@@ -119,6 +127,10 @@ def _hrf_begin(ctx, args, I, J):
     p = OC._hackrf_start(ctx, iq, secs, lna, vga, khz=khz)
     t0 = time.time()
     time.sleep(2.0)                      # the capture is running before the first offer
+    if p.poll() is not None:             # it ended already: no device, or the device is busy
+        out = (p.stdout.read() if p.stdout else b"") or b""
+        ctx.log("  ⛔ HackRF capture ended at once (rc %s) — NO RECORDING: %s" % (p.returncode, " ".join(out.decode("utf-8", "replace").split())[:160]))
+        return None
     return {"p": p, "iq": iq, "t0": t0, "secs": secs, "khz": khz}
 
 
@@ -143,6 +155,17 @@ def _hrf_end(ctx, h):
     except Exception:
         ctx.procs.kill(h["p"])   # kills the process group and the in-container capture
     skip = 1.0
+    import oraclecap as OC
+    nb = os.path.getsize(h["iq"]) if os.path.exists(h["iq"]) else 0
+    if not hrf_recorded(nb, h["secs"], OC.RATE):
+        out = (h["p"].stdout.read() if h["p"].stdout else b"") or b""
+        ctx.log("  ⛔ HackRF recorded %d bytes of ~%d — VOID, no on-air evidence (no device?): %s"
+                % (nb, 2 * h["secs"] * OC.RATE, " ".join(out.decode("utf-8", "replace").split())[:160]))
+        try:
+            os.remove(h["iq"])
+        except OSError:
+            pass
+        return
     q = subprocess.run(["toolbox", "run", "python3", os.path.join(B.HOME, "iqpower.py"),
                         h["iq"], "--rate", "4e6", "--block", "0.02", "--skip", str(skip), "--trace"],
                        capture_output=True, text=True, timeout=900)
@@ -224,19 +247,28 @@ def _pwire(sid):
     """`pair` counters + the POLICY's own verdict: phase / last action / fail / sasok / measured airtime. Those five are
     what tell "caught it but spake2 rejected the element" apart from "never arrived", indistinguishable from rx/refused
     alone (rx=1 with no root and no way to say why)."""
-    t = B.mon(sid, "pair", read_secs=6) or ""
+    return pwire_parse(B.mon(sid, "pair", read_secs=6) or "")
+
+
+def pwire_parse(t):
+    """The parse of one `pair` reply -> _pwire's dict, or None when it holds no `pair wire:` line. Split out so a caller
+    that also keeps the reply (joinota saves it whole) reads `pair` once (R-M2) and parses it here (R-S5). dup= counts
+    three things (pair_wire.inc.c): a repeat of a frame already held while its key blob is still arriving (PENDING), a
+    stray CONFIRM, and an initiator's repeat REPLY — the reply's pair log says which."""
     m = PWIRE.search(t)
     if not m:
         return None
     d = dict(rx=int(m.group(1)), refused=int(m.group(2)), badframe=int(m.group(3)),
              tx=int(m.group(4)), txfail=int(m.group(5)))
     d["pqt"] = pq_timeline(t)
-    for key, rx in (("air", r"air=(\d+)ms"), ("fail", r"fail=(\d+)"),
-                    ("sasok", r"sasok=(\d+)"), ("role", r"role=(\d+)")):
+    # whole tokens (R-C5): a bare r"fail=" matched inside the earlier `txfail=`, and r"\bfail=" still matches inside
+    # `switch-fail=` (a '-' is a word boundary) — both read before the policy's own fail=. A key starts after a space.
+    for key, rx in (("air", r"(?<!\S)air=(\d+)ms"), ("fail", r"(?<!\S)fail=(\d+)"),
+                    ("sasok", r"(?<!\S)sasok=(\d+)"), ("role", r"(?<!\S)role=(\d+)"), ("dup", r"(?<!\S)dup=(\d+)")):
         mm = re.search(rx, t)
         if mm:
             d[key] = int(mm.group(1))
-    for key, rx in (("phase", r"phase=(\w+)"), ("last", r"last=(\w+)")):
+    for key, rx in (("phase", r"(?<!\S)phase=(\w+)"), ("last", r"(?<!\S)last=(\w+)")):
         mm = re.search(rx, t)
         if mm:
             d[key] = mm.group(1)
@@ -245,6 +277,7 @@ def _pwire(sid):
 
 CTL_BURST_RE = re.compile(r"burst:\s*parked=(\d+)\s+drop=(\d+)\s+trunc=(\d+)\s+notours=(\d+)\s+msgs=(\d+)")
 CTL_REASM_RE = re.compile(r"reasm:.*?got=(\d+)(?:\s+seen=0x[0-9a-fA-F]+)?\s+hdrs=(\d+)")
+CTL_ROWS2_RE = re.compile(r"rows: ok=(\d+)[^\n]*?\| hdrs=(\d+)")   # transport v2 (#146): rows kept, headers
 SLOTF_RE     = re.compile(r"slot-found=(\d+)")
 
 
@@ -259,6 +292,10 @@ def _ctl(sid):
                  notours=int(b.group(4)), msgs=int(b.group(5)))
     if r:
         d.update(got=int(r.group(1)), hdrs=int(r.group(2)))
+    else:
+        r2 = CTL_ROWS2_RE.search(t)
+        if r2:
+            d.update(got=int(r2.group(1)), hdrs=int(r2.group(2)))
     return d
 
 
@@ -287,9 +324,21 @@ SYNC_RE = re.compile(r"adv tx=(\d+)/rx=(\d+)\s+chunk tx=(\d+)/rx=(\d+)\s+"
 
 CTLN_RE = {k: re.compile(r) for k, r in (
     ("auth_ok", r"ctl: rx ok=(\d+)"), ("reject", r"\breject=(\d+)"),
-    ("rej_auth", r"\(auth=(\d+)"), ("rej_air", r"\bair=(\d+)"), ("rej_len", r"\blen=(\d+)"),   # len= shorter than its header
+    # rej_air (v1 only: the SCT flagged the last block) is read where v1 printed it, right after auth=; on a v2 radio it is
+    # absent -> "?", never some other field's air=. len= is a message shorter than its header.
+    ("rej_auth", r"\(auth=(\d+)"), ("rej_air", r"\(auth=\d+ air=(\d+)"), ("rej_len", r"\blen=(\d+)"),
     ("rej_replay", r"\breplay=(\d+)"), ("noseed", r"noseed=(\d+)"),
     ("msgs", r"\bmsgs=(\d+)"), ("hdrs", r"\bhdrs=(\d+)"), ("badhdr", r"badhdr=(\d+)"),
+    # transport v2 (#146), each read inside its own section of the `rows:` line: rows kept / refused by their CRC, messages
+    # rebuilt from parity rows / failed to decode / replaced part-built, a retry's headers, v1 headers from an old radio
+    ("rows_ok", r"rows: ok=(\d+)"), ("rows_bad", r"rows: ok=\d+ bad=(\d+)"),
+    ("rebuilt", r"\| msgs: done=\d+ rebuilt=(\d+)"), ("dec_fail", r"\| msgs: done=\d+ rebuilt=\d+ fail=(\d+)"),
+    ("dec_lost", r"\| msgs: [^|\n]*?(?<![\w-])lost=(\d+)"), ("hdr_retry", r"\| hdrs=\d+ retry=(\d+)"),
+    ("oldver", r"\| hdrs=[^|\n]*?(?<![\w-])oldver=(\d+)"),
+    # S3 (#146), the `| shelf:` section: rows placed on the second slot (a shelved message, or the CONFIRM a joiner expects),
+    # messages brought back from it, part-built messages put on it, rows of a message already delivered
+    ("shelf_rows", r"\| shelf: rows=(\d+)"), ("shelf_back", r"\| shelf: [^|\n]*?(?<![\w-])back=(\d+)"),
+    ("shelf_put", r"\| shelf: [^|\n]*?(?<![\w-])put=(\d+)"), ("rows_late", r"\| shelf: [^|\n]*?(?<![\w-])late=(\d+)"),
     # the arq/resp keys are read BY NAME INSIDE THEIR OWN LINE: adjacent patterns (`rx=N notours=`) break when a field
     # is inserted between them (`lost=`), and `\bother=` would match `sct-in43-other=` two lines earlier (a hyphen is
     # a \b), making resp_other an SCT counter. (?<![\w-]) = a whole key.
@@ -1312,7 +1361,7 @@ def _run(ctx, args):
     # a CMAC-REFUSED message on the joiner: log its bytes beside the advert the initiator signed, and diff.
     ra0 = re.search(r"\(auth=(\d+)", rct0 or ""); ra1 = re.search(r"\(auth=(\d+)", c1s["RX"])
     if ra0 and ra1 and int(ra1.group(1)) > int(ra0.group(1)):
-        rj = re.search(r"rejbuf\[(\d+)\] want=(\d+) seen=0x([0-9a-fA-F]+):([0-9a-fA-F ]*)", c1s["RX"])
+        rj = re.search(r"rejbuf\[(\d+)\] (?:want|k)=(\d+) (?:seen=0x|par=)([0-9a-fA-F]+):([0-9a-fA-F ]*)", c1s["RX"])   # v1 | v2
         tb = re.search(r"txbuf\[(\d+)\]:([0-9a-fA-F ]*)", c1s["TX"])
         ctx.log("  ⛔ RX refused a message on the CMAC this run:")
         ctx.log("     RX rejbuf[%s] want=%s seen=0x%s: %s" % ((rj.groups()[:3] + (" ".join(rj.group(4).split()),)) if rj else ("?",) * 4))
@@ -1521,6 +1570,21 @@ def _selftest():
     c1 = "ctl: last paylen=48 rx ok=8 reject=6 (auth=0 air=2 len=4 replay=0 self=0) noseed=0 msgs=7 hdrs=12"
     dl = _ctl_delta(c0, c1)
     ok &= "rej_len=+2" in dl and "rej_air=+1" in dl and "reject=+3" in dl
+    # transport v2's `ctl` (#146, ctl_msg.inc.c): every v2 key reads its own field; the retired v1 keys read "?" (rej_air
+    # must not take another line's air=, the decoy below), never a number
+    v0 = ("ctl: rx ok=3 reject=1 (auth=1 len=0 replay=0 self=0 twin=0) dup=0 noseed=0 lastT=4\n  burst: parked=40 drop=0 "
+          "trunc=0 notours=2 msgs=6\n  rows: ok=50 bad=4 dup=7 stray=1 tail=6 | msgs: done=6 rebuilt=2 fail=0 lost=1 | "
+          "hdrs=9 retry=3 oldver=0 held=0/0 hdrflag=0 | shelf: rows=12 back=1 put=2 late=4\n  tx: lead-air=5 msgs=6\n")
+    v1 = v0.replace("ok=50 bad=4", "ok=61 bad=9").replace("rebuilt=2 fail=0 lost=1", "rebuilt=5 fail=1 lost=3") \
+           .replace("hdrs=9 retry=3 oldver=0", "hdrs=14 retry=7 oldver=2").replace("lead-air=5", "lead-air=8") \
+           .replace("rows=12 back=1 put=2 late=4", "rows=19 back=4 put=6 late=9")
+    dv = dict(x.split("=") for x in _ctl_delta(v0, v1).split())
+    wantv = {"rows_ok": "+11", "rows_bad": "+5", "rebuilt": "+3", "dec_fail": "+1", "dec_lost": "+2", "hdr_retry": "+4",
+             "oldver": "+2", "hdrs": "+5", "rej_air": "?", "badhdr": "?",
+             "shelf_rows": "+7", "shelf_back": "+3", "shelf_put": "+4", "rows_late": "+5"}
+    for k, w in wantv.items():
+        if dv.get(k) != w:
+            print("  _ctl_delta (v2) %s = %s, want %s" % (k, dv.get(k), w)); ok = False
     # the arq/resp keys on the FIRMWARE'S OWN line (ctlrx._fw_arq_line builds it from ctl_msg.inc.c), with the decoy
     # that can fool resp_other (`sct-in43-other=` on the line before). Every key must read its own field, by name.
     ok &= "PLAN step" in partial_why({"step": "FAIL", "why": "PLAN"}) and "NOPEER" in partial_why({"step": "FAIL", "why": "NOPEER"})
@@ -1602,6 +1666,9 @@ def _selftest():
         print("  SELFTEST BROKEN: _mm_ok passed the 11-13 behaviour (the initiator's plan written)"); ok = False
     if _mm_ok(lambda si: (["plan load stored"], ["hop range 440000 25000 %d" % si["n"]])):   # no real mismatch
         print("  SELFTEST BROKEN: _mm_ok passed a same-size joiner plan"); ok = False
+    # the HackRF capture recorded at all (2026-12-07: no HackRF on the lab, an empty file read as "0 data lines")
+    if hrf_recorded(0, 150, 4000000) or not hrf_recorded(2 * 150 * 4000000, 150, 4000000) or hrf_recorded(1000, 150, 4000000):
+        print("  hrf_recorded: an empty or near-empty capture must be refused, a full one accepted"); ok = False
     print("pairota selftest: %s" % ("PASS" if ok else "FAIL"))
     return 0 if ok else 1
 

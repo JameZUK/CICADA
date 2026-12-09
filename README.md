@@ -10,7 +10,7 @@
 
 <p align="center"><img src="assets/cicada-logo-horizontal.svg" alt="CICADA" width="560"></p>
 
-<!-- status-reviewed: 2026-12-06 -->
+<!-- status-reviewed: 2026-12-09 -->
 
 # CICADA
 
@@ -33,7 +33,7 @@ for every transmission, on a channel that hops.**
   no set limit on their number.
 - **Ordinary DMR on every channel.** Each burst is a standard 12.5 kHz 4FSK DMR burst, made by the radio's own baseband
   and AMBE+2 vocoder.
-- **And more:** authenticated control messages, over-the-air time sync, a range test that plays your own voice back to
+- **And more:** authenticated control messages that carry their own error correction, over-the-air time sync, a range test that plays your own voice back to
   you, 64 memory channels and analog FM.
 
 ### Compared with the stock firmware
@@ -72,10 +72,10 @@ figure, with its conditions, is in **[bench results](docs/bench/results.md)**.
 | Burst hopping (every 60 ms) | VHF 98.7–99.3 %, UHF 95.4–99.3 % in 240 s overs (n = 2 per direction) |
 | Cross-band hopping (VHF and UHF) | slow 95.8–98.5 % (n = 4), burst 88.0–95.1 % (n = 5) |
 | Pairing over the air (hybrid post-quantum) | 15 of 15 completed on the release builds, 57–81 s from code to PAIRED; 16 of 16 on earlier builds; a wrong code is refused (n = 2) |
-| Nets of more than two radios | two radios joined a running net; four radios on one key, encrypted voice in all 12 directions: fixed channel median 96.8 % (n = 36 overs), burst hopping median 97.5 % (n = 35 overs); one time slot and one IV give each radio its own key (n = 3 slots) |
+| Nets of more than two radios | two radios joined a running net; four radios on one key, encrypted voice in all 12 directions: fixed channel median 96.8 % (n = 36 overs), burst hopping median 97.5 % (n = 35 overs); one time slot and one IV give each radio its own key (n = 3 slots); joining over a weak path 12 of 12 (1.2.0: 7 of 9) |
 | Range test (Radio Check) | 10 of 10 exchanges completed |
 | Time sync | a correction lands within 7–31 ms (n = 3); a pair stays within about ±10–20 ms |
-| Control messages | 9 of 9 acknowledged at the first attempt |
+| Control messages | 9 of 9 acknowledged at the first attempt; with error correction (1.3.0), none of 584 refused at Very Low power, and none lost to damage in 12 joins over a weak path (1.2.0: 19 lost in 9) |
 | DMR data, against an outside reference | 50 of 50 byte-exact against a signal generator written from the ETSI standard |
 | Analog FM | DMR to FM in 100–112 ms; CTCSS and DCS squelch open only on the right tone or code |
 

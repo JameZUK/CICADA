@@ -27,9 +27,10 @@
  * ── Frame shape, matching what is transmitted and what cdstash_push assumes
  *   f[0] = 0x43 (field id)   f[1] = FrameProperty   f[2] = DataLength   f[3..] = body
  *
- * ── Block order comes from the wire (confirmed data's DBSN)
- * ctlb_rx_block (ctl_burst.inc.c) places each block by its DBSN; arrival order is advisory only. A mis-assembly
- * still cannot pass the CMAC. */
+ * ── Block order comes from the wire, checked (transport v2, #146)
+ * ctlb_v2_rx_block (ctl_burst.inc.c) keeps a block only where its CRC-16 checks against the message's identity and its
+ * position (the DBSN) — arrival order means nothing, a damaged or foreign block is never kept — and the CMAC still
+ * judges the rebuilt message. */
 #define MON_UNIT_CTLBURSTRX 1
 
 #ifndef MON_UNIT_CTLBURST
@@ -135,9 +136,136 @@ static void ctlb_route_stamp(void)
     if (!g_ctlb_route_tk || (uint32_t)(now - g_ctlb_route_tk) >= CTLB_RX_QUIET_MS) g_ctlb_route_t0 = now;
     g_ctlb_route_tk = now;
 }
+
+/* ── The receive log (#145): what reached this radio, over by over, and what became of each message ──────────────────
+ * A control message can die at any layer between the air and its handler: the chip passes no burst up (no sync — not
+ * listening, or another channel, colour code or slot), the bursts are refused for their slot, the header is lost and the
+ * blocks stray, the message is replaced before it completes, the stash is full, or it completes and delivery refuses it.
+ * The counters sum every layer since boot and cannot say which message died where, nor whether this radio was deaf right
+ * after its own transmission — which reads in them exactly like RF loss (HW 2026-12-06: a joiner heard none of the
+ * master's CONFIRMs while it waited, then two once it had given up). This log says it per over and per message, beside
+ * this radio's own overs. Entries:
+ *   OVER  one received over: every 0x77 burst (any class) and carrier event (0x0C/0x0D), until RXO_GAP_MS passes quiet
+ *   MSG   a completed message, and what delivery made of it (pairing frame / authentic / refused)
+ *   LOST  a message a new header replaced before it completed
+ *   TX    this radio's own data over (ctlb_tx_over): how long, and its un-key and re-arm
+ * Written from whichever thread reads the SCT (always under g_bus) and from the console thread: IRQs off per write.
+ * Recording stops RXO_HOLD_MS after a pairing ends (rxo_hold), so traffic after it cannot push the exchange out of the
+ * ring; a new pairing restarts it (rxo_reset), and so does `ctl rxlog reset` (a measurement outside a pairing). `ctl
+ * rxlog` and `pair` print it (rxo_print, ctl_msg.inc.c). */
+enum { RXO_OVER = 1, RXO_MSG, RXO_LOST, RXO_TX };
+#include "rxolog.h"   /* the event classes: one definition for its three feeders */
+#define RXO_N       48u
+#define RXO_GAP_MS 500u               /* a quiet gap this long ends an over: slots are 60 ms, two overs are >= ~0.5 s apart */
+#define RXO_HOLD_MS 20000u
+typedef struct { uint16_t t; uint8_t ev; uint8_t v[11]; } rxo_ent;   /* t: k_ticks / 64 ms (wraps at ~70 min); 14 B */
+static rxo_ent  g_rxo[RXO_N];
+static uint16_t g_rxo_n;             /* entries written since the last reset; the newest is at (n - 1) % RXO_N */
+static struct { uint8_t open; uint32_t t0, last; uint8_t c[RXO_T_N]; } g_rxo_cur;   /* the over being received */
+static uint32_t g_rxo_stop;          /* k_ticks after which nothing is recorded (0 = recording) */
+static int  rxo_on(void) { return !g_rxo_stop || (int32_t)(k_ticks - g_rxo_stop) < 0; }
+static rxo_ent *rxo_slot_(uint32_t tk, uint8_t ev)   /* IRQs off */
+{
+    rxo_ent *e = &g_rxo[g_rxo_n % RXO_N];
+    unsigned i;
+    g_rxo_n++;
+    e->t = (uint16_t)(tk >> 6); e->ev = ev;
+    for (i = 0; i < sizeof e->v; i++) e->v[i] = 0u;
+    return e;
+}
+static uint8_t rxo_sat(uint32_t x) { return (uint8_t)(x > 255u ? 255u : x); }
+static void rxo_close_(void)                         /* IRQs off: the over being received becomes an entry */
+{
+    rxo_ent *e;
+    unsigned i;
+    if (!g_rxo_cur.open) return;
+    g_rxo_cur.open = 0u;
+    e = rxo_slot_(g_rxo_cur.t0, RXO_OVER);
+    e->v[0] = rxo_sat((uint32_t)(g_rxo_cur.last - g_rxo_cur.t0) >> 6);
+    for (i = 0; i < RXO_T_N; i++) e->v[1u + i] = g_rxo_cur.c[i];
+    /* an over that brought bursts but no header: `sct tape rxbad` freezes on it (sct.inc.c) */
+    if (g_rxo_cur.c[RXO_T_LC] >= 3u && !g_rxo_cur.c[RXO_T_HDR]) tape_note_rxbad();   /* R-C3: CTLBRX_MUTS 7 */
+}
+/* the air is active now: an 0x77 burst (lc77_note, before any filter), a slot refusal, or a carrier event (cd_new_event) */
+static void rxo_touch(uint8_t what)
+{
+    uint32_t pm, now;
+    if (!rxo_on() || what >= RXO_T_N) return;
+    pm = mon_irq_save(); now = k_ticks;
+    if (g_rxo_cur.open && (uint32_t)(now - g_rxo_cur.last) > RXO_GAP_MS) rxo_close_();   /* R-C3: CTLBRX_MUTS 3 */
+    if (!g_rxo_cur.open) { unsigned i; g_rxo_cur.open = 1u; g_rxo_cur.t0 = now; for (i = 0; i < RXO_T_N; i++) g_rxo_cur.c[i] = 0u; }
+    g_rxo_cur.last = now;
+    if (g_rxo_cur.c[what] < 255u) g_rxo_cur.c[what]++;
+    mon_irq_restore(pm);
+}
+/* what the router did with a burst of the over being received (counted only inside one: lc77_note touched it first) */
+static void rxo_count(uint8_t what)
+{
+    uint32_t pm;
+    /* not once the log holds: an over still open when the hold began would otherwise keep counting for good */
+    if (!rxo_on()) return;                                    /* R-C3: CTLBRX_MUTS 6 */
+    pm = mon_irq_save();
+    if (g_rxo_cur.open && what < RXO_T_N && g_rxo_cur.c[what] < 255u) g_rxo_cur.c[what]++;
+    mon_irq_restore(pm);
+}
+/* the router's burst, by class: a data header or block, and whether the chip flagged it failed */
+static void rxo_class(uint8_t fp)
+{
+    const ctlb_class c = ctlb_classify(fp, 0);
+    if (c == CTLB_C_HEADER) rxo_count(RXO_T_HDR); else if (c == CTLB_C_BLOCK) rxo_count(RXO_T_BLK);
+    if (c != CTLB_C_OTHER && (fp & CTLB_FP_FAILED)) rxo_count(RXO_T_FLAG);
+}
+/* a completed message (ctlm_deliver): returns its entry's index for rxo_verdict, or RXO_N when not recording */
+enum { RXO_V_PAIR = 1, RXO_V_OK, RXO_V_REFUSED };
+static unsigned rxo_msg(const uint8_t *buf, unsigned len, uint32_t src, uint8_t rows, uint8_t par, uint32_t hdr_tk)
+{
+    uint32_t pm; rxo_ent *e; unsigned k;
+    if (!rxo_on()) return RXO_N;
+    pm = mon_irq_save();
+    k = g_rxo_n % RXO_N;
+    e = rxo_slot_(k_ticks, RXO_MSG);
+    e->v[0] = len ? buf[0] : 0u; e->v[1] = rxo_sat(len); e->v[2] = (uint8_t)src; e->v[3] = rows; e->v[4] = par;   /* its k data rows; 1 = parity rows rebuilt it */
+    e->v[6] = rxo_sat((uint32_t)(k_ticks - hdr_tk) >> 6);     /* its header's arrival -> delivery, 64 ms units */
+    mon_irq_restore(pm);
+    return k;
+}
+static void rxo_verdict(unsigned k, uint8_t v)
+{
+    if (k < RXO_N && g_rxo[k].ev == RXO_MSG) g_rxo[k].v[5] = v;
+}
+/* a message replaced by a new header before it completed (the pump) */
+static void rxo_lost(uint8_t got, uint8_t want, uint32_t src, uint16_t seen)
+{
+    uint32_t pm; rxo_ent *e;
+    if (!rxo_on()) return;
+    pm = mon_irq_save();
+    e = rxo_slot_(k_ticks, RXO_LOST);
+    e->v[0] = got; e->v[1] = want; e->v[2] = (uint8_t)src; e->v[3] = (uint8_t)seen; e->v[4] = (uint8_t)(seen >> 8);
+    mon_irq_restore(pm);
+}
+/* this radio's own data over (ctlb_tx_over): it ends any over being received; t0 = when it began */
+static void rxo_tx(uint32_t t0, uint8_t type, unsigned sent, unsigned want, uint16_t key_ms, uint16_t unkey_ms, uint16_t rearm_ms)
+{
+    uint32_t pm; rxo_ent *e;
+    if (!rxo_on()) return;
+    pm = mon_irq_save();
+    rxo_close_();
+    e = rxo_slot_(t0, RXO_TX);
+    e->v[0] = rxo_sat((uint32_t)(k_ticks - t0) >> 6); e->v[1] = type; e->v[2] = rxo_sat(sent); e->v[3] = rxo_sat(want);
+    e->v[4] = rxo_sat(key_ms / 8u); e->v[5] = rxo_sat(unkey_ms / 8u); e->v[6] = rxo_sat(rearm_ms / 8u);
+    mon_irq_restore(pm);
+}
+static void rxo_reset(void)
+{
+    uint32_t pm = mon_irq_save();
+    g_rxo_n = 0u; g_rxo_cur.open = 0u; g_rxo_stop = 0u;
+    mon_irq_restore(pm);
+}
+static void rxo_hold(void) { uint32_t s = k_ticks + RXO_HOLD_MS; g_rxo_stop = s ? s : 1u; }
 static void ctlb_rx_route77(const uint8_t *b, int n)
 {
     if (n < 2) return;
+    rxo_class(b[1]);                                    /* the receive log (#145): what this burst is */
     /* Every data burst is stamped, a bulk segment's included (#138): the stamp is what the key bracket stands off, and a
      * v4 pairing over is a message followed by four bulk segments, ~13.6 s of data bursts in one key-down. Stamped only
      * after the bulk route, a bulk burst left no trace, so between segments the channel looked idle and a joiner keyed
@@ -148,14 +276,16 @@ static void ctlb_rx_route77(const uint8_t *b, int n)
 #endif
     /* a bulk segment (#129) is parked here, on this thread, and never reaches the stash (ctl_burst.inc.c, BULK RX);
      * b[2] is the DataLength byte, the body follows */
-    if (ctlb_bulk_route(&g_bulk_rx, b[1], n > 3 ? b + 3 : b, n > 3 ? (unsigned)(n - 3) : 0u, k_ticks)) return;
+    if (ctlb_bulk_route(&g_bulk_rx, b[1], n > 3 ? b + 3 : b, n > 3 ? (unsigned)(n - 3) : 0u, k_ticks)) { rxo_count(RXO_T_BULK); return; }
     if (ctlb_classify(b[1], 0) == CTLB_C_OTHER) return;
 #ifdef CTLB_FAULT_BULK_UNSTAMPED
     ctlb_route_stamp();
 #endif
     if (g_radio_rssi > g_ctlb_rx_rssi) g_ctlb_rx_rssi = g_radio_rssi;
     rssi_trace_burst();                                 /* when each burst arrived */
-    cbstash_push(b, n);
+    { const uint16_t lost0 = (uint16_t)(g_cbstash_drop + g_cbstash_trunc);
+      cbstash_push(b, n);
+      if ((uint16_t)(g_cbstash_drop + g_cbstash_trunc) != lost0) rxo_count(RXO_T_DROP); }
 }
 
 static int cbstash_pop(uint8_t *fp, uint8_t *body, uint8_t *len)
@@ -177,10 +307,8 @@ static int cbstash_pop(uint8_t *fp, uint8_t *body, uint8_t *len)
 
 /* ── the pump: drain the park into the reassembler ───────────────────────────────────────────────
  * Returns the number of messages completed this call (normally 0 or 1). The caller then reads
- * r->buf / ctlb_rx_len(r) and hands it to control.h's aesfh_*_open, which authenticates it.
- *
- * `blk_idx` counts arrivals within the current message — see the block-order note above. */
-static uint8_t g_ctlb_blk_idx;
+ * r->buf / ctlb_rx_len(r) and hands it to control.h's aesfh_*_open, which authenticates it. Rows are placed by their
+ * CRC and position (transport v2, ctl_burst.inc.c), never by arrival order. */
 static uint32_t g_ctlb_rx_msgs, g_ctlb_rx_notours;
 
 /* Confirmed-data ARQ — the receive half's two outputs. Pure state: this unit never keys; ctlb_arq_service()
@@ -255,33 +383,42 @@ static unsigned ctlb_rx_pump(ctlb_rx *r)
                     ctlb_resp_arrive(&e); g_ctlb_resp_rx++; }
                 break;
             }
-            if (len >= CTLB_HDR_LEN && ctlb_rx_header(r, body)) { g_ctlb_blk_idx = 0; g_ctlb_rx_hdr_tk = g_cbstash_pop_tk; }   /* the header's arrival tick */
+            /* v2 (#146): a header names an identity — a new message, or a retry of the one held (its rows add up) */
+            { const uint8_t held0 = r->held, k0 = r->k, sheld0 = g_ctlb_v2_shelf.held, sk0 = g_ctlb_v2_shelf.k;
+              const uint32_t src0 = r->src, ssrc0 = g_ctlb_v2_shelf.src;
+              const uint16_t lost0 = r->n_lost, put0 = r->n_shelved;
+              /* the burst's ARRIVAL is the identity's time (its hold is measured from when its rows came) */
+              const int hv = len >= CTLB_HDR_LEN ? ctlb_v2_rx_header(r, body, g_cbstash_pop_tk) : 0;
+              if (hv) {
+                  g_ctlb_rx_hdr_tk = g_cbstash_pop_tk;   /* the header's arrival tick */
+                  /* the receive log: a part-built message dropped. S3: one shelved is not lost — when the header shelved
+                   * the slot's message, what was lost is the one the shelf held */
+                  if (r->n_lost != lost0) {
+                      if (r->n_shelved != put0) rxo_lost(sheld0, sk0, ssrc0, 0u);
+                      else rxo_lost(held0, k0, src0, 0u);
+                  }
+              } }
             break;
         case CTLB_C_BLOCK:
+            /* v2 (#146): a block is kept only where its CRC checks against the identity held (the SCT's bit 6 is no
+             * verdict); the k-th distinct row completes the message, rebuilt from parity rows where data rows were lost */
             if (blen == CTLB_BLK_LEN && len >= CTLB_BLK_LEN) {
-                uint16_t seen_before = r->seen;
-                int complete = ctlb_rx_block(r, body, g_ctlb_blk_idx);
-                if (fp & CTLB_FP_FAILED) {                   /* accepted like stock — but recorded */
-                    r->flagged = (uint16_t)(r->flagged | (uint16_t)(r->seen & (uint16_t)~seen_before));
-                }
-                if (complete) {
+                if (ctlb_v2_rx_block(r, body, g_cbstash_pop_tk) && ctlb_rx_complete(r)) {
                     done++; g_ctlb_rx_msgs++;
                     g_ctlb_rx_msg_0d = g_cbstash_pop_0d;     /* the end-of-call baseline of this message */
-                    if (r->resp_req && !r->group) {          /* an ACK may be owed — once authenticated */
+                    if (r->resp && !r->group) {              /* an ACK may be owed — once authenticated */
                         g_ctlb_resp_cand.pend = 1;
                         g_ctlb_resp_cand.dst = r->src; g_ctlb_resp_cand.src = r->dst;
                         g_ctlb_resp_cand.cls = CTLB_RESP_ACK_CLS; g_ctlb_resp_cand.typ = CTLB_RESP_ACK_TYP;
                         g_ctlb_resp_cand.ns = r->ns;         /* echo the sender's N(S) */
                         g_ctlb_resp_cand_sap = r->sap;
                     }
-                    /* Stop at a completed message. Draining on, a header parked behind it would reset `r`
-                     * (ctlb_rx_header: want/seen/src/ns) before the caller delivered — the message lost (a CMAC
-                     * reject at the wrong length) and its ACK candidate overwritten. The rest stays parked for
-                     * the next pump, after this one is delivered. */
-                    g_ctlb_blk_idx++;
+                    /* Stop at a completed message. Draining on, a header parked behind it would start another message
+                     * in the slot whose rows ARE this message's bytes (r->buf) before the caller delivered it, and
+                     * overwrite its ACK candidate. The rest stays parked for the next pump, after this one is
+                     * delivered. */
                     return done;
                 }
-                g_ctlb_blk_idx++;
             }
             break;
         default:

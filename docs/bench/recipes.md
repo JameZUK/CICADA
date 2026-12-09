@@ -31,6 +31,7 @@ radios a short distance apart inside a shielded box, into attenuators; none says
 | `provision` | sets both radios to a known DMR + encryption configuration that survives a reboot; imports or exports a channel list | |
 | `con` | runs one console command and saves the complete reply as an artifact | |
 | `bootstate` | reads what state a radio came up in: build, clock, links, faults, last transmission (read-only) | |
+| `bootarm` | reboots bench radios n times together and classifies each boot's DMR arm from its HPI ring: receiver idle first, or an SCT restart after the AMBE load. `python3 bootarm.py --tally runs` (host only) tallies every `flash` run's boot check the same way, per build | |
 | `rescue` | a patient probe for a radio that enumerates but does not answer; usually it was only undrained | |
 | `sctrecover` | revives a baseband that has stopped answering (non-keying) | |
 | `sctflash` | upgrades the baseband's own firmware image: `probe=1` first, then an explicit erase-and-write | |

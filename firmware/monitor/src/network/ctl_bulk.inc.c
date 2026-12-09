@@ -16,14 +16,18 @@
  *   ctl bulk [show]      armed= 0 none, 1 this test's park, 2 a pairing's (its blob is not checked here); the router's
  *                        counters (crcbad = blocks whose CRC checked nowhere, tail = the SCT's CRC-32
  *                        blocks, moved/lone = placed with their header named wrong / lost), and on an armed receiver the
- *                        blob's state: units parked of wanted, per segment, and how many parked units differ from the
- *                        pattern (bad — a CRC-16 that passed a wrong block; it must stay 0)
+ *                        blob's state: units parked of wanted (data + the 32 parity units, #160), per segment, how
+ *                        many parked units differ from what was aired (bad — data against the pattern, parity against
+ *                        the pattern's parity: a CRC-16 that passed a wrong block; it must stay 0), complete= (any of
+ *                        the data units' count parked, none bad: what a pairing would rebuild) and data= (the data
+ *                        units parked as aired)
  *   ctl bulk off         disarm and free the arena (wiped); a pairing's park is left alone */
 #define CTLB_BULK_TEST_LEN  1584u      /* an ML-KEM-1024 ek or ct (1,568 B) + its 16-byte trailer */
 #define CTLB_BULK_TEST_SESS 0xB5u      /* the measurement's session byte (a pairing uses its own) */
 #define CTLB_BULK_TX_OFF    2304u      /* the transmit blob's place in the arena, after the receive park */
 _Static_assert(sizeof(ctlb_bulk_park) <= CTLB_BULK_TX_OFF, "the receive park ends before the transmit blob");
-_Static_assert(CTLB_BULK_TX_OFF + CTLB_BULK_MAX <= RFTAPE_SZ, "the arena holds the park and a transmit blob");
+#define CTLB_BULK_ARENA     (CTLB_BULK_TX_OFF + CTLB_BULK_MAX + CTLB_BULK_PARB)   /* park, transmit blob, its parity */
+_Static_assert(CTLB_BULK_ARENA <= RFTAPE_SZ, "the arena holds the park, a transmit blob and its parity units");
 /* Disarm the receive park so its memory may be wiped or re-used: a route the RX thread is in the middle of (it loaded
  * `park` before the disarm and has not written yet — the threads are round-robin) is waited out (ctl_burst.inc.c
  * ctlb_bulk_route). Console thread only. */
@@ -67,13 +71,15 @@ static void ctlb_bulk_show(void)
                    puts_("\n  armed park lacks "); ctlb_bulk_list(m, n, sizeof m); }
     puts_("\n  last disarmed park lacked "); ctlb_bulk_list(b->miss, b->miss_n, sizeof b->miss);
     if (p) {
-        unsigned s, u, j, bad = 0u, want = CTLB_BULK_NUNITS(p->len), got = 0u;
+        unsigned s, u, j, bad = 0u, want = CTLB_BULK_TUNITS(p->len), nd = CTLB_BULK_NUNITS(p->len), got = 0u, dgot = 0u;
         puts_("\n  blob len="); putdec(p->len); puts_(" seed="); putdec((int)g_bulk_seed);
         for (s = 0; s < CTLB_BULK_NSEG(p->len); s++) {
             unsigned n = ctlb_bulk_seg_units(p->len, s), sg = 0u;
             for (u = s * CTLB_BULK_UNITS_SEG; u < s * CTLB_BULK_UNITS_SEG + n; u++) {
                 if (!ctlb_bulk_seen(p, u)) continue;
                 sg++;
+                if (u >= nd) continue;                             /* a parity unit: judged below (ctlb_bulk_par_bad) */
+                dgot++;
                 for (j = 0; j < CTLB_BULK_UNIT; j++) {             /* a parked unit that is not the pattern: a CRC miss */
                     unsigned at = u * CTLB_BULK_UNIT + j;
                     if (p->unit[u][j] != (at < p->len ? ctlb_bulk_pattern(at, g_bulk_seed) : 0u)) { bad++; break; }
@@ -82,10 +88,15 @@ static void ctlb_bulk_show(void)
             got += sg;
             puts_(" seg"); putdec((int)s); putc_('='); putdec((int)sg); putc_('/'); putdec((int)n);
         }
+        { uint32_t pb = ctlb_bulk_par_bad(p, ctlb_bulk_pattern, g_bulk_seed);    /* #160: the parity units too */
+          for (u = 0; u < CTLB_BULK_PAR; u++) bad += (pb >> u) & 1u; }
         if (got != ctlb_bulk_have(p)) puts_("\n  (the park changed while it was read)");   /* the RX thread parks meanwhile */
+        /* complete = what a pairing would take: any nd of the units (#160), none of the data wrong; data= is the
+         * blob as aired, before any rebuild */
         puts_("\n  units="); putdec((int)got); putc_('/'); putdec((int)want);
         puts_(" missing="); putdec((int)(want - got)); puts_(" bad="); putdec((int)bad);
-        puts_(" complete="); putdec(got == want && !bad);
+        puts_(" complete="); putdec(got >= nd && !bad);
+        puts_(" data="); putdec((int)dgot); putc_('/'); putdec((int)nd);
     }
     putc_('\n');
 }
@@ -105,7 +116,7 @@ static void ctlb_bulk_cmd(int argc, char *argv[])
         ctlb_bulk_park *p;
         unsigned seed = argc > 4 ? parse_dec(argv[4], 256u) : 0u;
         if (len == 0u || len > CTLB_BULK_MAX || seed > 255u) { puts_("usage: ctl bulk rx [len DECIMAL 1..1600] [seed DECIMAL 0..255]\n"); return; }
-        a = (uint8_t *)arena_claim(ARENA_BULK, CTLB_BULK_TX_OFF + CTLB_BULK_MAX);
+        a = (uint8_t *)arena_claim(ARENA_BULK, CTLB_BULK_ARENA);
         if (!a) { puts_("bulk rx: refused — the arena is in use (a pairing, or `rf tape` recording or streaming)\n"); return; }
         ctlb_bulk_disarm();
         aesfh_wipe(a, sizeof(ctlb_bulk_park));
@@ -116,7 +127,7 @@ static void ctlb_bulk_cmd(int argc, char *argv[])
         g_bulk_rx.tk_first = g_bulk_rx.tk_last = 0u;
         g_bulk_rx.park = p;                                     /* last: the RX thread parks from here on */
         puts_("bulk rx: ARMED for "); putdec((int)len); puts_(" B ("); putdec((int)CTLB_BULK_NUNITS(len));
-        puts_(" units in "); putdec((int)CTLB_BULK_NSEG(len)); puts_(" segments, seed "); putdec((int)seed); puts_(")\n"); return;
+        puts_(" + "); putdec((int)CTLB_BULK_PAR); puts_(" parity units in "); putdec((int)CTLB_BULK_NSEG(len)); puts_(" segments, seed "); putdec((int)seed); puts_(")\n"); return;
     }
     if (streq(v, "tx")) {
         unsigned len = argc > 3 ? parse_dec(argv[3], 0) : CTLB_BULK_TEST_LEN, i;
@@ -134,16 +145,19 @@ static void ctlb_bulk_cmd(int argc, char *argv[])
                    if (l == 0xFFu) { puts_("ctl bulk tx: level is vlow|low|mid|high|turbo or p5..p8 — nothing keyed\n"); return; }
                    pl1 = (uint8_t)(l + 1u); }
         }
-        a = (uint8_t *)arena_claim(ARENA_BULK, CTLB_BULK_TX_OFF + CTLB_BULK_MAX);
+        a = (uint8_t *)arena_claim(ARENA_BULK, CTLB_BULK_ARENA);
         if (!a) { puts_("bulk tx: refused — the arena is in use (a pairing, or `rf tape` recording or streaming)\n"); return; }
-        for (i = 0; i < len; i++) a[CTLB_BULK_TX_OFF + i] = ctlb_bulk_pattern(i, seed);
+        for (i = 0; i < CTLB_BULK_NUNITS(len) * CTLB_BULK_UNIT; i++)      /* zero past len: the bytes a unit airs */
+            a[CTLB_BULK_TX_OFF + i] = i < len ? ctlb_bulk_pattern(i, seed) : 0u;
         bt.data = a + CTLB_BULK_TX_OFF; bt.len = len; bt.sess = CTLB_BULK_TEST_SESS;
+        bt.par = ctlb_bulk_par_make(bt.data, len, a + CTLB_BULK_TX_OFF + CTLB_BULK_MAX) == 0
+                 ? a + CTLB_BULK_TX_OFF + CTLB_BULK_MAX : 0;               /* (0: refused at TX, ok=0 below) */
         puts_("bulk tx: "); putdec((int)len); puts_(" B, "); putdec((int)ctlb_bulk_bursts(&bt));
         puts_(" bursts after the preambles — KEYING\n");
         t0 = k_ticks;
-        ok = ctlb_tx_over(0, 0u, g_dmr_tg, g_dmr_id, 1, 0, 0u, ctlb_next_ns(), pl1, &bt);
+        ok = ctlb_tx_over(0, 0u, g_dmr_tg, g_dmr_id, 1, 0, 0u, ctlb_next_ns(), pl1, &bt, 0u);
         t0 = k_ticks - t0;
-        if (g_bulk_rx.park) aesfh_wipe(a + CTLB_BULK_TX_OFF, CTLB_BULK_MAX);   /* a receive is armed here too */
+        if (g_bulk_rx.park) aesfh_wipe(a + CTLB_BULK_TX_OFF, CTLB_BULK_MAX + CTLB_BULK_PARB);   /* a receive is armed here too */
         else                arena_release(ARENA_BULK);
         puts_("bulk tx: ok="); putdec(ok); puts_(" over_ms="); putdec((int)t0);
         puts_(" key_ms="); putdec(g_ctlb_t_key_ms); puts_(" unkey_ms="); putdec(g_ctlb_t_unkey_ms);

@@ -132,17 +132,21 @@ def _vbfmt(v):
 CTL_RXBUF = re.compile(r"rxbuf\[(\d+)\]:((?: [0-9a-fA-F]{2})*)")
 CTL_REASM = re.compile(r"reasm: active=\d+ want=(\d+) got=(\d+) seen=0x([0-9a-f]+) flag=0x([0-9a-f]+) hdrs=(\d+)")
 CTL_MSGS = re.compile(r"\bmsgs=(\d+)")
-CTL_REJ = re.compile(r"\(auth=(\d+) air=(\d+)")
+CTL_REJ = re.compile(r"\(auth=(\d+)(?: air=(\d+))?")   # v2 (#146) has no air= (rows are CRC-checked)
+CTL_ROWS2 = re.compile(r"rows: ok=(\d+) bad=(\d+) dup=(\d+) stray=(\d+) tail=(\d+) \| msgs: done=(\d+) rebuilt=(\d+) fail=(\d+) "
+                      r"lost=(\d+) \| hdrs=(\d+) retry=(\d+) oldver=(\d+) held=(\d+)/(\d+)")
 
 
 def _ctl(sid):
     t = C.B.mon(sid, "ctl", read_secs=8) or ""
     rb, ra, ms = CTL_RXBUF.search(t), CTL_REASM.search(t), CTL_MSGS.search(t)
+    r2, rj = CTL_ROWS2.search(t), CTL_REJ.search(t)
     return {"rx": bytes.fromhex(rb.group(2).replace(" ", "")) if rb else None,
-            "flag": int(ra.group(4), 16) if ra else None, "hdrs": int(ra.group(5)) if ra else None,
+            "flag": int(ra.group(4), 16) if ra else None,
+            "hdrs": int(ra.group(5)) if ra else (int(r2.group(10)) if r2 else None),
             "msgs": int(ms.group(1)) if ms else None,
-            "auth": int(CTL_REJ.search(t).group(1)) if CTL_REJ.search(t) else None,     # the reject's class
-            "air": int(CTL_REJ.search(t).group(2)) if CTL_REJ.search(t) else None}
+            "auth": int(rj.group(1)) if rj else None,     # the reject's class
+            "air": int(rj.group(2)) if rj and rj.group(2) else None}
 
 
 def _gen_msg(ctx, args, k):

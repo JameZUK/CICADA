@@ -33,7 +33,8 @@
 /* Confirmed data. DMR confirmed rate-1/2: per-block DBSN + CRC-9 (SCT) + a full-message CRC-32 (SCT), with ARQ
  * retransmit, byte-exact with the stock firmware's block, header, length and Response builders. A confirmed block
  * carries 10 payload octets (12 - DBSN - CRC-9), and stock reserves a 4-octet full-message CRC-32 the SCT fills. The
- * SCT checks each block's CRC-9 and flags a failed block rather than dropping it (ctlb_rx_block); the CMAC judges the
+ * SCT checks each block's CRC-9 and flags a failed block rather than dropping it (but delivers every CRC-9 as zero and flags
+ * good blocks too: #129 S2a — so transport v2 below gives every block its own CRC-16); the CMAC judges the
  * whole message. */
 #define CTLB_CONF_PAY    10u     /* confirmed rate-1/2 payload/block = 12 - (DBSN + CRC-9) */
 #define CTLB_CRC_LEN      4u     /* SCT-appended full-message CRC-32 (as stock: total = user_len + 4) */
@@ -175,18 +176,6 @@ static int ctlb_resp_parse(const uint8_t h[CTLB_HDR_LEN], uint32_t *dst, uint32_
     return 1;   /* N(S) = h[9] & 7 — read by the caller that needs it (ctlb_rx_pump) */
 }
 
-/* Returns 1 on a header this unit understands. Rejects a foreign DPF rather than guessing at its layout. */
-static int ctlb_hdr_parse(const uint8_t h[CTLB_HDR_LEN], uint32_t *dst, uint32_t *src,
-                          uint8_t *blocks, uint8_t *group)
-{
-    if ((h[0] & 0x0Fu) != CTLB_DPF_CONFIRMED) return 0;   /* DPF 0x03 confirmed data */
-    *group  = (uint8_t)((h[0] & 0x80u) ? 1u : 0u);
-    *dst    = ((uint32_t)h[2] << 16) | ((uint32_t)h[3] << 8) | h[4];
-    *src    = ((uint32_t)h[5] << 16) | ((uint32_t)h[6] << 8) | h[7];
-    *blocks = (uint8_t)(h[8] & 0x7Fu);              /* blocks-to-follow, bits 0-6 (bit7 = full-message) */
-    return (*blocks >= 1u && *blocks <= CTLB_MAX_BLOCKS);
-}
-
 /* Confirmed data: 10 payload octets/block + the SCT's 4-octet full-message CRC-32 (as stock). */
 static unsigned ctlb_blocks_for(unsigned len)
 { return (len + CTLB_CRC_LEN + CTLB_CONF_PAY - 1u) / CTLB_CONF_PAY; }
@@ -195,20 +184,9 @@ static unsigned ctlb_blocks_for(unsigned len)
 static unsigned ctlb_pad_octets(unsigned len)
 { return ctlb_blocks_for(len) * CTLB_CONF_PAY - (len + CTLB_CRC_LEN); }
 
-/* One 12-byte confirmed data block body (stock's block builder, confirmed branch):
- *   out[0] = DBSN (Data Block Serial Number = block index) in bits 7-1; bit0 = CRC-9 hi bit
- *   out[1] = CRC-9 low byte
- *   out[2..11] = 10 payload octets, msg[idx*10 ..], zero-padded past the message
- * The MCU sets the DBSN and zeroes the CRC-9 slot (out[0] bit0 + out[1]); the SCT computes the per-
- * block CRC-9 and the trailing full-message CRC-32 (which lands in the zero-padded tail). */
-static void ctlb_block_fill(uint8_t out[CTLB_BLK_LEN], const uint8_t *msg, unsigned len, unsigned idx)
-{
-    unsigned i, base = idx * CTLB_CONF_PAY;
-    out[0] = (uint8_t)((idx & 0x7Fu) << 1);   /* DBSN<<1; bit0 left 0 for the SCT's CRC-9 */
-    out[1] = 0u;                              /* CRC-9 low byte — SCT-filled */
-    for (i = 0; i < CTLB_CONF_PAY; i++)
-        out[2 + i] = (base + i < len) ? msg[base + i] : 0u;
-}
+/* v1's control block (10 payload octets, no check of its own) is gone: every control message and pairing frame airs
+ * as transport v2's rows (below, #146). A confirmed block's layout is unchanged: DBSN<<1 with the CRC-9 slot zero, then
+ * the 10 payload octets; the SCT fills the CRC-9 and the message's CRC-32. */
 
 /* Wrap a header or block into the burst the SCT path already sends. Returns its length. */
 static unsigned ctlb_burst(uint8_t *out, uint8_t fp, const uint8_t *body, uint8_t len)
@@ -234,39 +212,75 @@ static unsigned ctlb_burst(uint8_t *out, uint8_t fp, const uint8_t *body, uint8_
  * were wrong, and a router that trusted a block's DBSN or its segment's header lost up to 193 blocks to one bad DBSN.
  * So the receiver places a block wherever its CRC checks — a lost header or a wrong DBSN costs that block, never its
  * segment — and a wrong block is never kept. Unit u (blob bytes u*8 .. u*8+7, zero past the end) airs as segment
- * u / CTLB_BULK_UNITS_SEG, DBSN u % CTLB_BULK_UNITS_SEG. */
+ * u / CTLB_BULK_UNITS_SEG, DBSN u % CTLB_BULK_UNITS_SEG.
+ *
+ * PARITY UNITS (#146, the plan's S3; operator 2026-12-07: "~32 repair units for the key blob"). After the blob's n data
+ * units come CTLB_BULK_PAR more: each byte column of the n units is a systematic Reed-Solomon codeword (crypto-core
+ * fec.c), so ANY n of the n + 32 units rebuild the blob. Units n .. n+31 are the parity, aired and checked exactly like
+ * data units (same CRC-16 over session, segment, index), so they fill the last segment's spare indices: a 1,584-byte blob
+ * is 198 + 32 = 230 units in segments of 63/63/63/41, +32 blocks (~1.9 s) per airing. Every airing carries the SAME
+ * parity (the receiver keeps units across airings, so a repeat of a unit it lacks is what it needs). Without it a unit
+ * lost on every airing stalled a pairing at 197 of 198 through four airings (#139). A receiver built before this treats
+ * a parity block as a CRC miss (its last segment ends at index 9), and this receiver rebuilds nothing from a sender
+ * without parity — both still complete from the 198 data units, so neither ever mixes data with a stranger's parity. */
+#include "fec.h"                                                          /* the Reed-Solomon coder: bulk parity, v2 rows */
 #define CTLB_SAP_BULK       0x90u                                         /* SAP 9, byte1's high nibble */
 #define CTLB_BULK_UNIT      8u                                            /* blob bytes per block */
 #define CTLB_BULK_UNITS_SEG 63u                                           /* unit blocks per segment; + the CRC-32 one */
 #define CTLB_BULK_MAX       1600u                                         /* ek or ct (1,568) + its trailer (16) */
-#define CTLB_BULK_NUNITS(len) (((len) + CTLB_BULK_UNIT - 1u) / CTLB_BULK_UNIT)
-#define CTLB_BULK_NSEG(len)  ((CTLB_BULK_NUNITS(len) + CTLB_BULK_UNITS_SEG - 1u) / CTLB_BULK_UNITS_SEG)
+#define CTLB_BULK_PAR       32u                                           /* parity units after the data units */
+#define CTLB_BULK_PARB      (CTLB_BULK_PAR * CTLB_BULK_UNIT)              /* their bytes: what a sender holds */
+#define CTLB_BULK_NUNITS(len) (((len) + CTLB_BULK_UNIT - 1u) / CTLB_BULK_UNIT)   /* data units: what the blob needs */
+#define CTLB_BULK_TUNITS(len) (CTLB_BULK_NUNITS(len) + CTLB_BULK_PAR)              /* units aired: data + parity */
+#define CTLB_BULK_NSEG(len)  ((CTLB_BULK_TUNITS(len) + CTLB_BULK_UNITS_SEG - 1u) / CTLB_BULK_UNITS_SEG)
 _Static_assert(CTLB_BULK_UNIT + 2u == CTLB_CONF_PAY, "a unit and its CRC-16 fill a confirmed block's payload");
 _Static_assert(CTLB_BULK_NSEG(CTLB_BULK_MAX) <= 8u, "a segment's index travels in the 3-bit N(S)");
 _Static_assert(CTLB_BULK_UNITS_SEG + 1u <= 128u, "a block's index in its segment travels in the 7-bit DBSN");
-typedef struct ctlb_bulk_tail { const uint8_t *data; unsigned len; uint8_t sess; } ctlb_bulk_tail;   /* a blob aired after the message */
+_Static_assert(CTLB_BULK_TUNITS(CTLB_BULK_MAX) <= AESFH_RS_MAXN && CTLB_BULK_PAR <= AESFH_RS_MAXSYM
+               && CTLB_BULK_UNIT <= AESFH_RS_MAXW, "a blob's units with their parity are one Reed-Solomon codeword");
+/* a blob aired after the message: its data, and its CTLB_BULK_PAR parity units (ctlb_bulk_par_make) — a tail without
+ * parity is refused at TX: its receiver would park zeros as parity and rebuild garbage */
+typedef struct ctlb_bulk_tail { const uint8_t *data; unsigned len; uint8_t sess; const uint8_t *par; } ctlb_bulk_tail;
 
-/* CRC-16/CCITT-FALSE (poly 0x1021, init 0xFFFF) over session, segment, index and the unit: an RF check, not a MAC — the
- * pairing's transcript hash and key confirmation are what an attacker meets. */
-static uint16_t ctlb_bulk_crc(uint8_t sess, unsigned seg, unsigned idx, const uint8_t *unit)
+/* CRC-16/CCITT-FALSE (poly 0x1021, init 0xFFFF) over a block's IDENTITY (`npre` bytes both ends know and never air) and
+ * its 8-byte unit: an RF check, not a MAC — the CMAC, the pairing's transcript hash and key confirmation are what an
+ * attacker meets. The ONE block check of the transport (#146, P1): the key blob's units and v2's message rows. */
+static uint16_t ctlb_row_crc(const uint8_t *pre, unsigned npre, const uint8_t *unit)
 {
-    uint8_t pre[3]; uint16_t c = 0xFFFFu; unsigned i, b;
-    pre[0] = sess; pre[1] = (uint8_t)seg; pre[2] = (uint8_t)idx;
-    for (i = 0; i < 3u + CTLB_BULK_UNIT; i++) {
-#ifndef CTLB_FAULT_BULK_CRC_NO_SEG      /* R-C3: the CRC ignores the segment (a header-less block lands anywhere) */
-        uint8_t x = i < 3u ? pre[i] : unit[i - 3u];
-#else
-        uint8_t x = i < 3u ? (i == 1u ? 0u : pre[i]) : unit[i - 3u];
-#endif
+    uint16_t c = 0xFFFFu; unsigned i, b;
+    for (i = 0; i < npre + CTLB_BULK_UNIT; i++) {
+        const uint8_t x = i < npre ? pre[i] : unit[i - npre];
         c = (uint16_t)(c ^ ((uint16_t)x << 8));
         for (b = 0; b < 8u; b++) c = (uint16_t)((c & 0x8000u) ? (((unsigned)c << 1) ^ 0x1021u) : ((unsigned)c << 1));
     }
     return c;
 }
-/* the unit blocks in segment s of a len-byte blob (0 past the last) */
+/* a key-blob unit's: its identity is (session, segment, index) */
+static uint16_t ctlb_bulk_crc(uint8_t sess, unsigned seg, unsigned idx, const uint8_t *unit)
+{
+    uint8_t pre[3];
+    pre[0] = sess; pre[1] = (uint8_t)seg; pre[2] = (uint8_t)idx;
+#ifdef CTLB_FAULT_BULK_CRC_NO_SEG      /* R-C3: the CRC ignores the segment (a header-less block lands anywhere) */
+    pre[1] = 0u;
+#endif
+    return ctlb_row_crc(pre, 3u, unit);
+}
+/* The parity units of a len-byte blob, written to par (CTLB_BULK_PARB bytes). The blob is read as whole 8-byte units:
+ * the caller's buffer holds CTLB_BULK_NUNITS(len) * 8 bytes, zero past len — the bytes block_fill airs. 0, or -1 on a
+ * length the code cannot carry (nothing written). Once per blob, not per airing: 198 x 32 x 8 products, a few ms. */
+static int ctlb_bulk_par_make(const uint8_t *data, unsigned len, uint8_t *par)
+{
+    if (!data || !par || len == 0u || len > CTLB_BULK_MAX) return -1;
+    return aesfh_rs_encode(data, CTLB_BULK_NUNITS(len), CTLB_BULK_UNIT, CTLB_BULK_UNIT, par, CTLB_BULK_PAR, CTLB_BULK_UNIT);
+}
+/* the unit blocks in segment s of a len-byte blob, parity included (0 past the last) */
 static unsigned ctlb_bulk_seg_units(unsigned len, unsigned s)
 {
+#ifndef CTLB_FAULT_BULK_NO_PAR_UNITS      /* R-C3: the segments end at the data -> ctlbursthost t_bulk_par FAILS */
+    unsigned n = CTLB_BULK_TUNITS(len), off = s * CTLB_BULK_UNITS_SEG;
+#else
     unsigned n = CTLB_BULK_NUNITS(len), off = s * CTLB_BULK_UNITS_SEG;
+#endif
     if (off >= n) return 0u;
     return (n - off > CTLB_BULK_UNITS_SEG) ? CTLB_BULK_UNITS_SEG : n - off;
 }
@@ -289,10 +303,11 @@ static void ctlb_bulk_hdr_build(uint8_t h[CTLB_HDR_LEN], uint32_t dst, uint32_t 
     h[1] = (uint8_t)(CTLB_SAP_BULK | (ctlb_pad_octets(seglen) & 0x0Fu));
     ctlb_hdr_set_ns(h, (uint8_t)seg);
 }
-/* block i of segment s: unit s*63+i with its CRC-16, or — past the units — the block the SCT's CRC-32 fills (zeros) */
+/* block i of segment s: unit s*63+i with its CRC-16 — a data unit, or past them a parity unit — or, past the units,
+ * the block the SCT's CRC-32 fills (zeros) */
 static void ctlb_bulk_block_fill(uint8_t out[CTLB_BLK_LEN], const ctlb_bulk_tail *bt, unsigned s, unsigned i)
 {
-    unsigned j, u = s * CTLB_BULK_UNITS_SEG + i;
+    unsigned j, u = s * CTLB_BULK_UNITS_SEG + i, nd = CTLB_BULK_NUNITS(bt->len);
     uint16_t c;
     out[0] = (uint8_t)((i & 0x7Fu) << 1);     /* DBSN<<1; bit0 left 0 for the SCT's CRC-9 */
     out[1] = 0u;
@@ -300,7 +315,8 @@ static void ctlb_bulk_block_fill(uint8_t out[CTLB_BLK_LEN], const ctlb_bulk_tail
     if (i >= ctlb_bulk_seg_units(bt->len, s)) return;
     for (j = 0; j < CTLB_BULK_UNIT; j++) {
         unsigned at = u * CTLB_BULK_UNIT + j;
-        out[2 + j] = at < bt->len ? bt->data[at] : 0u;
+        if (u < nd) out[2 + j] = at < bt->len ? bt->data[at] : 0u;
+        else        out[2 + j] = bt->par ? bt->par[(u - nd) * CTLB_BULK_UNIT + j] : 0u;   /* refused at TX when 0 */
     }
     c = ctlb_bulk_crc(bt->sess, s, i, out + 2);
     out[2 + CTLB_BULK_UNIT] = (uint8_t)(c >> 8); out[3 + CTLB_BULK_UNIT] = (uint8_t)c;
@@ -359,13 +375,13 @@ static ctlb_class ctlb_classify(uint8_t frame_property, uint8_t *len_out)
  * is ours; a control block matches a candidate with probability ~4 in 65,536 and would cost one ARQ resend. Unarmed, a
  * block inside a train is swallowed and one outside goes to the stash as before. The SCT's bit 6 is only counted
  * (`flag`): it is no verdict (measured on the bench, 2026-12-04). */
-#define CTLB_BULK_UNITS_MAX CTLB_BULK_NUNITS(CTLB_BULK_MAX)            /* 200 */
+#define CTLB_BULK_UNITS_MAX CTLB_BULK_TUNITS(CTLB_BULK_MAX)            /* 232: 200 data + 32 parity */
 #define CTLB_BULK_SEGS      CTLB_BULK_NSEG(CTLB_BULK_MAX)              /* 4 */
 #define CTLB_BULK_MAP       ((CTLB_BULK_UNITS_MAX + 7u) / 8u)
 #define CTLB_BULK_CUR_NONE  0xFFu      /* not in a bulk train */
 #define CTLB_BULK_CUR_ANY   0xFEu      /* in a bulk train whose segment is unknown (its header was flagged or odd) */
 typedef struct {
-    uint8_t  unit[CTLB_BULK_UNITS_MAX][CTLB_BULK_UNIT];  /* the blob, in order: unit u at [u] */
+    uint8_t  unit[CTLB_BULK_UNITS_MAX][CTLB_BULK_UNIT];  /* the blob, in order: unit u at [u]; then its parity units */
     uint8_t  seen[CTLB_BULK_MAP];                        /* unit parked */
     uint16_t len;                                        /* the blob's length in bytes: what this park expects */
     uint8_t  sess;                                       /* the session byte its CRCs are computed with */
@@ -469,16 +485,64 @@ static int ctlb_bulk_route(ctlb_bulk_rx *b, uint8_t fp, const uint8_t *body, uns
     b->inflight = 0u;
     return r;
 }
-/* units parked of the park's blob; complete when it equals CTLB_BULK_NUNITS(p->len) */
+/* units parked of the park's blob, parity included: the blob can be rebuilt once this reaches CTLB_BULK_NUNITS(p->len)
+ * (any n of the n + 32), and the wizard's "Receiving key N%" is this share of n */
 static unsigned ctlb_bulk_have(const ctlb_bulk_park *p)
-{ unsigned u, n = 0u; for (u = 0; u < CTLB_BULK_NUNITS(p->len); u++) n += (unsigned)ctlb_bulk_seen(p, u); return n; }
+{ unsigned u, n = 0u; for (u = 0; u < CTLB_BULK_TUNITS(p->len); u++) n += (unsigned)ctlb_bulk_seen(p, u); return n; }
+/* every DATA unit parked: the blob is in the park as aired, nothing to rebuild */
+static int ctlb_bulk_data_whole(const ctlb_bulk_park *p)
+{ unsigned u; for (u = 0; u < CTLB_BULK_NUNITS(p->len); u++) if (!ctlb_bulk_seen(p, u)) return 0; return p->len != 0u; }
+static const uint8_t *ctlb_bulk_row_at(void *ctx, unsigned pos)   /* the decoder's view of the park: 0 = an erasure */
+{ const ctlb_bulk_park *p = (const ctlb_bulk_park *)ctx; return ctlb_bulk_seen(p, pos) ? p->unit[pos] : 0; }
+/* Rebuild the data units the park lacks from the parity units it holds, IN PLACE (the decoder computes every syndrome
+ * before it writes, and writes only the erased data rows — a held row is copied onto itself). Returns how many data
+ * units were rebuilt (0: none were missing), or -1 when fewer than n units are parked (nothing written). The caller
+ * DISARMS the park first (ctlb_bulk_disarm): a unit the RX thread parks meanwhile would change the decoder's erasures
+ * between its passes. A unit a CRC-16 let in wrong rebuilds wrong data — the blob's own trailer hash is the judge, as for
+ * a blob that arrived whole. ~650 B of stack (fec.c), on the console thread. */
+static int ctlb_bulk_rebuild(ctlb_bulk_park *p)
+{
+    unsigned u, nd = CTLB_BULK_NUNITS(p->len), miss = 0u;
+    if (!p->len) return -1;
+    for (u = 0; u < nd; u++) miss += (unsigned)!ctlb_bulk_seen(p, u);
+    if (!miss) return 0;
+    if (ctlb_bulk_have(p) < nd) return -1;
+#ifndef CTLB_FAULT_BULK_REBUILD_NOP     /* R-C3: "rebuilt" without decoding -> ctlbursthost t_bulk_par FAILS */
+    if (aesfh_rs_decode(nd, CTLB_BULK_PAR, CTLB_BULK_UNIT, ctlb_bulk_row_at, p, p->unit[0], CTLB_BULK_UNIT) != 0) return -1;
+#endif
+    for (u = 0; u < nd; u++) p->seen[u >> 3] = (uint8_t)(p->seen[u >> 3] | (1u << (u & 7u)));
+    return (int)miss;
+}
+/* Which PARKED parity units differ from the parity the blob must carry: one bit per parity unit (a unit not parked is
+ * not judged). The blob comes as a byte generator — `ctl bulk` checks against its test pattern, which is in no memory —
+ * so each byte column is rebuilt on the stack and encoded (~0.3 KB). A parity unit a CRC-16 let in wrong is invisible
+ * to a check of the data units alone, and it is the unit that makes a rebuild wrong (#160). Console thread. */
+_Static_assert(CTLB_BULK_PAR <= 32u, "one bit per parity unit");
+static uint32_t ctlb_bulk_par_bad(const ctlb_bulk_park *p, uint8_t (*byte)(unsigned at, unsigned arg), unsigned arg)
+{
+    uint8_t col[CTLB_BULK_UNITS_MAX], par[CTLB_BULK_PAR];
+    unsigned j, u, nd = CTLB_BULK_NUNITS(p->len);
+    uint32_t bad = 0u;
+    if (p->len == 0u || p->len > CTLB_BULK_MAX) return 0u;              /* nothing armed: nothing parked to judge */
+    for (j = 0; j < CTLB_BULK_UNIT; j++) {
+        for (u = 0; u < nd; u++) { unsigned at = u * CTLB_BULK_UNIT + j; col[u] = at < p->len ? byte(at, arg) : 0u; }
+        if (aesfh_rs_encode(col, nd, 1u, 1u, par, CTLB_BULK_PAR, 1u) != 0) return 0xFFFFFFFFu;   /* cannot: len checked */
+        for (u = 0; u < CTLB_BULK_PAR; u++)
+#ifndef CTLB_FAULT_BULK_PARBAD_BLIND    /* R-C3: parity units never judged -> ctlbursthost t_bulk_par FAILS */
+            if (ctlb_bulk_seen(p, nd + u) && p->unit[nd + u][j] != par[u]) bad |= 1u << u;
+#else
+            (void)par;
+#endif
+    }
+    return bad;
+}
 /* The units the park still lacks: their count, and the first `max` of them by index into out[]. #139: a join stalled
  * one unit short through four airings (197 of 198 parked, 489 duplicates) — a unit lost every airing is systematic, and
  * WHICH unit (a block position, or the bytes it carries) is the next question; the count alone cannot answer it. */
 static unsigned ctlb_bulk_missing(const ctlb_bulk_park *p, uint8_t *out, unsigned max)
 {
     unsigned u, n = 0u;
-    for (u = 0; u < CTLB_BULK_NUNITS(p->len); u++)
+    for (u = 0; u < CTLB_BULK_TUNITS(p->len); u++)
 #ifndef CTLB_FAULT_MISS_COUNTS_SEEN        /* R-C3: the list names the units it HAS -> ctlbursthost t_bulk_route FAILS */
         if (!ctlb_bulk_seen(p, u)) { if (n < max) out[n] = (uint8_t)u; n++; }
 #else
@@ -487,62 +551,308 @@ static unsigned ctlb_bulk_missing(const ctlb_bulk_park *p, uint8_t *out, unsigne
     return n;
 }
 
-/* ── RX reassembly ───────────────────────────────────────────────────────────────────────────── */
-typedef struct {
-    uint8_t  buf[CTLB_RX_BUF];
-    uint8_t  want, got;          /* blocks expected / distinct blocks received */
-    uint16_t seen;               /* bitmap — a duplicate must not count twice */
-    uint16_t flagged;            /* bitmap of blocks that arrived with FrameProperty bit 6 (SCT failed validation) */
-    uint32_t src, dst;
-    uint8_t  group, active;
-    uint8_t  resp_req, sap, ns;  /* header A bit (response requested) + SAP + N(S), for the Response */
-    uint32_t n_hdr, n_blk, n_done, n_dup, n_stray, n_bad_hdr, n_overrun;
-} ctlb_rx;
 
-static void ctlb_rx_init(ctlb_rx *r)
+/* ══ TRANSPORT v2 (#146, operator 2026-12-07): every block checks itself; Reed-Solomon parity rebuilds what is lost ══
+ * WHY. The SCT delivers every CRC-9 as zero and marks good and bad blocks alike (#129 S2a), so v1 can judge only a whole
+ * message (the CMAC, the pairing frame's sum): one damaged or missing block loses the message, and reassembly that trusts
+ * the header and the DBSN let a half-built message absorb a later over's blocks ("complete" garbage, 2026-12-07). The
+ * operator: "it needs to have error correction, it should have a checksum on blocks".
+ * THE FORMAT. A len-byte message is k = ceil(len/8) DATA ROWS of 8 bytes (zero-padded); each byte column across the rows
+ * is one Reed-Solomon codeword (crypto-core fec.h) with CTLB_V2_NSYM(k) parity rows. A row airs as one confirmed block:
+ * DBSN = its position in the codeword, payload = its 8 bytes + a CRC-16 (ctlb_row_crc) over the message's IDENTITY
+ * (sender ID, N(S), k) and the row's position. One airing is k + 3 rows and then the block the SCT's CRC-32 fills: the
+ * first airing the k data rows and parity rows 0..2, every RETRY k + 3 FRESH parity rows (ctlb_v2_row), so each block a
+ * retry delivers is new. The receiver keeps every row whose CRC checks, across airings of one identity, and decodes as
+ * soon as it holds k (any k rebuild the message: any 3 lost per airing, or more made up by the next airing). The header
+ * is stock's with SAP 10 (v1 control is SAP 4) and blocks-to-follow = k + 4, so k travels in it.
+ * DELIBERATE DEVIATION (R-R2). The burst formats — FrameProperty, DataLength, the preamble, the header's layout — stay
+ * stock's; the block contents and the SAP are ours. Stock relies on the SCT's CRC-9 and CRC-32, which the MCU cannot see
+ * (measured, #129 S2a), and never airs its SACK bitmap. Better: v1's measured losses (#88 ~1 in 20 messages at Very Low,
+ * #139 one unit short through four airings, the joins of 2026-12-07). Measured: #146 S5, A/B against v1.2.0. Way back:
+ * git and the version (a v1 radio is told by its SAP). */
+#define CTLB_SAP_V2        0xA0u   /* SAP 10, byte1's high nibble: a v2 message */
+/* S3: a PAIRING frame (OFFER / REPLY / CONFIRM) is a v2 message in its own identity space — SAP 11 on the air and bit 7
+ * of its N(S) in every row's CRC — so it can keep ONE identity across all its re-airs (fixed N(S) per frame kind, the
+ * airing index advancing: each re-air adds fresh parity rows to those already held) without ever matching a control
+ * message's rows. The flag travels in the N(S) byte everywhere above the wire (ctlb_tx_over's `ns`, an identity's `ns`). */
+#define CTLB_SAP_V2P       0xB0u   /* SAP 11: a v2 pairing frame */
+#define CTLB_NS_PAIR       0x80u   /* an identity's N(S) with this bit is a pairing frame's */
+#define CTLB_SAP_V1CTL     CTLB_HDR_SAP   /* v1 control's SAP 4: a radio not yet updated — counted, never decoded */
+#define CTLB_V2_PAR        3u      /* parity rows per airing on top of the k data rows (operator 2026-12-07) */
+#define CTLB_V2_AIRS       5u      /* airings whose rows all differ: the ARQ's 5 tries; later airings cycle */
+#define CTLB_V2_MAXK       ((CTLB_MAX_MSG + CTLB_BULK_UNIT - 1u) / CTLB_BULK_UNIT)   /* 10 rows: a 76-byte message */
+#define CTLB_V2_NSYM(k)    (CTLB_V2_PAR + (CTLB_V2_AIRS - 1u) * ((k) + CTLB_V2_PAR))
+#define CTLB_V2_ROWS(k)    ((k) + CTLB_V2_PAR)            /* rows per airing */
+#define CTLB_V2_BLOCKS(k)  (CTLB_V2_ROWS(k) + 1u)         /* + the block the SCT's CRC-32 fills */
+#define CTLB_V2_TAIL_DBSN  0x7Fu   /* that block's DBSN: never a row's (rows <= 64) */
+#define CTLB_V2_PAD        (CTLB_CONF_PAY - CTLB_CRC_LEN) /* the header's pad count: the CRC block's 6 unused octets */
+#define CTLB_V2_HOLD_MS    40000u  /* an identity's rows are kept this long: the ARQ's 5 x 7.5 s and a margin */
+_Static_assert(CTLB_V2_NSYM(CTLB_V2_MAXK) <= AESFH_RS_MAXSYM, "the coder's parity bound (fec.h)");
+_Static_assert(CTLB_V2_MAXK + CTLB_V2_NSYM(CTLB_V2_MAXK) < CTLB_V2_TAIL_DBSN, "a row's position travels in the DBSN");
+_Static_assert(CTLB_V2_MAXK <= 15u, "k travels in the identity's low nibble");
+
+/* The codeword position of row block i (0 .. k+2) of airing `air`: the first airing the data rows and parity rows 0..2,
+ * airing a (1..4) parity rows 3 + (a-1)(k+3) onwards — all different, so a retry never repeats a block. */
+static unsigned ctlb_v2_row(unsigned k, unsigned air, unsigned i)
 {
-    unsigned i;
-    for (i = 0; i < CTLB_RX_BUF; i++) r->buf[i] = 0;
-    r->want = r->got = 0; r->seen = 0; r->flagged = 0; r->src = r->dst = 0; r->group = r->active = 0;
-    r->resp_req = r->sap = r->ns = 0;
-    r->n_hdr = r->n_blk = r->n_done = r->n_dup = r->n_stray = r->n_bad_hdr = r->n_overrun = 0;
+    const unsigned a = air % CTLB_V2_AIRS;
+#ifndef CTLB_FAULT_V2_RETRY_REPEATS      /* R-C3: a retry re-airs the first airing's rows -> ctlbursthost t_v2_fresh FAILS */
+    if (a == 0u) return i;
+    return k + CTLB_V2_PAR + (a - 1u) * CTLB_V2_ROWS(k) + i;
+#else
+    (void)a; (void)k; return i;
+#endif
+}
+/* A row's CRC identity: (sender ID, N(S) | k, its position) — known to both ends, never aired. */
+static unsigned ctlb_v2_pre(uint8_t pre[5], uint32_t src, uint8_t ns, unsigned k, unsigned row)
+{
+    pre[0] = (uint8_t)(src >> 16); pre[1] = (uint8_t)(src >> 8); pre[2] = (uint8_t)src;
+    pre[3] = (uint8_t)((ns & CTLB_NS_PAIR) | ((ns & 7u) << 4) | (k & 0x0Fu)); pre[4] = (uint8_t)row;
+#ifdef CTLB_FAULT_V2_PAIR_SHARES_ID      /* R-C3: a pairing frame's rows check as a control message's -> ctlbursthost t_v2_pair FAILS */
+    pre[3] = (uint8_t)(pre[3] & 0x7Fu);
+#endif
+#ifdef CTLB_FAULT_V2_CRC_NO_ID           /* R-C3: the CRC ignores the sender and N(S) -> ctlbursthost t_v2_identity FAILS */
+    pre[0] = pre[1] = pre[2] = 0u; pre[3] = (uint8_t)(k & 0x0Fu);
+#endif
+    return 5u;
 }
 
-/* A header starts a new message. A second header mid-message abandons the first — the far end
- * restarted, and holding half of a superseded message is worse than dropping it. */
-static int ctlb_rx_header(ctlb_rx *r, const uint8_t *h)
+/* the header: stock's, SAP 10, blocks-to-follow k + 4; A (a Response is owed) only for a message under ARQ */
+static void ctlb_v2_hdr_build(uint8_t h[CTLB_HDR_LEN], uint32_t dst, uint32_t src, unsigned k, uint8_t ns, int group,
+                              int resp)
 {
-    uint32_t dst, src; uint8_t blocks, group;
-    if (!ctlb_hdr_parse(h, &dst, &src, &blocks, &group)) { r->n_bad_hdr++; return 0; }
-    r->want = blocks; r->got = 0; r->seen = 0; r->flagged = 0;
-    r->src = src; r->dst = dst; r->group = group; r->active = 1;
-    r->resp_req = (uint8_t)((h[0] & CTLB_HDR_A) ? 1u : 0u);   /* the sender asked for a Response */
-    r->sap      = (uint8_t)(h[1] >> 4);
-    r->ns       = (uint8_t)((h[9] >> 4) & 7u);                  /* the sender's N(S), echoed in the ACK */
-    r->n_hdr++;
+    ctlb_hdr_build(h, dst, src, (uint8_t)CTLB_V2_BLOCKS(k), group);
+    if (!resp) h[0] = (uint8_t)(h[0] & (uint8_t)~CTLB_HDR_A);
+    h[1] = (uint8_t)(((ns & CTLB_NS_PAIR) ? CTLB_SAP_V2P : CTLB_SAP_V2) | (CTLB_V2_PAD & 0x0Fu));
+    ctlb_hdr_set_ns(h, ns);
+}
+/* 1 = a v2 header, its fields filled; 0 = anything else (v1, bulk, a Response, a malformed count) */
+static int ctlb_v2_hdr_parse(const uint8_t h[CTLB_HDR_LEN], uint32_t *dst, uint32_t *src, unsigned *k, uint8_t *ns,
+                             uint8_t *group, uint8_t *resp)
+{
+    unsigned btf; const uint8_t sap = (uint8_t)(h[1] & 0xF0u);
+    if ((h[0] & 0x0Fu) != CTLB_DPF_CONFIRMED || (sap != CTLB_SAP_V2 && sap != CTLB_SAP_V2P)) return 0;
+    btf = h[8] & 0x7Fu;
+    if (btf < CTLB_V2_BLOCKS(1u) || btf > CTLB_V2_BLOCKS(CTLB_V2_MAXK)) return 0;
+    *k     = btf - CTLB_V2_PAR - 1u;
+    *group = (uint8_t)((h[0] & 0x80u) ? 1u : 0u);
+    *resp  = (uint8_t)((h[0] & CTLB_HDR_A) ? 1u : 0u);
+    *dst   = ((uint32_t)h[2] << 16) | ((uint32_t)h[3] << 8) | h[4];
+    *src   = ((uint32_t)h[5] << 16) | ((uint32_t)h[6] << 8) | h[7];
+    *ns    = (uint8_t)(((h[9] >> 4) & 7u) | (sap == CTLB_SAP_V2P ? CTLB_NS_PAIR : 0u));
     return 1;
 }
 
-/* Feed one confirmed data block. A confirmed block carries its own position: byte0 bits 7-1 = the Data Block Serial
- * Number. So its 10 payload octets (blk[2..11]) go at buf[DBSN*10], independent of arrival order — a retransmitted or
- * reordered block lands where it belongs. blk[0] bit0 + blk[1] are the SCT's CRC-9 and are ignored here.
- * Note: the SCT delivers a block whose CRC-9 failed too, with FrameProperty bit 6 set (0x47). Accepting it anyway is
- * stock behaviour: stock's decoder places the block by position with no bit-6 test and lets the whole-message CRC-32
- * judge; here the CMAC judges. The pump records which blocks came in flagged (`flagged`), so `seen` is not misread as
- * "arrived clean". `idx` (arrival order) is advisory only. Returns 1 when every declared block is in. */
-static int ctlb_rx_block(ctlb_rx *r, const uint8_t *blk, unsigned idx)
+/* Airing `air` of a len-byte message as blocks: k + 3 rows (12 bytes each, DBSN<<1 with the CRC-9 slot zero, as
+ * a confirmed block always is) and then the SCT's CRC-32 block. Its parity rows are consecutive, so one aesfh_rs_encode_rows pass
+ * makes them. Returns the block count, 0 on a bad length (nothing to air). */
+static unsigned ctlb_v2_blocks(uint8_t out[][CTLB_BLK_LEN], const uint8_t *msg, unsigned len, uint32_t src, uint8_t ns,
+                               unsigned air)
 {
-    unsigned i, dbsn = (unsigned)(blk[0] >> 1) & 0x7Fu;
-    (void)idx;
-    if (!r->active)              { r->n_stray++;   return 0; }   /* a block with no header */
-    if (dbsn >= r->want)         { r->n_overrun++; return 0; }
-    if (r->seen & (1u << dbsn))  { r->n_dup++;     return 0; }
-    for (i = 0; i < CTLB_CONF_PAY; i++) r->buf[dbsn * CTLB_CONF_PAY + i] = blk[2 + i];
-    r->seen = (uint16_t)(r->seen | (1u << dbsn));
-    r->got++;
-    r->n_blk++;
-    if (r->got >= r->want) { r->active = 0; r->n_done++; return 1; }
-    return 0;
+    uint8_t d[CTLB_V2_MAXK * CTLB_BULK_UNIT], par[CTLB_V2_ROWS(CTLB_V2_MAXK) * CTLB_BULK_UNIT], pre[5];
+    unsigned k, i, j, r0, pfirst;
+    if (!msg || len == 0u || len > CTLB_MAX_MSG) return 0u;
+    k = (len + CTLB_BULK_UNIT - 1u) / CTLB_BULK_UNIT;
+    for (i = 0; i < k * CTLB_BULK_UNIT; i++) d[i] = i < len ? msg[i] : 0u;
+    r0 = ctlb_v2_row(k, air, 0u);
+    pfirst = r0 < k ? 0u : r0 - k;
+    if (aesfh_rs_encode_rows(d, k, CTLB_BULK_UNIT, CTLB_BULK_UNIT, CTLB_V2_NSYM(k), pfirst,
+                             r0 < k ? CTLB_V2_PAR : CTLB_V2_ROWS(k), par, CTLB_BULK_UNIT) != 0) return 0u;
+    for (i = 0; i < CTLB_V2_ROWS(k); i++) {
+        const unsigned r = ctlb_v2_row(k, air, i);
+        const uint8_t *row = r < k ? d + r * CTLB_BULK_UNIT : par + (r - k - pfirst) * CTLB_BULK_UNIT;
+        uint16_t c;
+        out[i][0] = (uint8_t)((r & 0x7Fu) << 1); out[i][1] = 0u;
+        for (j = 0; j < CTLB_BULK_UNIT; j++) out[i][2 + j] = row[j];
+        c = ctlb_row_crc(pre, ctlb_v2_pre(pre, src, ns, k, r), out[i] + 2);
+        out[i][2 + CTLB_BULK_UNIT] = (uint8_t)(c >> 8); out[i][3 + CTLB_BULK_UNIT] = (uint8_t)c;
+    }
+    out[i][0] = (uint8_t)(CTLB_V2_TAIL_DBSN << 1);
+    for (j = 1; j < CTLB_BLK_LEN; j++) out[i][j] = 0u;
+    return CTLB_V2_BLOCKS(k);
 }
 
-static unsigned ctlb_rx_len(const ctlb_rx *r) { return (unsigned)r->want * CTLB_CONF_PAY; }
+/* ── v2 receive: by identity; only rows whose CRC checks are kept ──────────────────────────────────────────────
+ * Two slots (S3): the one a message is delivered from, and a SHELF. A part-built message another identity's header
+ * interrupts is shelved, not dropped — a join's CONFIRM re-airs are interleaved with the master's plan-handover messages
+ * (2026-12-07), and the one slot dropped a part-built CONFIRM at every handover header. A header or a row of the shelved
+ * identity brings it back. A pairing frame's identity also outranks a control message's on the shelf: control has the
+ * ARQ's fresh airings, and the CONFIRM is what a join loses. The shelf also takes an EXPECTED identity (ctlb_rx_expect: the
+ * joiner waiting for its CONFIRM knows the sender, the kind and the length), so rows of an airing whose header was lost
+ * are placed by their CRC all the same — the joiner lost the header of 5 of 6 CONFIRM airings while the rows arrived. */
+typedef struct {
+    uint32_t src, dst, t0;               /* the identity's sender and addressee; its first header's time (ms) */
+    uint8_t  ns, k, active, group, resp, held, sap, len, par;   /* sap: the header's (the Response echoes it); len: delivered; par: it needed a parity row */
+    uint8_t  pos[CTLB_V2_MAXK];          /* the codeword position of each row held */
+    union {                              /* the rows held — and, once decoded, the message itself (len bytes) */
+        uint8_t row[CTLB_V2_MAXK][CTLB_BULK_UNIT];
+        uint8_t buf[CTLB_V2_MAXK * CTLB_BULK_UNIT];
+    };
+    uint16_t n_hdr, n_retry, n_row, n_bad, n_dup, n_stray, n_tail, n_done, n_rebuilt, n_fail, n_oldver, n_lost;
+    uint16_t n_late;                     /* rows of the message just delivered (its parity, its tail): not strays */
+    uint16_t n_shelf, n_swap, n_shelved; /* rows placed on the shelf; messages brought back from it; messages put on it */
+} ctlb_v2_rx;
+#define CTLB_V2_PART __builtin_offsetof(ctlb_v2_rx, n_hdr)   /* a message's part of a slot: what a swap moves */
+static ctlb_v2_rx g_ctlb_v2_shelf;       /* the second slot: only its message part is used */
+static void ctlb_v2_swap(ctlb_v2_rx *s)
+{
+    unsigned char *a = (unsigned char *)s, *b = (unsigned char *)&g_ctlb_v2_shelf, t; unsigned i;
+    for (i = 0; i < CTLB_V2_PART; i++) { t = a[i]; a[i] = b[i]; b[i] = t; }
+}
+static void ctlb_v2_shelve(ctlb_v2_rx *s)  /* the slot's message onto the shelf (the shelf's is dropped) */
+{
+    const unsigned char *a = (const unsigned char *)s; unsigned char *b = (unsigned char *)&g_ctlb_v2_shelf; unsigned i;
+    for (i = 0; i < CTLB_V2_PART; i++) b[i] = a[i];
+}
+/* the identity held by slot `h`, still young (CTLB_V2_HOLD_MS since its last header, row or expectation) */
+static int ctlb_v2_is(const ctlb_v2_rx *h, uint32_t src, uint8_t ns, unsigned k, uint32_t now_ms)
+{ return h->active && h->src == src && h->ns == ns && h->k == k && (uint32_t)(now_ms - h->t0) < CTLB_V2_HOLD_MS; }
+static int ctlb_v2_young(const ctlb_v2_rx *h, uint32_t now_ms) { return h->active && (uint32_t)(now_ms - h->t0) < CTLB_V2_HOLD_MS; }
+
+/* A header names an identity. The same one, still held and young — in the slot, or on the shelf, which then comes back
+ * — is a retry: its rows add to those held. Any other starts a new message; a part-built one in the slot goes onto the
+ * shelf (whatever the shelf held is counted `lost` if it had rows), or is itself counted `lost` when the shelf holds a
+ * young pairing frame and it is not one. Returns 2 a retry, 1 a new message, 0 not a v2 header (a v1 control header is
+ * counted `oldver`). */
+static int ctlb_v2_rx_header(ctlb_v2_rx *s, const uint8_t h[CTLB_HDR_LEN], uint32_t now_ms)
+{
+    uint32_t dst, src; unsigned k; uint8_t ns, grp, resp;
+    if (!ctlb_v2_hdr_parse(h, &dst, &src, &k, &ns, &grp, &resp)) {
+        if ((h[0] & 0x0Fu) == CTLB_DPF_CONFIRMED && (h[1] & 0xF0u) == CTLB_SAP_V1CTL) s->n_oldver++;
+        return 0;
+    }
+    s->n_hdr++;
+    /* a retry — of the message in the slot, or of the shelved one, which comes back — refreshes the identity's age: a
+     * pairing frame's re-airs come ~15-40 s apart for as long as the exchange runs */
+    if (ctlb_v2_is(s, src, ns, k, now_ms)) { s->t0 = now_ms; s->n_retry++; return 2; }
+#ifndef CTLB_FAULT_V2_NO_SHELF           /* R-C3: a shelved message is never brought back -> ctlbursthost t_v2_shelf FAILS */
+    if (ctlb_v2_is(&g_ctlb_v2_shelf, src, ns, k, now_ms)) {
+        ctlb_v2_swap(s); s->t0 = now_ms; s->n_retry++; s->n_swap++; return 2; }
+#endif
+#ifdef CTLB_FAULT_V2_KEEPS_ROWS          /* R-C3: a new message keeps the old one's rows -> ctlbursthost t_v2_stale FAILS */
+    if (s->active) { s->src = src; s->dst = dst; s->ns = ns; s->k = (uint8_t)k; s->group = grp; s->resp = resp; return 1; }
+#endif
+    /* a new message. A part-built one in the slot is shelved rather than lost — unless the shelf holds a young pairing
+     * frame and this one is not (the CONFIRM is what a join loses; a control message has the ARQ's fresh airings) */
+    if (s->active && s->held) {
+        const ctlb_v2_rx *sh = &g_ctlb_v2_shelf;
+#ifndef CTLB_FAULT_V2_NO_RANK            /* R-C3: a control message evicts a pairing frame from the shelf -> ctlbursthost t_v2_rank FAILS */
+        if (ctlb_v2_young(sh, now_ms) && (sh->ns & CTLB_NS_PAIR) && !(s->ns & CTLB_NS_PAIR)) s->n_lost++;
+        else
+#endif
+        {
+            if (ctlb_v2_young(sh, now_ms) && sh->held) s->n_lost++;
+            ctlb_v2_shelve(s); s->n_shelved++;
+        }
+    }
+    s->src = src; s->dst = dst; s->ns = ns; s->k = (uint8_t)k; s->group = grp; s->resp = resp;
+    s->sap = (uint8_t)(h[1] >> 4); s->len = 0u;
+    s->held = 0u; s->active = 1u; s->t0 = now_ms;
+    return 1;
+}
+/* A row's CRC against the identity slot `h` names (held or not): 1 when it is that message's row */
+static int ctlb_v2_row_ok(const ctlb_v2_rx *h, const uint8_t blk[CTLB_BLK_LEN], unsigned r)
+{
+    uint8_t pre[5];
+    return h->k && r < (unsigned)h->k + CTLB_V2_NSYM(h->k)
+        && ctlb_row_crc(pre, ctlb_v2_pre(pre, h->src, h->ns, h->k, r), blk + 2)
+           == (uint16_t)(((uint16_t)blk[2 + CTLB_BULK_UNIT] << 8) | blk[3 + CTLB_BULK_UNIT]);
+}
+/* keep row r (its CRC already checked against h's identity): 2 the k-th row, 1 kept, 0 a duplicate / one too many */
+static int ctlb_v2_keep(ctlb_v2_rx *h, ctlb_v2_rx *cnt, const uint8_t blk[CTLB_BLK_LEN], unsigned r)
+{
+    unsigned j;
+    for (j = 0; j < h->held; j++) if (h->pos[j] == r) { cnt->n_dup++; return 0; }
+    if (h->held >= h->k) return 0;
+    h->pos[h->held] = (uint8_t)r;
+    for (j = 0; j < CTLB_BULK_UNIT; j++) h->row[h->held][j] = blk[2 + j];
+    h->held++; cnt->n_row++;
+    return h->held == h->k ? 2 : 1;
+}
+/* One block: kept where its CRC checks — against the message in the slot, else the shelved (or expected) one, which
+ * comes back into the slot when its row completes it — and its position is new. Returns 1 when the slot now holds k
+ * rows (decode now). A damaged row, one of another message, a duplicate: counted, dropped. */
+static int ctlb_v2_rx_block(ctlb_v2_rx *s, const uint8_t blk[CTLB_BLK_LEN], uint32_t now_ms)
+{
+    const unsigned r = (blk[0] >> 1) & 0x7Fu;
+    ctlb_v2_rx *sh = &g_ctlb_v2_shelf;
+    if (r == CTLB_V2_TAIL_DBSN) { if (s->active) s->n_tail++; else s->n_late++; return 0; }
+    if (s->active && ctlb_v2_row_ok(s, blk, r)) { s->t0 = now_ms; return ctlb_v2_keep(s, s, blk, r) == 2; }
+#ifndef CTLB_FAULT_V2_NO_SHELF
+    if (ctlb_v2_young(sh, now_ms) && ctlb_v2_row_ok(sh, blk, r)) {
+        const int k = ctlb_v2_keep(sh, s, blk, r);
+        sh->t0 = now_ms;
+        if (k) s->n_shelf++;
+        if (k == 2) { ctlb_v2_swap(s); s->n_swap++; return 1; }   /* complete on the shelf: into the slot, delivered */
+        return 0;
+    }
+#endif
+    if (s->active) s->n_bad++;
+    else if (ctlb_v2_row_ok(s, blk, r)) s->n_late++;       /* the message just delivered: its parity rows */
+    else s->n_stray++;
+    return 0;
+}
+/* The joiner waiting for its CONFIRM knows the sender, the frame kind (its N(S)) and the length: the shelf takes that
+ * identity (or keeps it young), so rows of an airing whose header was lost are placed by their CRC. Not over a young
+ * pairing frame's rows held there. Called every service pass while it waits. */
+static void ctlb_rx_expect(ctlb_v2_rx *s, uint32_t src, uint8_t ns, unsigned k, uint32_t now_ms)
+{
+    ctlb_v2_rx *sh = &g_ctlb_v2_shelf;
+    if (k == 0u || k > CTLB_V2_MAXK) return;
+    if (ctlb_v2_is(s, src, ns, k, now_ms)) { s->t0 = now_ms; return; }
+    if (ctlb_v2_is(sh, src, ns, k, now_ms)) { sh->t0 = now_ms; return; }
+#ifndef CTLB_FAULT_V2_NO_RANK
+    if (ctlb_v2_young(sh, now_ms) && sh->held && (sh->ns & CTLB_NS_PAIR)) return;
+#endif
+    if (ctlb_v2_young(sh, now_ms) && sh->held) s->n_lost++;
+    sh->src = src; sh->dst = 0u; sh->ns = ns; sh->k = (uint8_t)k; sh->group = 1u; sh->resp = 0u;
+    sh->sap = (uint8_t)(((ns & CTLB_NS_PAIR) ? CTLB_SAP_V2P : CTLB_SAP_V2) >> 4);
+    sh->len = 0u; sh->par = 0u; sh->held = 0u; sh->active = 1u; sh->t0 = now_ms;
+}
+/* A new pairing session: no part-built pairing frame of the last one (the slot's or the shelf's) may take its rows. */
+static void ctlb_rx_drop_pair(ctlb_v2_rx *s)
+{
+    if (s->active && (s->ns & CTLB_NS_PAIR)) { s->active = 0u; s->held = 0u; }
+    if (g_ctlb_v2_shelf.active && (g_ctlb_v2_shelf.ns & CTLB_NS_PAIR)) { g_ctlb_v2_shelf.active = 0u; g_ctlb_v2_shelf.held = 0u; }
+}
+static const uint8_t *ctlb_v2_row_at(void *ctx, unsigned pos)
+{
+    const ctlb_v2_rx *s = (const ctlb_v2_rx *)ctx; unsigned j;
+    for (j = 0; j < s->held; j++) if (s->pos[j] == pos) return s->row[j];
+    return 0;
+}
+/* The k rows held -> the message's k*8 bytes in out (>= CTLB_V2_MAXK * 8). The identity is spent: a retry of it (its
+ * sender missed the ACK) builds it again, and the replay window tells the duplicate. Returns the byte count, 0 when the
+ * decode failed (counted). `rebuilt` counts the messages that needed a parity row. */
+static unsigned ctlb_v2_rx_decode(ctlb_v2_rx *s, uint8_t *out)
+{
+    unsigned j, par = 0u;
+    s->active = 0u; s->len = 0u;
+    if (s->held < s->k || aesfh_rs_decode(s->k, CTLB_V2_NSYM(s->k), CTLB_BULK_UNIT, ctlb_v2_row_at, s, out,
+                                          CTLB_BULK_UNIT) != 0) { s->n_fail++; return 0u; }
+    for (j = 0; j < s->held; j++) if (s->pos[j] >= s->k) par = 1u;
+    s->n_done++; s->n_rebuilt = (uint16_t)(s->n_rebuilt + par); s->par = (uint8_t)par;
+    return (unsigned)s->k * CTLB_BULK_UNIT;
+}
+
+/* ── the transport's one receiver: the v2 slot. A message completes into its own row storage (`buf`, ctlb_rx_len
+ * bytes), which stays put until the pump is called again — the pump stops at a completed message (ctl_burst_rx.inc.c). */
+typedef ctlb_v2_rx ctlb_rx;
+_Static_assert(CTLB_V2_MAXK * CTLB_BULK_UNIT == CTLB_RX_BUF, "a delivered message is CTLB_RX_BUF bytes at most");
+static void ctlb_rx_init(ctlb_rx *r)
+{
+    unsigned char *p = (unsigned char *)r, *q = (unsigned char *)&g_ctlb_v2_shelf; unsigned i;
+    for (i = 0; i < sizeof *r; i++) p[i] = 0u;
+    for (i = 0; i < sizeof g_ctlb_v2_shelf; i++) q[i] = 0u;
+}
+static unsigned ctlb_rx_len(const ctlb_rx *r) { return r->len; }
+static uint8_t  ctlb_rx_rebuilt(const ctlb_rx *r) { return r->par; }   /* the message delivered needed a parity row */
+/* the k rows held -> the message, in place; 1 when it decoded (ctlb_rx_len bytes in r->buf) */
+static int ctlb_rx_complete(ctlb_rx *r)
+{
+    uint8_t tmp[CTLB_RX_BUF]; unsigned n = ctlb_v2_rx_decode(r, tmp), i;
+    if (!n) return 0;
+    for (i = 0; i < n; i++) r->buf[i] = tmp[i];
+    r->len = (uint8_t)n;
+    return 1;
+}

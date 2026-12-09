@@ -140,18 +140,21 @@ static int  bpw_send(uint8_t *msg, size_t mlen) { return bpw_send_to(msg, mlen, 
 _Static_assert(AESFH_REG_SER_LEN(NREG_PAGE_N) + AESFH_CTRL_HDR + AESFH_CTRL_TAG <= CTLB_MAX_MSG,
                "a registry page must fit one control message on the transport");
 static uint32_t g_bpw_reg_tx_fail;
-static int bpw_reg_send(void)
+/* Every page, to the group (to = 0) or to one radio under the ARQ (a joiner, #155). 1 = every page sent / queued. */
+static int bpw_reg_send_to(uint32_t to)
 {
     uint8_t pay[AESFH_REG_SER_LEN(NREG_PAGE_N)], msg[AESFH_CTRL_MAX];
     unsigned pg, n, sent = 0u;
     for (pg = 0u; (n = nreg_page(pay, sizeof pay, pg)) != 0u; pg++) {
         if (!ctlm_enc_ready()) { g_bpw_reg_tx_fail++; return 0; }   /* encrypted, like every CFG_*: a set clock */
         size_t mlen = aesfh_ctrl_build(msg, ckey(), AESFH_CT_CFG_REG, g_my_idx, ctl_next_seq(), pay, (uint8_t)n, 1);
-        if (!bpw_send(msg, mlen)) { g_bpw_reg_tx_fail++; return 0; }
-        g_nreg_pg_tx++; sent++;
+        if (!bpw_send_to(msg, mlen, to)) { g_bpw_reg_tx_fail++; return 0; }
+        if (to) g_nreg_pg_txj++; else g_nreg_pg_tx++;
+        sent++;
     }
     return sent != 0u;
 }
+static int bpw_reg_send(void) { return bpw_reg_send_to(0u); }
 
 /* ---- deserialise: the exact inverse of bp_serialise() -----------------------------------------
  * Note: validated, not trusted. These bytes came off the air. Even authenticated, they were produced by
@@ -774,11 +777,23 @@ static void bpw_service(uint32_t now_ms)
     nreg_service();                                      /* a merged registry is stored here, never mid-call */
     /* The registry after a join (and `plan net send`) — part of the user's invite, so above the Plan Advert gate; a group
      * send, after the joiner's linger, when both radios are back on the net's channel. Not a plan's business: a net
-     * with no hop plan sends it too. It waits for a handover or a grant in flight (they own the keyer's turn). */
+     * with no hop plan sends it too. It waits for a handover or a grant in flight (they own the keyer's turn).
+     * #155: a join's new member is also sent it individually, under the ARQ (ACKed, resent until it is): it is the one
+     * radio that must have it, so its delivery is confirmed rather than assumed from two unacknowledged group tries. Once
+     * its pages are queued, not again; a refusal (ARQ queue full, no clock) leaves it owed to the next try.
+     * (RETRACTED 2026-12-08: this said the group tries were lost to half duplex — the joiner keying its own first
+     * airings. That was inferred, never observed: the joiner that missed them was HOPPING — a join arms the net's plan
+     * — while the bench master's hopping had been cleared for the run. Held on the master's channel from its linger,
+     * the joiner merged the registry in 3 joins of 3, its own airings ending 0.3-0.4 s before the registry's began.
+     * One joiner moved there ~10 s before the registry aired, after 2 min hopping, also missed it: cause unobserved.) */
     if (nreg_bcast_due(now_ms) && g_bpw_ho != 1 && !g_bpw_pair_due && !g_bpw_grant_due) {
         if (!bpw_key_begin()) return;                 /* not now: still due */
         nreg_bcast_done(now_ms);
-        if (bpw_reg_send()) ui_notify(UI_INFO, "NET LIST SENT"); else ui_notify(UI_WARN, "NET LIST NOT SENT");
+        const int ok = bpw_reg_send();
+#ifndef BPW_FAULT_JOINER_GROUP_ONLY     /* R-C3: bpwrxhost t_reg_bcast FAILS */
+        if (g_nreg_bcast_to && bpw_reg_send_to(g_nreg_bcast_to)) g_nreg_bcast_to = 0u;
+#endif
+        if (ok) ui_notify(UI_INFO, "NET LIST SENT"); else ui_notify(UI_WARN, "NET LIST NOT SENT");
         bpw_key_end();
         return;
     }

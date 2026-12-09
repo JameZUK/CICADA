@@ -819,7 +819,11 @@ static void dmr_drv_arm(const engine_ctx *c, int front){
      * before the PM move, built into S_RAW(0x00,0x10,0x0c), stock's one-send-one-wait shape) stops the accumulating
      * baseband wedge an unguarded entry causes. */
     g_arm_ctx.enc = c->enc; g_arm_ctx.cc = c->cc; g_arm_ctx.khz = c->khz;
-    const int from_analog = (g_mode == MODE_ANALOG);   /* read BEFORE the setter below */
+    /* read BEFORE the setter below. The chip's state as well as the mode: a DMR boot arrives here with g_mode already
+     * DMR while the boot's analog channel entry still runs the receiver (sct_ana_rx_live, #159). from_fm = the
+     * operator's FM -> DMR switch alone: it, not the chip's state, is what `audio ste` counts as an FM return. */
+    const int from_fm = (g_mode == MODE_ANALOG);
+    const int from_analog = from_fm || sct_ana_rx_live();
     /* from FM on a chip that still holds the front: the tail + the FM-changed records, not the 2 s cold front */
     const int fm_return = front && from_analog && dmr_front_held();
     const uint32_t t_arm0 = g_boot_ms;
@@ -899,7 +903,7 @@ static void dmr_drv_arm(const engine_ctx *c, int front){
     g_sct_in_dmr = 1;                /* ...and it holds DMR config for THIS SCT lifetime (see below) */
     g_sct_in_dmr_gen = g_sct_gen;    /* bind it to this baseband lifetime: sct_in_dmr_valid() goes
                                       * false on the next reset, so the front-panel PTT re-enters */
-    if(from_analog){ if(fm_return) g_fmret_fast++; else g_fmret_full++; g_fmret_ms = g_boot_ms - t_arm0; }
+    if(from_fm){ if(fm_return) g_fmret_fast++; else g_fmret_full++; g_fmret_ms = g_boot_ms - t_arm0; }
     g_radio_arm_gen = g_sct_gen;     /* the arm belongs to this baseband lifetime. Stamped at the one place an
                                       * arm is established, so every caller (boot arm, console listen, PTT re-arm)
                                       * is covered without remembering to. */
@@ -4479,6 +4483,7 @@ ARM_TABLE(dmr_rx_leave_tbl,
 );
 static void dmr_drv_rx_leave(void){
     run_table(dmr_rx_leave_tbl);
+    g_sct_ana_rx = 0u;   /* the analog receiver (if it ran) is idled: a later arm in this lifetime need not idle it again */
     g_dmr_rxtrans = 0;   /* the receiver is left: no received call or data over is open any more (FM never ran the tick that closed it) */
     /* the leave table's last codec write MUTES HPL, so the audio-gate shadow must follow it
      * HERE, at the point the register actually changes. Stock's shadow cannot desync because

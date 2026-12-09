@@ -65,6 +65,29 @@ Args: who=rx|m<i> (the joiner: m2 the third member, m3 the fourth...; default m2
       wipe=1 (3 radios: wipe C first — a member rejoining under newid=, since its ID is frozen while it holds the key)
       chan=<n> (select the joiner's channel n before the join)
       cut=joiner|master|key (who=m<i>: reset that radio at its own PLAN step, or the joiner mid key blob; see POWER CUT)
+      via=tx|rx (#145: which net radio invites; default tx. via=rx needs rx to be the net's master — re-key with
+               `pairota init=rx` first — and a further member as the joiner (who=m<i>), never a refusal or a cut)
+      hackrf=1 (#145: the exchange ON AIR, an independent receiver: when the master's wizard has matched the REPLY — its
+               CONFIRM and plan now air, and re-air after each REPLY — the HackRF records the rendezvous channel the
+               joiner's `pair join` named for 150 s; pairota's airing list (UTC, length, dBFS: who keyed) and dsd-fme decode.
+               Not with cut=)
+      listen=1 (`dmr2 rx d<secs> data` on the joiner's console for the exchange — beacon + 45 s. Default 0 since
+               2026-12-08 (#155): the joiner receives on its background service, as from the front panel, and its wizard
+               is polled, so the finish is read as it happens. A console listen holds the joiner's console past the
+               registry's window: its post-join hold lands too late and the registry check is UNVERIFIED)
+      tape=1 (#145: the joiner's SCT wire, `sct tape rxbad`, frozen just after its first bad receive — an over of bursts
+             with no header, or a pairing frame damaged on the air — saved as joiner_tape.txt; decode: tape_decode.py)
+      hop=1 (#155: the FIELD case — at its DONE the master reloads its stored plan (`plan load stored`, as vbert's FH arm
+             and a boot do) and the joiner keeps hopping the plan the join armed, so BOTH hop the net's plan through
+             the registry's window; the joiner's registry must equal A's (a miss FAILS) — counted only when both read
+             one plan (size + digest) armed, A's reload within 15 s of its first DONE read, else UNVERIFIED. Both go back to the bench
+             channel before vbert. Default 0: the joiner is held on the bench channel with the master. Not with cut=
+             or refuse=)
+      probe=1|<cmd;cmd> (#145: the radios' RF state WHILE the joiner's wizard waits for the CONFIRM — read once it has sat
+             in CONFIRM 30 s, so it has keyed and its receive is the damaged one — and AFTER both wizards end; saved as
+             probe_<during|after>_<joiner|master>.txt, and every field that differs logged. 1 = `st` (RSSI, PLL, AT1846S
+             0x30/0x1F/0x3A/0x44, pins), `pa`, AT1846S 0x05/0x32/0x33/0x34/0x48/0x49. Read-only commands only; needs
+             listen=0, not with cut=)
 
 WHERE THE PLAN LANDS (#114, operator 2026-12-02 "Same freq + CC channel"): the net's plan is filed on the joiner's channel
 of the master's channel-in-use frequency + colour code (file_target, the firmware's chan_slot_for_net): its channel in use
@@ -104,12 +127,77 @@ ALL_MEMBERS = lambda args: _member_index(_joiner_tag(args)) is not None   # a me
 NET_HEAD = re.compile(r"net: members=(\d+) next=(\d+) kcv=0x([0-9A-Fa-f]+)( PEER-UNKNOWN)? invite: ([^\n]*)")
 NET_ROW  = re.compile(r"^\s*\[(\d+)\] (\d+)", re.M)
 NET_CNT  = re.compile(r"admits=(\d+) refused=(\d+)")
+NET_TOJ  = re.compile(r"to-joiner=(\d+)")
+PB_HEAD  = re.compile(r"pb roster (\d+)/")
+PB_ROW   = re.compile(r"\bidx (\d+)\s+(?:HERE|gone)\s+id (\d+|--)")
+# #155: the master sends its registry PAIR_LINGER_MS + PAIR_PARK_MARGIN_MS (25 s) after its finish, the joiner's copy
+# under the ARQ (5 tries x 7.5 s): the joiner holds it ~65 s after the finish at worst. Polled up to this long.
+JOINER_REG_WAIT_S = 90
+# #155: the post-join hold must land before the registry is due — 25 s after the master's finish (the joiner's linger ends
+# at 20 s, the master's first group try at 25). It runs at the first DONE read; this bounds that read's lag + the hold.
+HOLD_BY_S = 15
 NID_RE   = re.compile(r"NET: idx=(\d+) \((granted|the role)\) dmrid=(\d+)")
 MS_RE    = re.compile(r"\b(MASTER|slave) T(\d+)")
 VER_RE   = re.compile(r"plan v(\d+)\.(\d+)")
 DIG_RE   = re.compile(r"digest=([0-9A-Fa-f]{16})")
 OVER_RE  = re.compile(r"\bover=(\d+) lease-hi=(\d+)")
 INVITE   = re.compile(r"INVITE CODE:\s*(\d{6})")
+RENDEZ   = re.compile(r"rendezvous (\d{5,7}) kHz")
+
+
+def rendezvous_khz(text):
+    """Pure (--selftest): the pairing channel `pair join` names (`... rendezvous 440000 kHz Cc 1 Slot 1`) -> kHz, or None."""
+    m = RENDEZ.search(text or "")
+    return int(m.group(1)) if m else None
+
+
+def hrf_due(w):
+    """Pure (--selftest): start the join's HackRF capture now? The master's wizard has matched the joiner's REPLY (its
+    CONFIRM and the plan handover air from here, and re-air after every REPLY) — not before (a 150 s capture of OFFERs
+    would end before the first CONFIRM)."""
+    return bool(w) and (bool(w.get("matched")) or w.get("step") in ("CONFIRM", "PLAN"))
+
+
+# #145 probe=: the joiner's RF chip and pins WHILE its wizard waits for the CONFIRM (it has keyed: its receive is damaged
+# then — first burst clean, ~0.45 s lost, every block flagged; SCT tapes 2026-12-07) against AFTER both wizards ended (whole
+# again at the same master level). One state read each time, both radios, diffed. READ-ONLY commands only: `pa` alone
+# is the status read (`pa safe` acts), `rf r <reg>` reads one AT1846S register.
+PROBE_DEFAULT = "st;pa;rf r 05;rf r 32;rf r 33;rf r 34;rf r 48;rf r 49"
+PROBE_READONLY = ("st", "status", "pa", "ctl", "pair", "dmr2 stat")
+PROBE_RFREAD = re.compile(r"rf r [0-9a-fA-F]{1,2}")
+PROBE_WAIT_S = 30          # the joiner has sat in CONFIRM this long: it has aired at least one REPLY (~14 s each)
+PROBE_KV = re.compile(r"(0x[0-9A-Fa-f]{2}|reg [0-9A-Fa-f]{2}|[A-Za-z][\w-]*)\s?=\s?(-?(?:0x)?[0-9A-Fa-f]+)")
+PROBE_KEYED = re.compile(r"MODE: \S+\s+TX\b")
+
+
+def probe_cmds(spec):
+    """Pure (--selftest): probe= -> its commands ('1' = PROBE_DEFAULT; ';'-separated), [] when not asked, None when any is
+    not a read (the whole probe is refused, not trimmed)."""
+    if not spec:
+        return []
+    cmds = [c.strip() for c in (PROBE_DEFAULT if spec == "1" else spec).split(";") if c.strip()]
+    ok = all(c in PROBE_READONLY or PROBE_RFREAD.fullmatch(c) for c in cmds)
+    return cmds if cmds and ok else None
+
+
+def probe_kv(text):
+    """Pure (--selftest): every `name=value` a probe printed, per command section (`## cmd`), as {'cmd:name': value}."""
+    out, sec = {}, ""
+    for ln in (text or "").splitlines():
+        if ln.startswith("## "):
+            sec = ln[3:].strip(); continue
+        for k, v in PROBE_KV.findall(ln):
+            out.setdefault("%s:%s" % (sec, k), v)
+    return out
+
+
+def probe_diff(during, after):
+    """Pure (--selftest): the fields that differ between the two reads -> ['cmd:name during->after', ...] (a field only one
+    read has shows '-' for the other)."""
+    a, b = probe_kv(during), probe_kv(after)
+    return ["%s %s->%s" % (k, a.get(k, "-"), b.get(k, "-")) for k in sorted(set(a) | set(b)) if a.get(k) != b.get(k)]
+
+
 JOINIDX  = re.compile(r"join=1 idx=(\d+)")
 FILED_RE = re.compile(r"\bfiled-other=(\d+)")      # `plan` sync line: pairing plans filed on another channel (#114)
 # `plan`'s first line: what a channel hops — the version, its own record or the base copy, ranges, the hopset size. The
@@ -132,7 +220,8 @@ def parse_net(text):
     c = NET_CNT.search(body)
     return {"n": int(m.group(1)), "next": int(m.group(2)), "kcv": m.group(3).lower(), "peer_unknown": bool(m.group(4)),
             "ready": m.group(5).strip() == "ready", "why": m.group(5).strip(), "members": mem,
-            "admits": int(c.group(1)) if c else None, "refused": int(c.group(2)) if c else None}
+            "admits": int(c.group(1)) if c else None, "refused": int(c.group(2)) if c else None,
+            "to_joiner": int(NET_TOJ.search(body).group(1)) if NET_TOJ.search(body) else None}
 
 
 def parse_nid(text):
@@ -231,7 +320,9 @@ BLOB_RE = re.compile(r"pair pq: armed=1 blob=(\d+)/(\d+)")
 
 
 def blob_of(t):
-    """`pair`'s text -> (units parked, units in the blob), or None when no pairing session is armed."""
+    """`pair`'s text -> (units parked, the data units that complete it), or None when no pairing session is armed.
+    Since #160 the parked count includes the blob's 32 parity units: any 198 of its 230 complete it, so it may read
+    past the second number (complete); 0 < parked < needed is still "part-received" (key_cut_due)."""
     m = BLOB_RE.search(t or "")
     return (int(m.group(1)), int(m.group(2))) if m else None
 
@@ -412,7 +503,12 @@ def verdict(a0, a1, j1, net0, net1, jid):
     if not net1 or net1["members"].get(want) != jid or net1["next"] != (want or 0) + 1:
         out.append("A's registry after the join is %s; want %s at index %s and next %s"
                    % (net1 and (net1["members"], net1["next"]), jid, want, (want or 0) + 1))
-    if a1.get("digest") and j1.get("digest") != a1.get("digest"):
+    # A digest that did not read is UNVERIFIED — said as such, and still a failure, never a pass (R-C5): 2026-12-08 a reply
+    # lost to a USB drop (#127) was reported as "the joiner's hop plan is not A's", while the joiner held A's plan.
+    if a1.get("digest") is None or j1.get("digest") is None:
+        out.append("a hop-plan digest did not read (A %s, joiner %s): the plans are UNVERIFIED, not compared"
+                   % (a1.get("digest"), j1.get("digest")))
+    elif j1.get("digest") != a1.get("digest"):
         out.append("the joiner's hop plan is not A's (digest %s vs %s)" % (j1.get("digest"), a1.get("digest")))
     return out
 
@@ -423,13 +519,26 @@ def _state(sid):
     import _common as C
     import pairota as PO
     cs = B.mon(sid, "cfg show", read_secs=8) or ""
-    pl = B.mon(sid, "plan", read_secs=10) or ""
+    pl = _plan_text(sid)
     st = B.mon(sid, "dmr2 role", read_secs=10) or ""    # the v3 over counter and lease are printed by `dmr2 role`
     ms, ver, dig, ov = MS_RE.search(pl), VER_RE.search(pl), DIG_RE.search(pl), OVER_RE.search(st)
     return {"kcv": C.seed_id(cs), "nid": parse_nid(cs), "role": PO._role(sid),
             "master": bool(ms and ms.group(1) == "MASTER"), "term": int(ms.group(2)) if ms else None,
             "ver": (int(ver.group(1)), int(ver.group(2))) if ver else None, "digest": dig.group(1).lower() if dig else None,
             "over": int(ov.group(1)) if ov else None}
+
+
+def _plan_text(sid, tries=3):
+    """`plan`'s reply, read again when it came back without its digest line — a reply lost to a USB drop (#127: the
+    command was written, the port went, nothing came back) or cut short — up to `tries`. A digest still unread after
+    that stays None, which the verdict reports as UNVERIFIED."""
+    pl = ""
+    for i in range(tries):
+        pl = B.mon(sid, "plan", read_secs=10) or ""
+        if DIG_RE.search(pl):
+            break
+        time.sleep(3.0)
+    return pl
 
 
 def _plan_read(sid, tries=3):
@@ -448,6 +557,153 @@ def _plan_read(sid, tries=3):
 
 def _net(sid):
     return parse_net(B.mon(sid, "plan net", read_secs=10) or "")
+
+
+def parse_pb(text):
+    """Pure (--selftest): a `pb` reply -> {idx: DMR ID or None}, or None when the roster did not read."""
+    if not PB_HEAD.search(text or ""):
+        return None
+    return {int(i): (None if d == "--" else int(d)) for i, d in PB_ROW.findall(text)}
+
+
+def roster_verdict(pb0, pb1, when="after the join"):
+    """Pure (--selftest): A's roster before and after the join (#156) -> [failures]. A join is a new net for the joiner
+    only: every member A knew by DMR ID before, it still knows after. An unread roster is UNVERIFIED — a failure.
+    when = which read pb1 is. The one that tells a kept roster from a cleared one is "at A's DONE" (_at_done): a cleared
+    roster refills from the other members' next airings (their time sync), so minutes later both read the same — HW
+    2026-12-08 on a build that clears it, the late read passed."""
+    if pb0 is None or pb1 is None:
+        return ["A's roster did not read (before %s, %s %s): its roster across the join is UNVERIFIED"
+                % (pb0 is not None, when, pb1 is not None)]
+    if not any(d is not None for d in pb0.values()):     # R-C5: nothing to lose -> "kept" is vacuous, never a pass
+        return ["A knew no member by DMR ID before the join (%s): whether a join keeps its roster is UNVERIFIED" % pb0]
+    lost = sorted(i for i, d in pb0.items() if d is not None and pb1.get(i) != d)
+    if lost:
+        return ["A lost %d member(s) of its roster %s (idx %s; %d before, %d %s) — the join cleared the master's roster "
+                "(#156)" % (len(lost), when, lost, len(pb0), len(pb1), when)]
+    return []
+
+
+def post_join_held(ok, secs):
+    """Pure (--selftest): the joiner counts as held on the bench channel for the registry (#155) only when the hold
+    worked AND landed within HOLD_BY_S of the first DONE read — a hold run after a console listen ended (minutes after
+    the finish, HW 2026-12-08: 125 s) leaves the whole registry window to the joiner's hopping."""
+    return bool(ok) and secs is not None and 0 <= secs <= HOLD_BY_S
+
+
+FH_RE = re.compile(r"hop\s+(RANGE|LIST)\s+N=(\d+)[^\n]*?\bfh=(on|off)")
+
+
+def fh_state(text, plan_text=""):
+    """Pure (--selftest): a `hop` reply and a `plan` reply -> (mode, N, FH on, plan digest) — ("RANGE", 3520, True,
+    "00112233aabbccdd") for the bench's stored plan — or None when `hop` did not read; the digest None when `plan` did
+    not (both_hopping never counts that)."""
+    m = FH_RE.search(text or "")
+    d = DIG_RE.search(plan_text or "")
+    return (m.group(1), int(m.group(2)), m.group(3) == "on", d.group(1).lower() if d else None) if m else None
+
+
+def _fh_read(sid):
+    """hop=1 (#155): a radio's FH state and plan digest, read now -> fh_state."""
+    return fh_state(B.mon(sid, "hop", read_secs=10) or "", _plan_text(sid))
+
+
+def both_hopping(afh, jfh, a_secs):
+    """Pure (--selftest): hop=1 (#155) measures the field case only when BOTH radios read the same plan armed (FH on,
+    N > 0, one mode and size, one digest — a stored plan of the same size that is not the one the join handed over
+    would hop apart) and the master's reload landed within HOLD_BY_S of its first DONE read — before its registry is
+    due (25 s after its finish). Anything else (a read that failed, one radio fixed, two plans, a late reload) leaves
+    the registry check UNVERIFIED, never a pass."""
+    return (bool(afh and jfh) and afh[2] and jfh[2] and afh[1] > 0 and afh[3] is not None and afh[:2] == jfh[:2]
+            and afh[3] == jfh[3] and a_secs is not None and 0 <= a_secs <= HOLD_BY_S)
+
+
+RXLOG_HEAD = re.compile(r"rx log: (\d+) entries, (recording|held)")
+RXLOG_MSG = re.compile(r"MSG type=([0-9a-fA-F]+) len=(\d+) src=([0-9a-fA-F]+) rows=(\d+) par=(\d+) -> (\S+)")
+
+
+def parse_rxlog(text):
+    """Pure (--selftest): a `ctl rxlog` reply -> {"n", "state", "over", "lost", "tx", "msgs": [(type, verdict)]}, or None
+    when it did not read. type is the control type (0x13 = the registry, CFG_REG); verdict pair|ok|refused|-."""
+    m = RXLOG_HEAD.search(text or "")
+    if not m:
+        return None
+    body = text[m.end():]
+    return {"n": int(m.group(1)), "state": m.group(2),
+            "over": len(re.findall(r" OVER ", body)), "lost": len(re.findall(r" LOST ", body)),
+            "tx": len(re.findall(r" TX ", body)),
+            "msgs": [(int(t, 16), v) for t, _, _, _, _, v in RXLOG_MSG.findall(body)]}
+
+
+def joiner_reg_verdict(net1, jnet, held=True, hop=False):
+    """Pure (--selftest): A's registry after the join vs the joiner's (#155) -> [failures]. The joiner holds every member
+    A holds, at the same indices, and A's next. A registry that did not read is UNVERIFIED — a failure, never a pass.
+    held = the joiner was held on the bench channel after the join (_hold_fixed); False = it may be hopping against a
+    master fixed on it, so a miss would measure the bench, not the delivery: UNVERIFIED too. hop=True (the field arm):
+    held = both radios read hopping one plan in time (both_hopping)."""
+    if not held and hop:
+        return ["hop=1: the master and the joiner did not both read hopping one plan in time after the join (the "
+                "post-join FH lines): the joiner's registry is UNVERIFIED"]
+    if not held:
+        return ["the joiner's hopping did not clear after the join (it hops the net's plan, the master is fixed on the "
+                "bench channel): the joiner's registry is UNVERIFIED"]
+    if not net1 or not jnet:
+        return ["a registry did not read (A %s, joiner %s): the joiner's registry is UNVERIFIED"
+                % (net1 and net1["members"], jnet and jnet["members"])]
+    if jnet["members"] != net1["members"] or jnet["next"] != net1["next"]:
+        return ["the joiner's registry is %s next %s; A's is %s next %s — the net's member list did not reach the joiner"
+                % (jnet["members"], jnet["next"], net1["members"], net1["next"])]
+    return []
+
+
+def _joiner_reg(ctx, J, net1, wait_s=JOINER_REG_WAIT_S):
+    """The joiner's `plan net`, read until it matches A's registry or wait_s has passed (the registry reaches it 25-65 s
+    after the finish, #155). -> the last parse (None when it never read)."""
+    t_end = time.time() + wait_s
+    while True:
+        jnet = _net(J)
+        if not joiner_reg_verdict(net1, jnet) or time.time() >= t_end:
+            return jnet
+        time.sleep(8.0)
+
+
+def _reg_window(ctx, A, J, post):
+    """#155: what the registry's window left, read directly: the joiner's receive log since its finish (restarted by
+    _at_done; saved as joiner_rxlog.txt) — every over and message it received, with the verdict, CFG_REG = type 0x13 —
+    and the master's ARQ across the same window (its `ctl` at its DONE -> now): the registry's copy to the joiner is
+    sent=+1, and acked=+1 or failed=+1."""
+    import ctlrx as CX
+    rl = B.mon(J, "ctl rxlog", read_secs=15, idle_gap=4.0) or ""
+    open(ctx.artifact("joiner_rxlog.txt"), "w").write(rl)
+    r = parse_rxlog(rl)
+    if r is None:
+        ctx.log("  joiner rx log: DID NOT READ (%s)" % " ".join(rl.split())[:80])
+    else:
+        ctx.log("  joiner rx log since its finish (%s): %d entries — overs %d, lost %d, own TX %d, messages %s; "
+                "registry (0x13) %s" % (r["state"], r["n"], r["over"], r["lost"], r["tx"],
+                                        " ".join("%02x:%s" % m for m in r["msgs"]) or "none",
+                                        [v for t, v in r["msgs"] if t == 0x13] or "NEVER RECEIVED"))
+    q0, q1 = CX._arq(post.get("actl") or ""), CX._arq(B.mon(A, "ctl", read_secs=10) or "")
+    if q0 and q1:
+        ctx.log("  A's ARQ across the registry window: %s  pending=%d"
+                % (" ".join("%s=%+d" % (k, q1[k] - q0[k]) for k in ("sent", "acked", "resends", "failed")), q1["pending"]))
+    else:
+        ctx.log("  A's ARQ across the registry window: no arq: line read (at DONE %s, now %s)"
+                % ("ok" if q0 else "UNREAD", "ok" if q1 else "UNREAD"))
+
+
+def _hold_fixed(ctx, J):
+    """#155 (HW 2026-12-08): hold the joiner on the bench channel after a join. -> True when it is.
+    The join re-arms the JOINER's hopping and no one else's: the net's plan is filed on its channel in use, and a filed
+    plan is the hopset (bandplan_wire.inc.c, g_hop_mode = 1), while the preflight's `hop clear` left Freq Hop on. So
+    from the end of its linger it hops the plan's channels against a master the preflight holds on BENCH_KHZ, and hears
+    none of the master's traffic: run 20261208T024651Z, its last delivered message was the handover's own chunk for
+    7 minutes, while the master's group tries and ARQ copy of the registry (to-joiner=1, failed=1) went out on 440000.
+    In the field both radios hop the plan; here the run keeps the bench state the preflight promised, with the
+    preflight's own guard (benchctl.fh_clear_home), before the registry is due (25 s after the finish). Its log line
+    says whether the join had re-armed it ("FH: ARMED ... CLEARING"). The registry's delivery while BOTH hop — the
+    field — is the hop=1 arm (_at_done)."""
+    return B.fh_clear_home(B.RadioMon(J), ctx.log, "post-join joiner", J)
 
 
 def _dmrid(sid):
@@ -469,9 +725,15 @@ def run(ctx, args):
     cut = args.get("cut")
     if cut is not None and (cut not in CUTS or mi is None or refuse):
         ctx.log("  ⛔ cut=%s — %s, a further member (who=m<i>), not with refuse=" % (cut, "|".join(CUTS))); return 1
+    if args.get("hop") == "1" and (cut or refuse):
+        ctx.log("  ⛔ hop=1 with %s — the field arm needs a join that finishes" % ("cut=%s" % cut if cut else "refuse=%s" % refuse))
+        return 1
     # a refusal changes nothing on B (wrongcode, dupid) — only clash wipes it, so only clash needs B put back
     restore = args.get("restore", "1") != "0" and who == "rx" and refuse in (None, "clash")
-    A = B.TX_ID
+    via = args.get("via", "tx")
+    if via not in ("tx", "rx") or (via == "rx" and (mi is None or refuse or cut)):
+        ctx.log("  ⛔ via=%s — tx or rx; via=rx only with a further member joining (who=m<i>), no refuse= or cut=" % via); return 1
+    A = B.RX_ID if via == "rx" else B.TX_ID
     J = B.RX_ID if who == "rx" else C.member(mi)
     # protocol v4 (#129): ~50 s per beacon iteration (a ~13 s OFFER with the ML-KEM key + a listen that holds two
     # REPLY airings with the ciphertext) inside a 300 s window — pairota gives the reasons
@@ -483,6 +745,7 @@ def run(ctx, args):
     # ── the precondition, read-only ────────────────────────────────────────────────────────────────────────────────
     a0 = _state(A); net0 = _net(A)
     a0["net"] = net0
+    a0["pb"] = parse_pb(B.mon(A, "pb", read_secs=10) or "")     # #156: A's roster before the join
     j0 = _state(J); j0["site_id"] = BL.member_dmr_id(J)
     if who != "rx" and args.get("newid"):
         j0["join_id"] = int(args["newid"])     # C joins under a NEW DMR ID (its old one is burned under this key)
@@ -557,10 +820,28 @@ def _join(ctx, args, A, J, jid, a0, net0, beacon, finish, rxsecs, wipe, cut=None
     jpre = _state(J) if cut else None      # what a cut joiner must be left holding when it is OUT
     if cut:
         ctx.log("  joiner before the exchange: key %s identity %s" % (jpre["kcv"], jpre["nid"]))
-    ex = _exchange(ctx, A, J, lambda code: code, beacon, finish, rxsecs, cut=cut)
+    taped = args.get("tape") == "1"
+    if taped:                                  # #145: arm before the joiner joins, so the whole exchange is on the ring
+        t = B.mon(J, "sct tape rxbad", read_secs=6) or ""
+        ctx.log("  joiner `sct tape rxbad`: %s" % ("ARMED" if "ARMED-ON-BAD-RECEIVE" in t else "⛔ not armed: " + " ".join(t.split())[:80]))
+    if args.get("hackrf") == "1" and cut:
+        ctx.log("  ⛔ hackrf=1 with cut=%s — the capture is timed from the master's match, a cut run is timed from the PLAN step" % cut)
+        return 1
+    listen = args.get("listen", "0") == "1"
+    hop = args.get("hop", "0") == "1"           # #155: the field arm (run() refuses it with cut= or refuse=)
+    probe = probe_cmds(args.get("probe"))
+    if probe is None or (probe and (listen or cut)):
+        ctx.log("  ⛔ probe=%s — read-only commands only (%s, or rf r <reg>; '1' = %s), with listen=0 (a console listen holds the"
+                " joiner's console) and no cut=" % (args.get("probe"), ", ".join(PROBE_READONLY), PROBE_DEFAULT))
+        return 1
+    ex = _exchange(ctx, A, J, lambda code: code, beacon, finish, rxsecs, cut=cut, listen=listen,
+                   hrf=args.get("hackrf") == "1", probe=probe, hop=hop)
+    if taped:                                  # saved whatever the outcome: the failed join is the one it is for
+        import _common as C
+        C.save_rx_tape(ctx, "joiner_tape.txt", "joiner (sct tape rxbad)", sid=J)
     if ex is None:
         return 1
-    wa, wj, at = ex
+    wa, wj, at, post = ex
     if cut:
         return _cut_check(ctx, cut, A, J, jid, a0, net0, jpre, wa, wj, at)
     if not (wa and wa["step"] == "DONE" and wj and wj["step"] == "DONE"):
@@ -589,11 +870,27 @@ def _join(ctx, args, A, J, jid, a0, net0, beacon, finish, rxsecs, wipe, cut=None
     if f0 is None or f1 is None or f1 - f0 != want_f:
         fails.append("the joiner's filed-other moved %s -> %s; want +%d (a firmware without #114?)" % (f0, f1, want_f))
     fails += verdict(a0, a1, j1, net0, net1, jid)
+    jnet = _joiner_reg(ctx, J, net1)
+    a_toj = _net(A)
+    ctx.log("  joiner registry: %s next %s (A's %s next %s); A's pages to a joiner %s -> %s"
+            % (jnet and jnet["members"], jnet and jnet["next"], net1 and net1["members"], net1 and net1["next"],
+               net0 and net0.get("to_joiner"), a_toj and a_toj.get("to_joiner")))
+    fails += joiner_reg_verdict(net1, jnet, held=bool(post.get("held")), hop=hop)
+    _reg_window(ctx, A, J, post)
+    pb1 = parse_pb(B.mon(A, "pb", read_secs=10) or "")
+    ctx.log("  A's roster: %s before, %s at its DONE, %s after (idx -> DMR ID)" % (a0.get("pb"), post.get("a_pb"), pb1))
+    fails += roster_verdict(a0.get("pb"), post.get("a_pb"), when="at A's DONE")
+    fails += roster_verdict(a0.get("pb"), pb1)
+    if hop:                                    # the field arm ends: both back where the preflight put them, before vbert
+        for sid, tag in ((A, "post-join master"), (J, "post-join joiner")):
+            if not B.fh_clear_home(B.RadioMon(sid), ctx.log, tag, sid):
+                fails.append("hop=1: the %s did not come back to the bench channel" % tag.split()[-1])
     for f in fails:
         ctx.log("  ❌ %s" % f)
     if fails:
         return 1
-    ctx.log("  ✅ joined: member %d (DMR ID %d) holds A's key and plan; A changed nothing of its own" % (net0["next"], jid))
+    ctx.log("  ✅ joined: member %d (DMR ID %d) holds A's key, plan and member list; A changed nothing of its own"
+            % (net0["next"], jid))
     # ── voice, both ways, through the real recipe ───────────────────────────────────────────────────────────────────
     if args.get("vbert", "1") != "0":
         import vbert as VB
@@ -610,16 +907,109 @@ def _join(ctx, args, A, J, jid, a0, net0, beacon, finish, rxsecs, wipe, cut=None
     return 0
 
 
-def _exchange(ctx, A, J, typed, beacon, finish, rxsecs, cut=None):
+def _probe(ctx, sid, tag, cmds, phase):
+    """#145 probe=: run the read-only `cmds` on one radio, saved as probe_<phase>_<tag>.txt. A status read taken while the
+    radio is keyed (MODE ... TX) is TX state, not the receive being probed: it is taken again, up to 5 times, 3 s apart."""
+    out = []
+    for c in cmds:
+        t = ""
+        for _ in range(5):
+            try:
+                t = B.mon(sid, c, read_secs=6) or ""
+            except B.BenchError as e:
+                t = "(no answer: %s)" % e
+            if c in ("st", "status") and PROBE_KEYED.search(t):
+                time.sleep(3.0); continue
+            break
+        out.append("## %s\n%s" % (c, t.strip()))
+    txt = "\n".join(out) + "\n"
+    open(ctx.artifact("probe_%s_%s.txt" % (phase, tag)), "w").write(txt)
+    st = next((" ".join(s.split()[2:]) for s in out if s.split()[1:2] in (["st"], ["status"])), "")
+    ctx.log("  probe %s %s: %s" % (phase, tag, st[:250] or "(no status read)"))
+    return txt
+
+
+def _at_done(ctx, A, J, wa, wj, post, hop=False):
+    """#155/#156: the reads that must land AT the finish, from the wizards' poll — not after it (the registry is due 25 s
+    after the master's finish, the joiner's linger ends at 20 s, and the master's cleared roster refills from the other
+    members' next airings). Each runs once, at the first DONE read of its radio:
+    - the joiner: held on the bench channel (_hold_fixed), timed from the first DONE read of either wizard
+      (post["held"], post_join_held), then its receive log restarted — it holds 20 s after a pairing, so without this
+      it would not record the registry's window (`ctl rxlog`, read after the registry wait);
+    - the master: its roster (post["a_pb"]) — the read that tells a kept roster from a cleared one (#156) — and its
+      `ctl` (post["actl"]), the baseline its ARQ is differenced from across the registry's window.
+    hop=True (the field arm): the joiner is NOT held — its `hop` is read (post["jfh"]) and it keeps the plan the join
+    armed — and the master, at its first DONE read, reloads its stored plan (`plan load stored`, post["afh"]); post["held"]
+    is decided once both are read (both_hopping): None until then."""
+    now = time.time()
+    if (wa and wa["step"] == "DONE" or wj and wj["step"] == "DONE") and "t0" not in post:
+        post["t0"] = now
+    if wj and wj["step"] == "DONE" and "held" not in post:
+        if hop:                                # the field: it keeps hopping the plan the join armed
+            post["jfh"] = _fh_read(J)
+            post["held"] = None
+            what = "left HOPPING (hop=1): its FH reads %s" % (post["jfh"],)
+        else:
+            ok = _hold_fixed(ctx, J)
+            secs = time.time() - post["t0"]
+            post["held"] = post_join_held(ok, secs)
+            what = "%s %.0f s after the first DONE read (by %d s, or the registry window is the joiner's hopping)" % (
+                "HELD" if post["held"] else "NOT HELD IN TIME", secs, HOLD_BY_S)
+        rr = B.mon(J, "ctl rxlog reset", read_secs=6) or ""
+        ctx.log("  post-join: the joiner %s; its receive log %s"
+                % (what, "restarted" if "recording" in rr else "DID NOT RESTART (%s)" % " ".join(rr.split())[:60]))
+    if wa and wa["step"] == "DONE" and "a_pb" not in post:
+        post["a_pb"] = parse_pb(B.mon(A, "pb", read_secs=10) or "")
+        post["actl"] = B.mon(A, "ctl", read_secs=10) or ""
+        ctx.log("  post-join: A's roster at its DONE (%.0f s after the first DONE read): %s"
+                % (time.time() - post["t0"], post["a_pb"]))
+        if hop:                                # the field: the master back on the net's plan, as a boot leaves it
+            r = " ".join((B.mon(A, "plan load stored", read_secs=10) or "").split())
+            post["a_fh_secs"] = time.time() - now            # the reload itself, before the reads that verify it
+            post["afh"] = _fh_read(A)
+            ctx.log("  post-join: A `plan load stored` %.0f s after its first DONE read (%s): its FH reads %s"
+                    % (post["a_fh_secs"], r[:50] or "<no reply>", post["afh"]))
+    if hop and post.get("held") is None and "jfh" in post and "afh" in post:
+        post["held"] = both_hopping(post["afh"], post["jfh"], post["a_fh_secs"])
+        ctx.log("  post-join (hop=1): %s" % ("BOTH HOP one plan — the field case" if post["held"] else
+                                             "NOT both on one plan in time (master %s, joiner %s): the registry check "
+                                             "is UNVERIFIED" % (post["afh"], post["jfh"])))
+
+
+PWIRE_KEYS = ("rx", "refused", "badframe", "dup", "tx", "txfail")
+BULK_RE = re.compile(r"bulk rx: armed=\d+[^\n]*")
+
+
+def pwire_delta_line(after, before):
+    """Pure (--selftest): one radio's `pair wire` over this run, from two pairota.pwire_parse reads -> a log line.
+    The counters are since boot, so the line carries DELTAS (R-M1) and the policy's state as read at the end. A counter
+    that went DOWN means the radio restarted inside the run (cut=, or a crash): no delta exists, and the line says so
+    rather than print a negative count or a raw total. An unreadable read on either side is '?', never 0 (R-C5)."""
+    if not (isinstance(after, dict) and isinstance(before, dict)):
+        return "UNREADABLE (%s)" % ("before" if not isinstance(before, dict) else "after")
+    keys = [k for k in PWIRE_KEYS if k in after and k in before]
+    if any(after[k] < before[k] for k in keys):
+        return "RESTARTED in the run (counters went down: no delta) — at the end %s" % " ".join(
+            "%s=%s" % (k, after[k]) for k in keys)
+    d = " ".join("%s=%s" % (k, after[k] - before[k] if k in keys else "?") for k in PWIRE_KEYS)
+    st = " ".join("%s=%s" % (k, after.get(k, "?")) for k in ("phase", "last", "fail", "sasok"))
+    return "%s   state: %s" % (d, st)
+
+
+def _exchange(ctx, A, J, typed, beacon, finish, rxsecs, cut=None, listen=True, hrf=False, probe=None, hop=False):
     """One invitation, as the operators run it: A `pair invite` (a code), the joiner `pair join <typed(code)>` and listens,
     A `pair beacon`; then wait for BOTH wizards to end (DONE or FAIL; the joiner's console is inside its listen until it
-    ends). -> (A's wizard, the joiner's, the cut's record or None), or None when A gave no code (nothing was armed).
+    ends). -> (A's wizard, the joiner's, the cut's record or None, post: _at_done's reads — {} when cut), or None when
+    A gave no code (nothing was armed).
     cut=joiner|master|key: the joiner does NOT listen on its console (its background RX service receives, as on the front
     panel), its wizard is polled, and at its PLAN step the `cut` radio is reset; the reset radio's wizard then ends IDLE."""
     import _common as C
     import pairota as PO
     # the plan handover's evidence (#141): both radios' `ctl` before the invite, differenced after the wizards end
     actl0 = B.mon(A, "ctl", read_secs=10) or ""; jctl0 = B.mon(J, "ctl", read_secs=10) or ""
+    # ...and their `pair wire` counters, since boot: the end-of-run line is the DELTA (R-M1). A joiner whose tx= read 2
+    # at the end of a failed join had sent nothing in it — both were a previous join's.
+    pw0 = {A: PO.pwire_parse(B.mon(A, "pair", read_secs=6) or ""), J: PO.pwire_parse(B.mon(J, "pair", read_secs=6) or "")}
     t = B.mon(A, "pair invite", read_secs=10, idle_gap=4.0) or ""
     m = INVITE.search(t)
     if not m:
@@ -628,8 +1018,14 @@ def _exchange(ctx, A, J, typed, beacon, finish, rxsecs, cut=None):
     ctx.log("  A pair invite -> code %s; the joiner types %s" % (code, jcode))
     j = B.mon(J, "pair join %s" % jcode, read_secs=8) or ""
     ctx.log("  joiner pair join %s -> %s" % (jcode, " ".join(j.split())[:70]))
+    rvk = rendezvous_khz(j) if hrf else None
+    if hrf and not rvk:
+        ctx.log("  ⚠ hackrf=1: `pair join` named no rendezvous channel — no capture")
+    hcap, hdone = None, not rvk
     box = {}; th = None
-    if not cut:
+    if not listen:
+        ctx.log("  the joiner is NOT in a console listen (listen=0): its background service receives, its wizard is polled")
+    if not cut and listen:
         th = threading.Thread(target=lambda: box.update(rx=B.mon(J, "dmr2 rx d%d data" % rxsecs, read_secs=rxsecs + 20,
                                                                   idle_gap=8.0) or ""), daemon=True)
         th.start()
@@ -637,6 +1033,8 @@ def _exchange(ctx, A, J, typed, beacon, finish, rxsecs, cut=None):
     tb = B.mon(A, "pair beacon %d" % beacon, read_secs=15, idle_gap=4.0) or ""
     ctx.log("  A pair beacon %d s: %s" % (beacon, " ".join(tb.split())[:100]))
     t_end = time.time() + finish; wa = wj = None; at = None
+    pconf, pdur = None, {}                 # probe=: when the joiner first read CONFIRM; the during reads, per radio
+    post = {}                              # _at_done: the reads taken at the finish itself (#155/#156)
     # a wizard has ended: DONE or FAIL — or IDLE on the radio that was reset (its RAM, the wizard with it, went)
     ended = lambda w, reset: bool(w) and (w["step"] in ("DONE", "FAIL") or (reset and w["step"] == "IDLE"))
     while time.time() < t_end:
@@ -671,19 +1069,51 @@ def _exchange(ctx, A, J, typed, beacon, finish, rxsecs, cut=None):
             time.sleep(1.0)
             continue
         wa = PO._wiz(A)
+        if not hdone and hrf_due(wa):
+            hdone = True
+            ctx.log("  HackRF: the master's wizard reads %s matched=%s — recording %d kHz for 150 s" % (wa["step"], wa.get("matched"), rvk))
+            hcap = PO._hrf_begin(ctx, {"chan": str(rvk), "hsecs": "150"}, A, J)
         if th is None or not th.is_alive():
             wj = PO._wiz(J)
+        if probe and not pdur and wj and wj["step"] == "CONFIRM":
+            pconf = pconf or time.time()
+            if time.time() - pconf >= PROBE_WAIT_S:          # it has keyed at least once: the damaged receive
+                pdur = {"J": _probe(ctx, J, "joiner", probe, "during"), "A": _probe(ctx, A, "master", probe, "during")}
+        if not cut:
+            _at_done(ctx, A, J, wa, wj, post, hop=hop)
         if ended(wa, cut == "master" and at) and ended(wj, cut == "joiner" and at):
             break
-        time.sleep(5.0)
+        # from the PLAN on, the finish is near: read it within ~3 s, so _at_done lands inside the linger (#155)
+        near = any(w and w["step"] in ("PLAN", "DONE") for w in (wa, wj))
+        time.sleep(1.0 if near else 5.0)
+    if probe:
+        if not pdur:
+            ctx.log("  probe: no DURING read — the joiner never sat in CONFIRM for %d s" % PROBE_WAIT_S)
+        else:                                                # after: both wizards ended, the receive whole again
+            for key, sid, tag in (("J", J, "joiner"), ("A", A, "master")):
+                d = probe_diff(pdur[key], _probe(ctx, sid, tag, probe, "after"))
+                ctx.log("  probe %s during->after: %s" % (tag, "; ".join(d) if d else "NO field differs"))
     if th is not None:
         th.join(timeout=5)
     ctx.log("  wizards: A %s | joiner %s" % (wa, wj))
-    pa = B.mon(A, "pair", read_secs=6) or ""; pj = B.mon(J, "pair", read_secs=6) or ""
-    ctx.log("  A: %s" % " ".join(pa.split())[:300]); ctx.log("  joiner: %s" % " ".join(pj.split())[:300])
+    if hcap:
+        PO._hrf_end(ctx, hcap)
+    elif hrf and rvk:
+        ctx.log("  HackRF: never started — the master's wizard never matched the REPLY")
+    for tag, sid, name in (("A", A, "master"), ("joiner", J, "joiner")):
+        txt = B.mon(sid, "pair", read_secs=6) or ""
+        # `ctl bulk` (bare = show, read-only): the key blob's units — armed, parked, missing. A joiner that took an
+        # OFFER whose blob never completed (each repeat a PENDING dup=) and one that never took an OFFER both end
+        # found=0 NOPEER; this read tells them apart.
+        blk = B.mon(sid, "ctl bulk", read_secs=6) or ""
+        open(ctx.artifact("pair_%s.txt" % name), "w").write(txt + "\n" + blk)   # whole: the log lines are the summary
+        ctx.log("  %s pair wire THIS RUN: %s   (whole replies: pair_%s.txt)" % (tag, pwire_delta_line(PO.pwire_parse(txt),
+                                                                                                   pw0[sid]), name))
+        mb = BULK_RE.search(blk)
+        ctx.log("  %s %s" % (tag, mb.group(0)[:220] if mb else "bulk rx: UNREAD (no `bulk rx:` line)"))
     if not at:                                           # a reset radio's counters restarted: no delta to take
         _ho_evidence(ctx, A, J, actl0, jctl0)
-    return wa, wj, at
+    return wa, wj, at, post
 
 
 def _ho_evidence(ctx, A, J, actl0, jctl0):
@@ -883,12 +1313,229 @@ def _selftest():
           "★ R-C3: an index not granted (the role's) fails")
     check(verdict(a0, dict(a0), j1, net0, dict(net1, next=2), 77) != [], "★ R-C3: A's next not moved on fails")
     check(verdict(a0, dict(a0), dict(j1, digest="cd"), net0, net1, 77) != [], "★ R-C3: the joiner on another plan fails")
+    v = verdict(a0, dict(a0), dict(j1, digest=None), net0, net1, 77)
+    check(len(v) == 1 and "did not read" in v[0] and "UNVERIFIED" in v[0],
+          "★ R-C5: the joiner's digest unread fails as UNVERIFIED, not as another plan (%s)" % v)
+    v = verdict(a0, dict(a0, digest=None), j1, net0, net1, 77)
+    check(any("did not read" in f for f in v), "★ R-C5: A's own digest unread fails too — no comparison skipped (%s)" % v)
+    # _plan_text: a reply lost once is read again; one never answered stays without a digest
+    replies = ["", "plan v5.2 own\ndigest=00112233aabbccdd  (must MATCH)"]
+    _mon, _sleep = B.mon, time.sleep
+    try:
+        B.mon = lambda sid, cmd, read_secs=0, **k: replies.pop(0) if replies else ""
+        time.sleep = lambda s: None
+        check(DIG_RE.search(_plan_text("x")) is not None and not replies, "★ #127 a `plan` reply lost to a drop is read again")
+        check(DIG_RE.search(_plan_text("x")) is None, "a `plan` never answered stays unread (3 tries, then None)")
+        # ...and _state reads `plan` through it (the read the 2026-12-08 verdict lost)
+        q = {"plan": ["", "plan v5.2 own  slave T5\ndigest=00112233aabbccdd  (must MATCH)"]}
+        B.mon = lambda sid, cmd, read_secs=0, **k: q[cmd].pop(0) if q.get(cmd) else ""
+        check(_state("x")["digest"] == "00112233aabbccdd", "★ #127 _state re-reads a `plan` reply lost to a drop")
+    finally:
+        B.mon, time.sleep = _mon, _sleep
     # the precondition
     a = {"kcv": "kcv:11", "master": True, "net": {"ready": True, "why": "ready", "members": {0: 10, 1: 20}, "next": 2}}
     jb = {"kcv": "kcv:11", "nid": {"idx": 1, "dmrid": 20, "granted": False}}
     check(precondition("rx", a, jb, 1, "kcv:11") is None, "precondition: the bench pair on the bench seed may run")
     check(precondition("rx", a, jb, 1, "kcv:99") is not None, "★ precondition: restore=1 off the bench seed is refused")
     check(precondition("rx", a, jb, 0, "kcv:99") is None, "precondition: restore=0 off the bench seed may run")
+    # #155: the joiner's registry against A's
+    n1 = {"next": 4, "members": {0: 10, 1: 20, 2: 30, 3: 40}}
+    check(joiner_reg_verdict(n1, dict(n1)) == [], "#155 the joiner holding A's registry passes")
+    check(joiner_reg_verdict(n1, {"next": 4, "members": {3: 40}}) != [],
+          "★ #155 the joiner holding only itself fails (2026-12-08: members=1 while A had 4)")
+    check(joiner_reg_verdict(n1, {"next": 3, "members": dict(n1["members"])}) != [], "★ #155 another next fails")
+    v = joiner_reg_verdict(n1, None)
+    check(len(v) == 1 and "UNVERIFIED" in v[0], "★ R-C5: the joiner's registry unread fails as UNVERIFIED (%s)" % v)
+    check(joiner_reg_verdict(None, dict(n1)) != [], "★ R-C5: A's registry unread fails too")
+    v = joiner_reg_verdict(n1, dict(n1), held=False)
+    check(len(v) == 1 and "UNVERIFIED" in v[0] and "hopping" in v[0],
+          "★ #155 a joiner not held on the bench channel is UNVERIFIED even when its registry matches (%s)" % v)
+    check(joiner_reg_verdict(n1, {"next": 4, "members": {3: 40}}, held=False) != [],
+          "★ #155 ...and when it does not (never scored as the delivery's miss)")
+    check(joiner_reg_verdict(n1, dict(n1), held=True) == [], "#155 held and matching passes")
+    pn = parse_net("net: members=4 next=4 kcv=0xf1ef03be invite: ready\n[0] 10 R-x\n[1] 20\n[2] 30\n[3] 40 (this radio)\n"
+                   "admits=1 refused=0 saves=1\n  pages tx=5/rx=0 bad=0 to-joiner=1 merged=0 full=0 conflicts=0\n")
+    check(pn and pn["to_joiner"] == 1 and pn["members"] == n1["members"], "#155 parse_net reads to-joiner= (%s)" % pn)
+    # #156: A's roster across a join
+    pbt = ("pb roster 3/32  present=2  heard=41  learned=3\n  adverts tx=2 rx=1 bad=0 full=0 join-early=0\n"
+           "  idx 0  HERE  id 2310505  rssi +12dB  R-AAAA  [air]  heard 0h ago (expected)\n"
+           "  idx 4  gone  id --  rssi +0dB  idx 4\n  idx 13  HERE  id 16757381  rssi -3dB  R-BBBB  [stored]\n")
+    pbp = parse_pb(pbt)
+    check(pbp == {0: 2310505, 4: None, 13: 16757381}, "#156 parse_pb reads every row (%s)" % pbp)
+    check(parse_pb("pb roster 0/32  present=0\n  (empty — nothing authenticated has been heard yet)\n") == {},
+          "#156 an empty roster is {} (read), not None")
+    check(parse_pb("") is None and parse_pb("ERR") is None, "★ R-C5 #156 no reply is None (unread), never an empty roster")
+    check(roster_verdict(pbp, {**pbp, 18: 2310599}) == [], "#156 a roster that grew passes")
+    v = roster_verdict(pbp, {})
+    check(len(v) == 1 and "#156" in v[0] and "[0, 13]" in v[0],
+          "★ #156 a cleared roster fails, naming the lost members (2026-12-08: every join cleared the master's) (%s)" % v)
+    check(roster_verdict(pbp, {0: 2310505, 4: None}) != [], "★ #156 one lost member fails")
+    check(roster_verdict(pbp, {0: 2310505, 13: 16757381}) == [], "#156 an unnamed row (id --) is not required after")
+    check(roster_verdict(None, pbp) != [] and "UNVERIFIED" in roster_verdict(pbp, None)[0],
+          "★ R-C5 #156 an unread roster fails as UNVERIFIED")
+    v = roster_verdict({}, {5: 2310505})
+    check(len(v) == 1 and "UNVERIFIED" in v[0], "★ R-C5 #156 a roster empty before the join is UNVERIFIED, not kept (%s)" % v)
+    check(roster_verdict({4: None}, {}) != [], "★ R-C5 #156 ...and one holding only unnamed rows")
+    v = roster_verdict(pbp, {}, when="at A's DONE")
+    check(len(v) == 1 and "at A's DONE" in v[0], "#156 the verdict names the read it judged (%s)" % v)
+    v = roster_verdict(pbp, None, when="at A's DONE")
+    check(len(v) == 1 and "UNVERIFIED" in v[0] and "at A's DONE" in v[0], "★ R-C5 #156 the at-DONE read unread fails (%s)" % v)
+    # #155: the post-join hold counts only when it landed before the registry was due
+    check(post_join_held(True, 6.0), "#155 a hold 6 s after the first DONE read counts")
+    check(post_join_held(True, float(HOLD_BY_S)), "#155 a hold at the bound counts")
+    check(not post_join_held(True, 125.0),
+          "★ #155 a hold 125 s after the finish (after a console listen, HW 2026-12-08) does NOT count")
+    check(not post_join_held(False, 6.0), "★ #155 a hold that failed does not count, however early")
+    check(not post_join_held(True, None), "★ R-C5 #155 a hold with no first-DONE time does not count")
+    rxl = ("ctl rxlog\r\nrx log: 5 entries, recording\r\n"
+           "  -61.12 OVER 1.98s lc=1 slot=4 hdr=1 blk=7 bulk=0 flag=0 drop=0 cc=0 cl=0\r\n"
+           "  -60.80 MSG type=13 len=40 src=3c rows=7 par=0 -> ok hdr+0.32s\r\n"
+           "  -33.00 TX 1.10s type=21 bursts=6/6 key=40ms unkey=16ms rearm=32ms\r\n"
+           "  -20.05 LOST got=3/8 src=3c seen=0013\r\n"
+           "  -12.00 MSG type=40 len=12 src=3c rows=4 par=0 -> refused hdr+0.10s\r\n")
+    r = parse_rxlog(rxl)
+    check(r == {"n": 5, "state": "recording", "over": 1, "lost": 1, "tx": 1, "msgs": [(0x13, "ok"), (0x40, "refused")]},
+          "#155 a receive log parses: overs, lost, own TX, each message's type and verdict (%s)" % r)
+    r = parse_rxlog("rx log: 0 entries, held (a pairing ended)\r\n")
+    check(r is not None and r["state"] == "held" and r["msgs"] == [], "#155 a held, empty log reads as held (%s)" % r)
+    check(parse_rxlog("") is None and parse_rxlog("ERR unknown") is None, "★ R-C5 #155 no rx log reply is None, never empty")
+    # _joiner_reg: polls until the joiner's registry matches; gives up at the wait
+    _net0, _sleep, _time = globals()["_net"], time.sleep, time.time
+    try:
+        seq = [{"next": 4, "members": {3: 40}}, {"next": 4, "members": {3: 40}}, dict(n1)]
+        globals()["_net"] = lambda sid: seq.pop(0) if seq else None
+        time.sleep = lambda s: None
+        got = _joiner_reg(None, "j", n1, wait_s=60)
+        check(got == n1 and not seq, "★ #155 _joiner_reg reads again until the registry arrives (%s)" % got)
+        clock = [0.0]
+        def _tick():
+            clock[0] += 10.0; return clock[0]
+        time.time = _tick
+        globals()["_net"] = lambda sid: {"next": 4, "members": {3: 40}}
+        got = _joiner_reg(None, "j", n1, wait_s=30)
+        check(got == {"next": 4, "members": {3: 40}}, "_joiner_reg gives up at the wait with the last read")
+    finally:
+        globals()["_net"], time.sleep, time.time = _net0, _sleep, _time
+    # _at_done (#155/#156): each read once, at its radio's FIRST DONE read; the hold timed from the first DONE of either
+    _mon0, _hold0, _time = B.mon, globals()["_hold_fixed"], time.time
+    try:
+        calls, clock = [], [100.0]
+        class _Ctx:
+            def log(self, m): pass
+        B.mon = lambda sid, cmd, **kw: calls.append((sid, cmd)) or {"pb": "pb roster 1/32\n  idx 1  HERE  id 20  rssi +3dB\n",
+                                                                     "ctl rxlog reset": "rx log: reset, recording\n"}.get(cmd, "")
+        globals()["_hold_fixed"] = lambda ctx, J: calls.append((J, "HOLD")) or True
+        time.time = lambda: clock[0]
+        post, D, P = {}, {"step": "DONE"}, {"step": "PLAN"}
+        _at_done(_Ctx(), "a", "j", P, P, post)
+        check(post == {} and calls == [], "_at_done: nothing before a DONE (%s)" % calls)
+        _at_done(_Ctx(), "a", "j", D, P, post)                 # A finishes first: its roster now, the clock starts
+        check(post.get("a_pb") == {1: 20} and post.get("t0") == 100.0 and "held" not in post,
+              "★ #156 A's roster is read at A's first DONE (%s)" % post)
+        clock[0] = 104.0
+        _at_done(_Ctx(), "a", "j", D, D, post)                 # the joiner 4 s later: held, its log restarted
+        check(post.get("held") is True and ("j", "HOLD") in calls and ("j", "ctl rxlog reset") in calls,
+              "★ #155 the joiner is held and its receive log restarted at its DONE, 4 s on (%s)" % post)
+        ncalls = len(calls); clock[0] = 140.0
+        _at_done(_Ctx(), "a", "j", D, D, post)
+        check(len(calls) == ncalls and post["t0"] == 100.0, "★ _at_done runs each read once, never again (%s)" % calls[ncalls:])
+        post, calls[:] = {}, []
+        _at_done(_Ctx(), "a", "j", D, None, post)               # a console listen: the joiner's wizard not read
+        clock[0] = 225.0
+        _at_done(_Ctx(), "a", "j", D, D, post)                 # ...until the listen ends, 125 s after A's finish
+        check(post.get("held") is False, "★ #155 a joiner first read DONE 125 s after the finish is NOT held (%s)" % post)
+    finally:
+        B.mon, globals()["_hold_fixed"], time.time = _mon0, _hold0, _time
+    # #155 hop=1 (the field arm): the `hop` parse, the both-hopping rule, and _at_done's reads
+    HOP_ON = ("hop\r\nhop RANGE N=3520 slot=0 ctr=0   [400000..479960 @40000Hz x2000] [136000..173975 @25000Hz x1520]  "
+              "bands=U+V  band-change=live  fh=on  edge-in=1647ms\r\n> ")
+    HOP_OFF = "hop\r\nhop LIST N=0 slot=0 ctr=0  ch:  band-change=live  fh=on\r\n> "
+    PLAN = "plan v106.0  ch 17 own  MASTER T106\r\ndigest=00112233AABBCCDD  (must MATCH)\r\n> "
+    DG = "00112233aabbccdd"
+    on = ("RANGE", 3520, True, DG)
+    check(fh_state(HOP_ON, PLAN) == on, "#155 hop=1: a hopping radio's `hop` + `plan` parse (%s)" % (fh_state(HOP_ON, PLAN),))
+    check(fh_state(HOP_OFF, PLAN) == ("LIST", 0, True, DG), "#155 hop=1: a cleared radio's `hop` parses as N=0")
+    check(fh_state("hop RANGE N=3520 slot=0 fh=off", PLAN) == ("RANGE", 3520, False, DG), "#155 hop=1: FH off parses as off")
+    check(fh_state(HOP_ON, "") == ("RANGE", 3520, True, None), "#155 hop=1: an unread `plan` leaves the digest None")
+    check(fh_state("", PLAN) is None and fh_state("ERR busy", PLAN) is None, "★ R-C5 #155 hop=1: no `hop` reply is None, never fixed")
+    check(both_hopping(on, on, 6.0), "#155 hop=1: both on one plan, the master's reload 6 s in, counts")
+    # the run's `pair wire` line: deltas over the run, the policy's own fail (not txfail), a restart said as one
+    import pairota as PO
+    # every look-alike key carries a DIFFERENT value from the one it shadows (R-M5's rule for probe values)
+    W = ("pair wire: rx=%d refused=7 badframe=0 tx=%d txfail=3 dup=%d ho-restart=0 oldver=0 parked=2 chan=440000 "
+         "take=off takes=2 back=2 to-fm=0 switch-fail=4 air=13891ms phase=IDLE last=ACCEPT fail=1 sasok=1 role=9\n")
+    b4, af = PO.pwire_parse(W % (15, 2, 5)), PO.pwire_parse(W % (17, 2, 7))
+    check(af and af.get("fail") == 1 and af.get("txfail") == 3 and af.get("dup") == 7 and af.get("phase") == "IDLE",
+          "★ R-C5 pwire_parse: fail= is the policy's own (1), not txfail=3 or switch-fail=4 printed before it; "
+          "dup= read (%s)" % (af,))
+    ln = pwire_delta_line(af, b4)
+    check(ln.startswith("rx=2 refused=0 badframe=0 dup=2 tx=0 txfail=0"),
+          "★ R-M1 pwire_delta_line: a joiner that heard 2 frames and sent nothing reads rx=2 tx=0, not its totals (%s)" % ln)
+    check("RESTARTED" in pwire_delta_line(PO.pwire_parse(W % (1, 0, 0)), b4),
+          "★ pwire_delta_line: counters that went down are a restart, never a negative delta")
+    check(pwire_delta_line(None, b4).startswith("UNREADABLE") and pwire_delta_line(af, None).startswith("UNREADABLE"),
+          "★ R-C5 pwire_delta_line: an unreadable read on either side is said, never zeros")
+    # `ctl bulk`'s status line, in the firmware's field order (ctlb_bulk_show), found inside a reply with its echo
+    BK = ("ctl bulk\r\nbulk rx: armed=2 hdr=3 hdrflag=0 hdrbad=0 parked=197 dup=489 crcbad=8 tail=0 moved=0 lone=0 "
+          "conflict=0 flag=0 span_ms=40812 missing [131]\r\n> ")
+    mb = BULK_RE.search(BK)
+    check(mb and mb.group(0).startswith("bulk rx: armed=2") and "parked=197" in mb.group(0) and "missing [131]" in mb.group(0)
+          and "\n" not in mb.group(0), "★ BULK_RE: the whole `bulk rx:` line, one line, missing units included (%r)" % (mb and mb.group(0)))
+    check(not BULK_RE.search("ctl bulk\r\nERR busy\r\n"), "★ R-C5 BULK_RE: no status line is no match (said as UNREAD)")
+    check(not both_hopping(("LIST", 0, True, DG), on, 6.0), "★ #155 hop=1: a master still fixed does NOT count")
+    check(not both_hopping(on, ("LIST", 0, True, DG), 6.0), "★ #155 hop=1: a fixed joiner does NOT count")
+    check(not both_hopping(on, ("RANGE", 1520, True, DG), 6.0), "★ #155 hop=1: two hopsets do NOT count")
+    check(not both_hopping(on, ("RANGE", 3520, True, "ffeeddccbbaa9988"), 6.0),
+          "★ #155 hop=1: two plans of one size (a stored plan that is not the one handed over) do NOT count")
+    check(not both_hopping(("RANGE", 3520, True, None), ("RANGE", 3520, True, None), 6.0),
+          "★ R-C5 #155 hop=1: digests unread on both radios do NOT count as equal")
+    check(not both_hopping(("RANGE", 3520, False, DG), on, 6.0), "★ #155 hop=1: FH off on the master does NOT count")
+    check(not both_hopping(on, on, 30.0), "★ #155 hop=1: a reload after the registry was due does NOT count")
+    check(not (both_hopping(None, on, 6.0) or both_hopping(on, None, 6.0) or both_hopping(on, on, None)),
+          "★ R-C5 #155 hop=1: an unread state never counts")
+    v = joiner_reg_verdict(n1, dict(n1), held=False, hop=True)
+    check(v != [] and "hop=1" in v[0] and "UNVERIFIED" in v[0], "★ #155 hop=1 not both hopping: UNVERIFIED, never a pass (%s)" % v)
+    check(joiner_reg_verdict(n1, dict(n1), held=True, hop=True) == [], "#155 hop=1 both hopping and matching passes")
+    check(joiner_reg_verdict(n1, {"next": 4, "members": {3: 40}}, held=True, hop=True) != [],
+          "★ #155 hop=1 both hopping and the joiner missing the registry FAILS")
+    _mon0, _hold0, _time = B.mon, globals()["_hold_fixed"], time.time
+    try:
+        calls, clock, amode = [], [100.0], {"hop": HOP_OFF, "load": "plan loaded from flash\r\n"}
+        def _m(sid, cmd, **kw):
+            calls.append((sid, cmd))
+            if cmd == "plan load stored":
+                clock[0] += 2.0
+                if "loaded" in amode["load"]:
+                    amode["hop"] = HOP_ON
+                return amode["load"]
+            if cmd == "hop":
+                return HOP_ON if sid == "j" else amode["hop"]
+            if cmd == "plan":
+                return PLAN
+            return {"pb": "pb roster 1/32\n  idx 1  HERE  id 20  rssi +3dB\n",
+                    "ctl rxlog reset": "rx log: reset, recording\n"}.get(cmd, "")
+        B.mon = _m
+        globals()["_hold_fixed"] = lambda ctx, J: calls.append((J, "HOLD")) or True
+        time.time = lambda: clock[0]
+        post, D, P = {}, {"step": "DONE"}, {"step": "PLAN"}
+        _at_done(_Ctx(), "a", "j", P, D, post, hop=True)             # the joiner finishes first, as on HW
+        check(("j", "HOLD") not in calls and ("j", "hop") in calls and post.get("jfh") == on
+              and post.get("held") is None and ("j", "ctl rxlog reset") in calls,
+              "★ #155 hop=1: the joiner is NOT held — its FH read, its log restarted, the verdict waits for A (%s)" % post)
+        clock[0] = 115.0
+        _at_done(_Ctx(), "a", "j", D, D, post, hop=True)             # the master 15 s later
+        check(("a", "plan load stored") in calls and post.get("afh") == on and post.get("held") is True,
+              "★ #155 hop=1: A reloads its stored plan at its DONE; both hop: the field case (%s)" % post)
+        check(("a", "plan load stored") in calls and calls.index(("a", "ctl")) < calls.index(("a", "plan load stored")),
+              "#155 hop=1: A's ARQ baseline is read before its reload (%s)" % calls)
+        ncalls = len(calls)
+        _at_done(_Ctx(), "a", "j", D, D, post, hop=True)
+        check(len(calls) == ncalls, "★ hop=1: _at_done runs each read once (%s)" % calls[ncalls:])
+        post, calls[:], amode["hop"], amode["load"] = {}, [], HOP_OFF, "no stored plan\r\n"
+        _at_done(_Ctx(), "a", "j", D, D, post, hop=True)             # A's reload left it fixed
+        check(post.get("held") is False, "★ #155 hop=1: a master whose reload left it fixed is NOT the field case (%s)" % post)
+    finally:
+        B.mon, globals()["_hold_fixed"], time.time = _mon0, _hold0, _time
     check(precondition("rx", dict(a, master=False), jb, 0, "") is not None, "★ precondition: a slave A is refused")
     check(precondition("rx", a, dict(jb, kcv="kcv:12"), 0, "") is not None, "★ precondition: B on another key is refused")
     check(precondition("rx", a, dict(jb, nid={"idx": 1, "dmrid": 21, "granted": False}), 0, "") is not None,
@@ -1063,6 +1710,33 @@ def _selftest():
     for what, fn in (("every radio, whatever its key", lambda k, w: list(k)),
                      ("the radios NOT holding the key", lambda k, w: [s for s, x in k.items() if x != w])):
         check(fn(km, "kcv:aa") != ["T", "R", "M"], "★ R-C3: the check refuses %s" % what)
+    pj = "pair join 123456 -> joining: rendezvous 440000 kHz Cc 1 Slot 1 (the inviter's beacon)"
+    check(rendezvous_khz(pj) == 440000, "rendezvous_khz reads the pairing channel from `pair join`")
+    check(rendezvous_khz("pair join 123456 -> REFUSED: no key") is None and rendezvous_khz(None) is None,
+          "rendezvous_khz: no rendezvous named, no channel")
+    check(int(re.search(r"(\d{5,7})", pj).group(1)) != 440000, "★ R-C3: the first number in the line (the code) is not the channel")
+    check(hrf_due({"step": "PLAN", "matched": 1}) and hrf_due({"step": "CONFIRM", "matched": 0})
+          and hrf_due({"step": "FAIL", "matched": 1}), "hrf_due: the master has matched the REPLY")
+    check(not hrf_due({"step": "LISTEN", "matched": 0}) and not hrf_due(None),
+          "hrf_due: not while it still offers, nor on an unread wizard")
+    check((lambda w: bool(w))({"step": "LISTEN", "matched": 0}), "★ R-C3: 'any wizard read' would start at the first OFFER")
+    # probe= (#145): reads only — `pa safe` acts and `rf w` writes, so either refuses the WHOLE probe; '1' is the default set
+    check(probe_cmds(None) == [] and probe_cmds("") == [], "probe_cmds: not asked -> []")
+    check(probe_cmds("1") == PROBE_DEFAULT.split(";") and probe_cmds("st; rf r 1f") == ["st", "rf r 1f"],
+          "probe_cmds: the default set and a custom read list")
+    for bad in ("pa safe", "st;rf w 30 40", "rf r 1f 2", "rf r 123", "st;", "dmr2 rx d5"):
+        check(probe_cmds(bad) is None or (bad == "st;" and probe_cmds(bad) == ["st"]),
+              "probe_cmds: %r is not a read list" % bad)
+    # the diff reads each field in its own command's section: 0x1F moved, RSSI moved, PLL did not; a field one read lacks
+    dur = ("## st\nMODE: DMR  RX  carrier=no\nSTATUS: AT1846S id=1846 PLL=1 RSSI=0x5a00(hi=90)\n  regs: 0x30=4026(mute=0)"
+           " 0x1F=9eb2 0x3A=40c4 0x44=06ff\n## rf r 05\nreg 05 = 8763\n")
+    aft = dur.replace("0x1F=9eb2", "0x1F=9af3").replace("RSSI=0x5a00", "RSSI=0x3000").replace("reg 05 = 8763\n", "")
+    d = probe_diff(dur, aft)
+    check("st:0x1F 9eb2->9af3" in d and "st:RSSI 0x5a00->0x3000" in d and "rf r 05:reg 05 8763->-" in d
+          and not any(x.startswith("st:PLL") or x.startswith("st:0x30") for x in d), "probe_diff: %s" % d)
+    check(probe_diff(dur, dur) == [], "probe_diff: one read against itself differs nowhere")
+    check(PROBE_KEYED.search("MODE: DMR  TX  carrier=no") and not PROBE_KEYED.search("MODE: DMR  RX  carrier=YES"),
+          "a keyed status read is recognised (and retried), a receiving one is not")
     print("joinota selftest: %s" % ("PASS" if ok else "FAIL"))
     return 0 if ok else 1
 

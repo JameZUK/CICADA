@@ -103,8 +103,16 @@ cannot be authenticated under a root that does not exist yet. The elements are p
 | ext | zeros, except in a CONFIRM: the last two bytes of a join's wrapped root and index, or a refusal's reason |
 | checksum | the first 4 bytes of SHA-256 over the frame |
 
-A frame is seven confirmed data blocks, as the 61-byte version-2 frame was: the two ext bytes cost no airtime. The
-layout is version 3's; only the version byte and what follows the frame in its over changed.
+The layout is version 3's; only the version byte and what follows the frame in its over changed.
+
+A frame travels as a transport-v2 message ([control-messages.md](control-messages.md#the-transport-dmr-packet-data)):
+eight rows of 8 bytes, each with its own CRC-16, and 3 parity rows, so an airing is 12 blocks and any 3 of them may be
+lost or damaged. Each frame kind (OFFER, REPLY, CONFIRM) keeps **one identity for the whole pairing session**: every
+re-air of a frame carries the next fresh rows of the same codeword, so the far radio adds each airing's rows to those it
+already holds and completes the frame from airings that each arrived short. A joiner waiting for its CONFIRM names it
+in advance (the master, the frame kind, its length), so the CONFIRM's rows are placed by their CRC even from an airing
+whose data header was lost; and a part-built frame waits on the receiver's shelf while the master's other messages
+arrive, instead of being dropped.
 
 The checksum is not security — anyone can compute it. It lets a frame damaged on the air be **discarded before it
 counts as a guess**, so interference cannot burn the attempt budget and lock the operator out. A received burst is
@@ -119,16 +127,22 @@ same over: `ek ‖ H(ek)[0..15]` after an OFFER, `ct ‖ H(ct)[0..15]` after a R
 - **Pieces that check themselves.** The blob goes as 198 units of 8 bytes, each in one confirmed rate-½ data block
   with a CRC-16/CCITT over the session byte, the segment, the unit's index and its 8 bytes. The session byte is the
   pairing's, mixed with the blob's kind (`^ 0xE0` for `ek`, `^ 0xC7` for `ct`), so a unit of the other blob or of
-  another pairing never fits. Units go in 4 segments of up to 63, each a DMR data message with its own header: 202
-  blocks, about 13 s of bursts. Measured on the bench, the baseband gives no per-block verdict and about 1 % of received
+  another pairing never fits. 32 repair units follow the 198 (below), checked the same way. Units go in 4 segments of
+  63, 63, 63 and 41, each a DMR data message with its own header: 234 blocks, about 15 s of bursts. Measured on the bench, the baseband gives no per-block verdict and about 1 % of received
   blocks arrive wrong, so the receiver places a block wherever its CRC checks and ignores the block numbers and headers
   a damaged block would make it trust.
+- **Any 198 of the 230.** The repair units are Reed–Solomon parity over GF(2⁸), one codeword per byte column of the
+  198 data units, so **any 198 units that arrive rebuild the blob**: one airing survives up to 32 lost or damaged units.
+  Without them a single unit lost on every airing stalled a join through four airings (197 of 198, 489 duplicates).
+  The sender computes them once per blob, so every airing carries the same units and they accumulate like the data
+  units. The rebuilt blob is judged by its trailer exactly as one that arrived whole; `pair` counts each rebuild
+  (`rebuilt=N/+u`). A radio without repair units treats them as damaged blocks and still completes from the data units.
 - **Kept across airings.** The receiver keeps every unit it has, and the exchange already repeats itself (the OFFER
   as a beacon, the REPLY on every repeated OFFER), so a weak link fills in the gaps on the next airing. The wizard shows
   the share received ("Receiving key 45%").
-- **A frame waits for its blob.** An OFFER or a REPLY is acted on only when its blob is whole. A whole blob whose
-  trailer does not match (a CRC-16 that passed a wrong unit) is cleared and collected again: interference never costs an
-  attempt. Measured: no wrong unit kept in 24 airings, at the pairing power and at Very Low, both directions.
+- **A frame waits for its blob.** An OFFER or a REPLY is acted on only when its blob is whole, as aired or rebuilt.
+  A blob whose trailer does not match (a CRC-16 that passed a wrong unit) is cleared and collected again: interference
+  never costs an attempt. Measured: no wrong unit kept in 24 airings, at the pairing power and at Very Low, both directions.
 - **Memory.** The pairing's state (the key pair, the blob being received, the one being sent, the SPAKE2 context) lives
   in a 5,848-byte buffer the radio otherwise uses only for a bench capture; the pairing claims it for its session and
   wipes it when it ends, and the capture refuses while a pairing holds it.
@@ -186,7 +200,10 @@ side changes.
   another joiner's DMR ID does not open. The SIV is a MAC under `K`, so it is the master's proof as well.
 - **The master changes nothing of its own.** No new root, no role, no seizure of mastership, no counter restart, no
   undo state. Its hop plan goes to the joiner, under confirmed-data ARQ, once its CONFIRM has aired (the joiner opens
-  the plan's messages with the root the CONFIRM carries), at the plan's current version: the joiner adopts its pairing
+  the plan's messages with the root the CONFIRM carries). A joiner that re-replies has not had the CONFIRM, so it can
+  open none of the plan's messages: the master stops the handover, airs the CONFIRM again and starts the handover
+  afresh once that airing is done (`pair` wire: `ho-restart=`), all inside the finish's 150 s. The plan goes at the
+  plan's current version: the joiner adopts its pairing
   peer's plan whatever its own version, with the master's term and identity. The plan is the master's channel's, and the
   advert names that channel by its frequency and **its own** colour code (during the exchange the radio's colour code is
   the pairing channel's): the joiner files it on its channel of that frequency and colour code — the channel in use when
@@ -203,7 +220,16 @@ side changes.
   nothing.
 - **Refusals** are the registry's (below): the master's CONFIRM says REFUSED with the reason, under its proof, and the
   joiner fails saying why. The code was right, so a refusal spends no attempt.
-- After the joiner's linger the master sends the net its registry with the new member.
+- After the joiner's linger the master sends the net its registry with the new member: twice to the group, and to the
+  joiner itself individually, acknowledged and resent until it is: the new member is the one radio that must have it,
+  so its delivery is confirmed rather than assumed. `plan net` counts the pages sent to a joiner (`to-joiner=`).
+  (Corrected 2026-12-08: this page said a joiner misses the group copies because it is keying its own first messages.
+  That was never observed. The joiner that missed them was hopping — a join arms the net's plan — while the bench
+  master's hopping had been turned off for the test; kept on the master's channel, joiners received the registry in
+  3 joins of 3.)
+- A join changes nothing on the master's side but its registry: it loads no root, so its key, its indexes, its roster
+  of the other members' names and the hours they were last heard all stay. The joiner starts a new roster and learns
+  each member's name from its time sync and the members' announcements.
 
 ## The member registry
 
@@ -273,8 +299,8 @@ refused before the transmitter keys. `cfg wipe` (or Wipe Keys) clears the key an
 
 - The window is 300 s: long enough for a person to read the code out, walk to the other radio and type it, and for
   the key transfer to need more than one airing.
-- Each OFFER or REPLY now carries its blob: an airing takes about 14 s instead of about 4.5 s (measured: 13.6 s for an
-  OFFER). The initiator's offer-and-listen cycle is capped at 50 s, and the joiner's re-reply period and the initiator's
+- Each OFFER or REPLY now carries its blob: an airing takes about 15.5 s instead of about 4.5 s (measured: 13.6 s for an
+  OFFER before the repair units; their 32 bursts add about 2 s, estimated from the measured burst rate). The initiator's offer-and-listen cycle is capped at 50 s, and the joiner's re-reply period and the initiator's
   quiet period run from the **end** of each airing, so a long airing never eats the gap after it.
 - Each radio runs SPAKE2 as soon as the other's frame is in, while the blob behind it is still arriving: SPAKE2 is the
   slow half (measured 2.79–2.81 s on the radio's processor, n = 10), ML-KEM takes 0.39–0.42 s and what is left once the
@@ -295,14 +321,16 @@ refused before the transmitter keys. `cfg wipe` (or Wipe Keys) clears the key an
 |---|---|
 | wrong code | the initiator's check of the joiner's proof fails: NOT PAIRED, one attempt used, nothing changed |
 | no answer | the initiator keeps offering until the window closes, then NOT PAIRED ("no radio") |
-| a damaged frame | discarded by the checksum; no attempt used |
-| a damaged plan block | the plan message is refused and resent under ARQ |
+| blocks of a frame lost or damaged | up to 3 in an airing: the frame is rebuilt from the rest; more: the good rows are kept and the next re-air completes it |
+| a frame that still fails its checksum | discarded; no attempt used |
+| a damaged plan block | rebuilt from the message's parity rows; if too many are lost, the message is not ACKed and its resend's fresh rows complete it |
+| a join's CONFIRM lost | the joiner re-replies; the master airs the CONFIRM again and starts the plan handover afresh |
 | cancelled, or the radio left DMR | both radios keep their previous key, plan and role; the radio's settings are restored |
 | a power cut before the finish | the previous key, plan and role are what is stored, so the radio boots as it was |
 | a damaged piece of a key blob | not placed; the next airing fills it in; no attempt used |
 | a whole key blob whose check fails | cleared and collected again; no attempt used |
 | an `ek` that is not a valid ML-KEM-1024 key | refused: counts as one attempt, as a wrong code does |
-| different firmware versions | a radio recognises a version-2 or version-3 radio's frame, refuses it and says so ("PAIR REFUSED: OLD VERSION"; the wizard: the other radio runs an older version). Radios that run firmware with different voice keys cannot open each other's calls: update every radio of a net together |
+| different firmware versions | a radio on v1.2.0 or earlier airs its frames on the earlier data transport, which this firmware counts (`oldver=` on `ctl`) and never decodes, and it cannot decode this firmware's frames: a pairing or join that hears one ends as "The other radio runs an older version: update." (`PWZF_OLDVER`, as for a radio of the previous pairing version), and the radio also shows OLD RADIO: NEEDS UPDATE. Radios that run firmware with different voice keys cannot open each other's calls either: update every radio of a net together |
 | a key stored by firmware older than v1.2.0 | removed at the first boot of v1.2.0 (it may have come from a SPAKE2-only pairing): the radio says OLD KEY REMOVED - PAIR and keeps its name, DMR ID, channels and plans; the net pairs again |
 | invite from a radio that is not the master, or not ready | refused before anything is armed: not the plan master; no stored key in use; a member whose DMR ID is not known yet; a plan with no version; no clock for the plan's encrypted handover |
 | the joiner's DMR ID cannot join | already a member (including after a failed join), its low 16 bits are a member's, or reserved: the master's CONFIRM says REFUSED, the joiner fails "DMR ID can't join: change it", nothing changes on either |

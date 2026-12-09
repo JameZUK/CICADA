@@ -82,8 +82,10 @@ static uint16_t g_nreg_peer_idx;
 static uint8_t  g_nreg_dirty;       /* merged, not stored yet */
 static uint32_t g_nreg_bcast_at;    /* g_menu_ms of the next send of the registry */
 static uint8_t  g_nreg_bcast_n;     /* sends still owed */
+static uint32_t g_nreg_bcast_to;    /* a join's new member (its DMR ID), sent the registry under the ARQ as well; 0 = none */
 static uint32_t g_nreg_admits, g_nreg_refused, g_nreg_saves, g_nreg_savefail, g_nreg_rebuilt, g_nreg_lost, g_nreg_skips;
 static uint32_t g_nreg_pg_tx, g_nreg_pg_rx, g_nreg_pg_bad, g_nreg_merged, g_nreg_conflicts, g_nreg_pg_full;
+static uint32_t g_nreg_pg_txj;      /* pages given to the ARQ for a joiner (g_nreg_bcast_to) */
 static uint32_t g_nreg_roster_rej;  /* roster members the registry's rules refused (nreg_take_roster) */
 static aesfh_reg_conflict g_nreg_conf;   /* the last conflict a merge reported (`plan net` shows it) */
 
@@ -171,7 +173,7 @@ static void nreg_take_roster(aesfh_reg_t *t){
     if(end > t->next && end <= AESFH_REG_IDX_END) aesfh_reg_skip(t, (uint16_t)(end - t->next));
 }
 /* The key in force changed (a pairing's or a join's confirm, a wipe): the next use loads or rebuilds for it. */
-static void nreg_key_changed(void){ g_nreg_have = 0u; g_nreg_bcast_n = 0u; }
+static void nreg_key_changed(void){ g_nreg_have = 0u; g_nreg_bcast_n = 0u; g_nreg_bcast_to = 0u; }
 
 /* May this radio invite another into its net? NREG_W_OK, or why not. The key in use must be the stored one (the root is
  * read by radio_cfg.inc.c, its owner): a test key, or a pairing not answered yet, is not the net the registry is for. */
@@ -267,9 +269,15 @@ static void nreg_service(void){
     if(g_nid.valid && (!g_nreg_have || g_nreg_kcv != g_nid.kcv)) (void)nreg_ready();   /* loaded once per key */
     if(g_nreg_dirty && g_nreg_have && g_nid.valid && g_nreg_kcv == g_nid.kcv) (void)nreg_store(&g_nreg);
 }
-/* Send the registry to the net `delay_ms` from now (g_menu_ms), `tries` times (0 = NREG_BCAST_TRIES, a join's). */
-static void nreg_bcast_soon(uint32_t delay_ms, uint8_t tries){
+/* Send the registry to the net `delay_ms` from now (g_menu_ms), `tries` times (0 = NREG_BCAST_TRIES, a join's).
+ * `joiner` (a join's new member, its DMR ID; 0 = none) is also sent it individually, under the ARQ, with the first try
+ * (#155): the group tries are unacknowledged, and the joiner is the one radio that must have it. A joiner still owed one
+ * is kept when a later send is asked for without one. (Retracted 2026-12-08: "the joiner is sure to be airing its own
+ * first messages then" — inferred, never observed; the miss that suggested it was a joiner hopping off the bench
+ * master's channel; bandplan_wire.inc.c bpw_service.) */
+static void nreg_bcast_soon(uint32_t delay_ms, uint8_t tries, uint32_t joiner){
     g_nreg_bcast_at = g_menu_ms + delay_ms; g_nreg_bcast_n = (uint8_t)(tries ? tries : NREG_BCAST_TRIES);
+    if(joiner) g_nreg_bcast_to = joiner;
 }
 static int  nreg_bcast_due(uint32_t now_ms){
     return g_nreg_bcast_n && (int32_t)(now_ms - g_nreg_bcast_at) >= 0;
@@ -312,6 +320,7 @@ static void nreg_show(void){
     puts_(" rebuilt="); putdec(g_nreg_rebuilt); puts_(" lost="); putdec(g_nreg_lost); puts_(" skips="); putdec(g_nreg_skips);
     puts_(" roster-rej="); putdec(g_nreg_roster_rej);
     puts_("\n  pages tx="); putdec(g_nreg_pg_tx); puts_("/rx="); putdec(g_nreg_pg_rx); puts_(" bad="); putdec(g_nreg_pg_bad);
+    puts_(" to-joiner="); putdec(g_nreg_pg_txj); puts_(g_nreg_bcast_to ? " (owed)" : "");
     puts_(" merged="); putdec(g_nreg_merged); puts_(" full="); putdec(g_nreg_pg_full); puts_(" conflicts="); putdec(g_nreg_conflicts);
     if(g_nreg_conflicts){
         puts_("\n  Warning: last conflict: ");

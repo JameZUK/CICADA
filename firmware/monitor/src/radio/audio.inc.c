@@ -256,6 +256,7 @@ static void sct_replay_init(void){
         npkt++; if(!(r&1)) n_noreply++; if(r&2) n_err++;   /* always tally (cheap); store for `sct validate` */
     }
     g_inlog_on=0;
+    g_sct_ana_rx = 1u; g_sct_ana_rx_gen = g_sct_gen;   /* the analog receiver runs in THIS lifetime (#159, sct.inc.c) */
     g_sct_last_pkts=(uint32_t)npkt; g_sct_last_noreply=(uint32_t)n_noreply; g_sct_last_err=(uint32_t)n_err;
     if(g_sct_verify){
         puts_("sct_replay_init: "); putdec(npkt); puts_(" pkts, ");
@@ -1951,10 +1952,12 @@ static void cmd_audio_inner(int argc, char *argv[])
          * This was the root cause. Let the SCT's init stand; only add the beep-specific registers. */
         sct_replay_init();                                   /* g_sct_init: 139 packets — stock playing-state codec config
                                      * (codec 0x40 relay runtime tweaks, CTC_PARAM, SQ forced-open, BUNDLED 0x19=02).
-                                     * NOTE: g_sct_init ends with WORK_MODE=0x00 (IDLE) — see the WORK_MODE_RX fix below. */
-        { uint8_t wm[4]={0x18,0x01,0x00,0x00}; sct_send(0x05,wm,4);  /* WORK_MODE_RX: g_sct_init ENDS with WORK_MODE=0x00 (IDLE).
-                                     * In IDLE, the SCT may NOT generate MCLK -> DAC clock = 0 -> beep gen in PRB_P25
-                                     * doesn't advance -> silence. Force RX mode so MCLK is active. */
+                                     * It ENDS with WORK_MODE 01 (RX) + 0x19=02: the analog receiver is left running (#159;
+                                     * the table's last packets are 05 04 18 01 00 00 / 05 02 19 02 / 40 .. / 05 02 6f 01). */
+        { uint8_t wm[4]={0x18,0x01,0x00,0x00}; sct_send(0x05,wm,4);  /* WORK_MODE_RX, re-asserted. RETRACTED 2026-12-08: this
+                                     * said g_sct_init ends in WORK_MODE 0x00 (IDLE); it ends in 01 (above). The write is kept
+                                     * (audio works; no change without the operator's ask): an IDLE SCT may not run MCLK, and
+                                     * the beep generator in PRB_P25 does not advance without it. */
           for(int w=0;w<45 && (GD_IDR&HPI_RDY);w++){ rf_msdelay(1); } GD_BRR=HPI_CS; for(int g=0;g<8&&!(GD_IDR&HPI_RDY);g++){ (void)hpi_read_byte(); } GD_BSRR=HPI_CS; hpi_data_in(); }
         rf_msdelay(50);
         /* *** CARRIER-REACTION PLAY BURST — the one host-side lever the RE surfaced. The SCT may gate MCLK/DAC-unmute on the CARRIER_READY

@@ -484,9 +484,11 @@ static void gate_dump(void)
 /* SIZE: the linker caps RAM at 64 KB on purpose (one binary boots the 64 KB and 96 KB parts, gd32f303_app.ld), and .bss
  * must leave the 8 KB MSP/ISR stack floor below _estack (the deep crypto command trees run on MSP before the RTOS
  * starts). When .bss grows elsewhere, shrink this tape (or another .bss buffer), never the floor. One record per byte:
- * 2288 records is ~230 ten-byte frames, ~10 s of a pairing exchange's wire; one 1-2 s press is ~150-250 records.
- * `sct tape wrap` keeps the most recent TAPE_MAX bytes for longer runs. */
-#define TAPE_MAX 2288u
+ * 2048 records is ~205 ten-byte frames, ~9 s of a pairing exchange's wire; one 1-2 s press is ~150-250 records.
+ * `sct tape wrap` keeps the most recent TAPE_MAX bytes for longer runs. 2288 until 2026-12-06: 192 records (768 B) went to
+ * the receive log (#145, ctl_burst_rx.inc.c). 2096 until 2026-12-07: 48 records (192 B) went to transport v2's receive
+ * shelf and the pairing frames' airing counters (#146 S3, ctl_burst.inc.c / pair_wire.inc.c) — the link was 48 B short. */
+#define TAPE_MAX 2048u
 static uint32_t g_tape[TAPE_MAX];
 static uint32_t g_tape_n = 0;          /* records written (stops at TAPE_MAX unless wrapping) */
 static uint32_t g_tape_lost = 0;       /* bytes seen after the tape filled: a full tape is not a complete one */
@@ -499,7 +501,8 @@ static uint8_t  g_tape_wrap = 0;       /* 1 = keep the MOST RECENT TAPE_MAX byte
  * is evicted by the voice relay. So the tape is armed but holds off recording until the transmitter's arm begins (the
  * same reason a capture patch on the stock firmware freezes its ring at tx_on). */
 static uint8_t  g_tape_trig = 0;       /* 1 = armed for the TX arm (`sct tape key`); 2 = for an RX call's carrier (`sct tape rx`);
-                                        * 3 = recording in wrap, freeze after the next DMR un-key (`sct tape unkey`) */
+                                        * 3 = recording in wrap, freeze after the next DMR un-key (`sct tape unkey`);
+                                        * 4 = the same, after the next bad receive (`sct tape rxbad`, #145) */
 
 /* g_tape_last = now, as every other arm does: record 0 of a triggered tape has dt = 0, the time since the trigger. */
 static void tape_trig_start(void){ g_tape_trig = 0; g_tape_n = 0; g_tape_lost = 0; g_tape_last = DWT_CYCCNT; g_tape_on = 1; }
@@ -544,6 +547,14 @@ static void tape_arm_fault(void){
 #define TAPE_UNKEY_MARK 0x0F0Fu        /* frozen_by for the un-key (not a fault code; cf. 0x0217 for an unsolicited 17-01) */
 static void tape_note_unkey(void){
     if(g_tape_trig == 3u && g_tape_ftrig && !g_tape_fault_code) g_tape_fault_code = TAPE_UNKEY_MARK;
+}
+/* The bad receive (#145): the same wrap + freeze, triggered by the receive log on an over that ended with bursts but no
+ * header (ctl_burst_rx.inc.c rxo_close_) or a pairing frame whose magic arrived and whose parse failed (pair_rx_frame) —
+ * the two ways a joiner was seen losing the master's CONFIRMs and plan. The ring then holds that over's 0x77 deliveries,
+ * their FrameProperty bytes, and what this firmware wrote to the SCT around them. `sct tape rxbad` arms it. */
+#define TAPE_RXBAD_MARK 0x0F0Eu        /* frozen_by for a bad receive (not a fault code) */
+static void tape_note_rxbad(void){
+    if(g_tape_trig == 4u && g_tape_ftrig && !g_tape_fault_code) g_tape_fault_code = TAPE_RXBAD_MARK;
 }
 /* The reply lag, detected at its onset. In the desync's steady state the reply to command N is readable only after
  * command N+1 is written, so every echo wait times out holding an earlier command's echo, self-sustaining until a full
@@ -868,6 +879,10 @@ static void cdstash_push(const uint8_t *f, int len);
  * (`ctl stat`: sct-rdy43=). ctlb_rx_route77 is defined in ctl_burst_rx.inc.c, which the amalgamation includes after
  * this file (as for cd_note below). */
 static void ctlb_rx_route77(const uint8_t *b, int n);
+/* the receive log (#145, ctl_burst_rx.inc.c): the air is active — an 0x77 burst before any filter, a slot refusal, a carrier
+ * event (cd_new_event, voice.inc.c). Defined after this file, as ctlb_rx_route77 is. */
+#include "rxolog.h"   /* its event classes */
+static void rxo_touch(uint8_t what);
 /* Ready-for-next is TYPE 0x20 only, as in stock: stock sets the ready-for-next bit for an inbound field 0x43 with TYPE
  * 0x20 and for no other TYPE (every TYPE bumps its frame count, nothing more). Counting every TYPE would let the
  * terminator wait (and `hw txlast`'s "taken") accept the SCT refusing the terminator (`05 43 05`, sent to an SCT
@@ -1253,6 +1268,7 @@ static uint32_t g_rx_cslot_sent;     /* answers sent, since boot (printed by the
 static void rx_callslot_forget(void){ g_rx_cslot_owed = 0u; g_rx_cslot_ans = 0u; g_rx_cslot_cur = 0u; g_rx_cslot_nonhdr = 0u; }
 static void lc77_note(const uint8_t *b, int n){
     g_lc77_seen++;
+    rxo_touch(RXO_T_LC);                              /* the receive log: every burst, before any filter */
     if(n >= 2 && b[0] == 0x43u) ctl_add('L', b[1]);   /* timeline: every LC burst, before any filter */
     if(n >= 2 && b[0] == 0x43u && b[1] != 0x20u && b[1] != 0xA0u){
         /* A new call's own header pays its crypto arm, here, before its PI is read. A 0x0d teardown leaves the next
@@ -1273,7 +1289,7 @@ static void lc77_note(const uint8_t *b, int n){
          * far). Note: inert on a single-slot bench (every burst captured has been slot 1): ported for parity, not as a
          * fix; `lc-slotrej` stays 0 until something two-slot appears. */
         { uint8_t slot = aesfh_lc_slot(b, n);
-          if(!aesfh_lc_slot_ok(g_lc_call_slot, slot)){ g_lc77_slotrej++; return; }
+          if(!aesfh_lc_slot_ok(g_lc_call_slot, slot)){ g_lc77_slotrej++; rxo_touch(RXO_T_SLOT); return; }
           g_lc_call_slot = slot; }
         g_lc77_ok++;
         radio_rx_sync_note();   /* an LC burst on this slot = a call is up */
@@ -2484,6 +2500,16 @@ static void rf_msdelay(uint32_t ms);                  /* fwd-decl (defined below
  * 2.1x over-deviated. A generation check at the single point where "send only changed fields" is decided cannot be
  * forgotten by a future field or a future reset path: the engine refuses to trust a shadow from a previous lifetime. */
 static volatile uint32_t g_sct_gen = 0;
+/* The analog receiver is RUNNING in this SCT lifetime: the analog channel entry (g_sct_init, sct_replay_init) ends at
+ * PROCESS_MODE 80, WORK_MODE 01, CARRIER_READY 02 and stamps this; the receiver idle (dmr_drv_rx_leave) clears it. It
+ * is the chip's state, not g_mode. A DMR boot runs that entry while g_mode already reads DMR (radio_cfg_load sets it
+ * from the settings), so a DMR arm that asked only g_mode sent the cold table (00 2d 01, 05 79, 00 10 04) onto a
+ * running analog receiver: the SCT then went silent ~1.94 s on 00 10 04 and restarted (17 01) — 23 of ~571 flash
+ * boots, 11-05..12-08, five radios (23 of the 39 fault-boot rings that reach the arm). #159: the FM->DMR failure #352
+ * fixed for the switch (dmr_drv_arm). */
+static uint8_t  g_sct_ana_rx = 0u;
+static uint32_t g_sct_ana_rx_gen = 0u;
+static int sct_ana_rx_live(void){ return g_sct_ana_rx && g_sct_ana_rx_gen == g_sct_gen; }
 
 /* One SCT lifetime, whoever pulses PD6. Every PD6 pulse (sct_reset_stock, rf_poweron's in rf.inc.c) must call this:
  * a reset without the bookkeeping puts the chip back in its boot loader while g_sct_gen, the mode shadow and the wire
@@ -3261,6 +3287,8 @@ static void cmd_sct(int argc, char *argv[])
      *   sct tape on|wrap   arm (wrap = keep the last TAPE_MAX bytes rather than the first)
      *   sct tape fault     wrap, and freeze TAPE_FAULT_TAIL bytes after the first SCT-class fault E-02xx (the wire
      *                      around a failed boot / rejected entry; stat says what froze it)
+     *   sct tape rxbad     wrap, and freeze TAPE_FAULT_TAIL bytes after the next bad receive (an over with bursts but no
+     *                      header, or a pairing frame that failed its parse: #145)
      *   sct tape off       disarm
      *   sct tape stat      records / lost / span
      *   sct tape listen <secs>   pure listener: read the HPI whenever RDY is low and record, sending nothing. No
@@ -3483,6 +3511,12 @@ static void cmd_sct(int argc, char *argv[])
             puts_(" bytes after the next DMR un-key's leave, or after an SCT fault first)\n");
             return;
         }
+        if (argc>2 && streq(argv[2],"rxbad")){        /* wrap now, freeze TAPE_FAULT_TAIL bytes after a bad receive */
+            tape_arm_fault(); g_tape_trig = 4u;
+            puts_("tape ARMED-ON-BAD-RECEIVE (wrap; freezes "); putdec(TAPE_FAULT_TAIL);
+            puts_(" bytes after the next over with bursts but no header, or a pairing frame that failed its parse)\n");
+            return;
+        }
         if (argc>2 && streq(argv[2],"key")){          /* arm at the TX arm, not at this command */
             g_tape_on=0; g_tape_wrap=0; g_tape_trig=1; g_tape_ftrig=0; g_tape_frozen_by=0; g_tape_n=0; g_tape_lost=0;
             puts_("tape ARMED-ON-KEY (fill-once, starts at the TX arm — not now).\n"
@@ -3505,7 +3539,9 @@ static void cmd_sct(int argc, char *argv[])
             puts_(g_tape_wrap?" (wrap)":" (fill-once)");
             if(g_tape_ftrig) puts_(" [fault-trigger armed]");
             if(g_tape_trig == 3u) puts_(" [un-key trigger armed]");
+            if(g_tape_trig == 4u) puts_(" [bad-receive trigger armed]");
             if(g_tape_frozen_by == TAPE_UNKEY_MARK) puts_(" [FROZEN after the un-key]");
+            else if(g_tape_frozen_by == TAPE_RXBAD_MARK) puts_(" [FROZEN after a bad receive]");
             else if(g_tape_frozen_by){ puts_(" [FROZEN by E-"); puthex(g_tape_frozen_by, 4); puts_("]"); }
             puts_("  records="); putdec(valid); puts_("/"); putdec(TAPE_MAX);
             puts_("  lost="); putdec(g_tape_lost);

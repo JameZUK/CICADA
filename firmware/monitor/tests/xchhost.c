@@ -61,6 +61,9 @@ static unsigned g_host_bulk_tx; static const struct ctlb_bulk_tail *g_host_bulk_
 static int ctlb_tx_message_bulk(const uint8_t *m, unsigned l, uint32_t d, uint32_t s, int g, uint8_t pl1,
                                 const struct ctlb_bulk_tail *bt)
 { g_host_bulk_tx++; g_host_bulk_last = bt; return ctlb_tx_message_pl1(m, l, d, s, g, pl1); }
+static int ctlb_tx_frame(const uint8_t *m, unsigned l, uint32_t d, uint32_t s, int g, uint8_t pl1,
+                         const struct ctlb_bulk_tail *bt, uint8_t ns, uint8_t air)
+{ (void)ns; (void)air; return bt ? ctlb_tx_message_bulk(m, l, d, s, g, pl1, bt) : ctlb_tx_message_pl1(m, l, d, s, g, pl1); }
 #ifndef XCH_SRC
 #define XCH_SRC "ctl_xch.inc.c"
 #endif

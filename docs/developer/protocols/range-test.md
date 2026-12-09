@@ -35,9 +35,10 @@ the other radio received (↑), and how much of its echo came back to you (↓).
    range test" (Replay, GREEN on the screen) — to every paired radio or to one.
 3. **Decide.** Each radio that authenticates the request decides what it will do (below).
 4. **Report, twice.** In its turn it sends `ECHO_RPT`: the status, how many 20 ms sub-frames of the asker's over it
-   holds, and how strongly it heard the asker. It sends the report **twice**, 0.6 s apart, because a single damaged
-   data block would lose a one-shot report. Each copy is built at send time with its own counter, so the asker's
-   replay check passes both and its row check drops the duplicate. Refusals are sent twice as well.
+   holds, and how strongly it heard the asker. It sends the report **twice**, 0.6 s apart, because a report is not
+   resent: its parity rows repair up to 3 damaged blocks, but a lost data header still loses that copy. Each copy is
+   built at send time with its own counter, so the asker's replay check passes both and its row check drops the
+   duplicate. Refusals are sent twice as well.
 5. **Echo.** If the status was OK, 0.6 s after its last report the radio keys one over whose speech is the recording.
    It keys through the **front-panel key path** — the same busy hold, PA interlock, power, encryption and hopping as
    the operator's own PTT — never a second transmit path.

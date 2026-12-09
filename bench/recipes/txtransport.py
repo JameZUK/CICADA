@@ -34,7 +34,7 @@ control arm; rxcap=1 saves the RX's first 256 delivered sub-frames raw (rxcap.tx
 (tools/refber.py): RF vs decrypt; rxtape=1 arms `sct tape rx` on the RX (fill-once from the SCT's 0x0C carrier event,
 ~3 s) and saves the receiver's HPI wire, both directions, as rx_tape.txt: what the MCU sent the baseband and what it
 reported, call head vs hopping. rxtape=end (the call's END, not its head) arms `sct tape wrap` on the RX before the
-key instead (the ring keeps the LAST 2288 bytes) and after the over saves it as rx_tape_end.txt and logs every frame
+key instead (the ring keeps the LAST TAPE_MAX bytes, sct.inc.c) and after the over saves it as rx_tape_end.txt and logs every frame
 from END_BEFORE_MS before the last voice delivery to END_AFTER_MS after it: what the baseband reported (or did not)
 as the terminator aired, beside the air decode's TLC (hackrf=1). Reports each radio's `hop burst` counters; teardown
 drops the burst-FH bench override (`hop burst chan`: the radio follows its channel's Burst FH again; benchctl's

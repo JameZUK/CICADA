@@ -19,9 +19,9 @@
  * and there is exactly one function in the tree that turns the transmitter on for a control message.
  *
  * ── The emission is small and bounded, by construction
- * A message is at most CTLB_PREAMBLES (5) preambles + one header + CTLB_MAX_BLOCKS (8) blocks =
- * 14 bursts. There is no loop here that can run longer than that: the block count comes from
- * ctlb_blocks_for() on a length this function has already bounded, and the preamble count is a
+ * A message is at most CTLB_PREAMBLES (5) preambles + one header + CTLB_V2_BLOCKS(CTLB_V2_MAXK) (14) blocks =
+ * 20 bursts (transport v2, #146). There is no loop here that can run longer than that: the block count comes from
+ * ctlb_v2_blocks() on a length this function has already bounded, and the preamble count is a
  * constant. That matters because the radios are not in the room.
  *
  * ── The train is stock's data call, not "the message, as fast as possible"
@@ -80,7 +80,7 @@ static uint32_t g_ctlb_resp_tx;   /* Responses (ACKs) aired */
  * — the two are indistinguishable from the counters above and mean opposite things on the air.
  * k_ticks is the kernel's 1 ms tick; it runs through a blocking console command, and 1 ms is plenty
  * against a 60 ms slot. */
-#define CTLB_TRAIN_MAX (CTLB_PREAMBLES + 1u + CTLB_MAX_BLOCKS + 1u)   /* +1 = the trailing terminator */
+#define CTLB_TRAIN_MAX (CTLB_PREAMBLES + 1u + CTLB_V2_BLOCKS(CTLB_V2_MAXK) + 1u)   /* a v2 airing (#146); +1 = the trailing terminator */
 static uint8_t  g_ctlb_t_ms[CTLB_TRAIN_MAX];   /* per-burst gap, ms, capped at 255 */
 static uint8_t  g_ctlb_t_n;                    /* entries valid in g_ctlb_t_ms */
 static uint16_t g_ctlb_t_key_ms, g_ctlb_t_unkey_ms;   /* enter+tx_key / tx_unkey+leave, ms */
@@ -103,9 +103,9 @@ static int ctlb_tx_one(uint8_t fp, const uint8_t *body, uint8_t len, const char 
     return 1;
 }
 
-/* One data message's header and blocks: the control message (bt 0), or segment `seg` of a bulk tail. Returns the bursts aired;
- * *whole = 1 only when every one went out. */
-static int ctlb_tx_data_msg(const uint8_t hdr[CTLB_HDR_LEN], const uint8_t *msg, unsigned len, unsigned nb,
+/* One data message's header and blocks: the control message's airing (its blocks prebuilt, `rows`), or segment `seg`
+ * of a bulk tail. Returns the bursts aired; *whole = 1 only when every one went out. */
+static int ctlb_tx_data_msg(const uint8_t hdr[CTLB_HDR_LEN], const uint8_t (*rows)[CTLB_BLK_LEN], unsigned nb,
                             const ctlb_bulk_tail *bt, unsigned seg, uint32_t *t_prev, int *whole)
 {
     uint8_t blk[CTLB_BLK_LEN];
@@ -117,7 +117,7 @@ static int ctlb_tx_data_msg(const uint8_t hdr[CTLB_HDR_LEN], const uint8_t *msg,
     for (i = 0; i < nb; i++) {
         if (ctlb_stop_requested()) { g_ctlb_tx_aborts++; return sent; }   /* a console stop still wins */
         if (bt) ctlb_bulk_block_fill(blk, bt, seg, i);      /* a bulk segment: self-checked units */
-        else    ctlb_block_fill(blk, msg, len, i);
+        else    { unsigned j; for (j = 0; j < CTLB_BLK_LEN; j++) blk[j] = rows[i][j]; }   /* a v2 row (#146) */
         if (!ctlb_tx_one(CTLB_FP_RATE12, blk, CTLB_BLK_LEN, "ctlbb", t_prev)) return sent;
         sent++;
         wdt_kick();
@@ -129,24 +129,24 @@ static int ctlb_tx_data_msg(const uint8_t hdr[CTLB_HDR_LEN], const uint8_t *msg,
 /* Air preambles + header + blocks (+ a bulk tail's segments). Note: assumes TX is already keyed — this function cannot
  * key or un-key. Returns the number of bursts aired, or -1 if the message was refused before anything went out. */
 static int ctlb_tx_bursts(const uint8_t *msg, unsigned len, uint32_t dst, uint32_t src, int group, uint8_t ns,
-                          const ctlb_bulk_tail *bt)
+                          const ctlb_bulk_tail *bt, unsigned air)
 {
-    uint8_t hdr[CTLB_HDR_LEN], pre[CTLB_CSBK_LEN];
+    uint8_t hdr[CTLB_HDR_LEN], pre[CTLB_CSBK_LEN], rows[CTLB_V2_BLOCKS(CTLB_V2_MAXK)][CTLB_BLK_LEN];
     unsigned nb = 0u, first, i, s;
     int sent = 0, whole = 1;
     uint32_t t_prev = k_ticks;
     g_ctlb_t_n = 0;
 
     /* The length guard is unreachable-defensive: a fault injection that removes it changes nothing — for every input,
-     * including the arithmetic overflow at len near 2^32, ctlb_blocks_for() lands outside 1..CTLB_MAX_BLOCKS and the
-     * guard below refuses first. Kept because it states the contract where a reader looks for it; the `nb` guard is
+     * including the arithmetic overflow at len near 2^32, ctlb_v2_blocks() returns 0 for a length past
+     * CTLB_V2_MAXK rows and the guard below refuses first. Kept because it states the contract where a reader looks for it; the `nb` guard is
      * the one that bites. A bulk tail (#129) may stand alone (len 0: the `ctl bulk` measurement) or follow the message
      * (the hybrid pairing's frame + its ML-KEM key or ciphertext). */
     if (bt && (bt->len == 0u || bt->len > CTLB_BULK_MAX || !bt->data)) { g_ctlb_tx_refused++; return -1; }
     if ((len == 0u && !bt) || len > CTLB_MAX_MSG) { g_ctlb_tx_refused++; return -1; }
-    if (len) {
-        nb = ctlb_blocks_for(len);
-        if (nb == 0u || nb > CTLB_MAX_BLOCKS) { g_ctlb_tx_refused++; return -1; }   /* ← the real bound */
+    if (len) {   /* transport v2 (#146): this airing's rows, built before anything airs (the parity is computed here) */
+        nb = ctlb_v2_blocks(rows, msg, len, src, ns, air);
+        if (nb == 0u) { g_ctlb_tx_refused++; return -1; }                   /* ← the real bound */
     }
     /* what the preambles announce: the data message that follows them (the control message, else bulk segment 0) */
     first = len ? nb : ctlb_blocks_for(ctlb_bulk_seg_len(bt->len, 0u));
@@ -163,16 +163,14 @@ static int ctlb_tx_bursts(const uint8_t *msg, unsigned len, uint32_t dst, uint32
     }
 
     if (len) {
-        ctlb_hdr_build(hdr, dst, src, (uint8_t)nb, group);
-        ctlb_hdr_set_ns(hdr, ns);                                            /* stock's N(S) */
-        hdr[1] = (uint8_t)(CTLB_HDR_SAP | (ctlb_pad_octets(len) & 0x0Fu));   /* Pad Octet Count from the msg length */
-        sent += ctlb_tx_data_msg(hdr, msg, len, nb, 0, 0u, &t_prev, &whole);
+        ctlb_v2_hdr_build(hdr, dst, src, (len + CTLB_BULK_UNIT - 1u) / CTLB_BULK_UNIT, ns, group, 1);   /* SAP 10, N(S) */
+        sent += ctlb_tx_data_msg(hdr, (const uint8_t (*)[CTLB_BLK_LEN])rows, nb, 0, 0u, &t_prev, &whole);
     }
     /* the bulk tail: each segment one more data message in the same over (ctl_burst.inc.c, BULK) */
     for (s = 0; whole && bt && s < CTLB_BULK_NSEG(bt->len); s++) {
         unsigned sl = ctlb_bulk_seg_len(bt->len, s);
         ctlb_bulk_hdr_build(hdr, dst, src, sl, s, group);
-        sent += ctlb_tx_data_msg(hdr, 0, sl, ctlb_blocks_for(sl), bt, s, &t_prev, &whole);
+        sent += ctlb_tx_data_msg(hdr, 0, ctlb_blocks_for(sl), bt, s, &t_prev, &whole);
     }
 
     /* The terminator — stock's data call queues one at un-key. The SCT's ready-ACK for a burst means "hand me the
@@ -232,11 +230,13 @@ static int ctlb_tx_resp_bursts(const ctlb_resp_evt *r, uint8_t sap)
 /* A data message (resp == 0) or a Response (resp != 0) — one keyed over, so there is still exactly one
  * function in this unit that turns the transmitter on. */
 static int ctlb_tx_over(const uint8_t *msg, unsigned len, uint32_t dst, uint32_t src, int group,
-                        const ctlb_resp_evt *resp, uint8_t sap, uint8_t ns, uint8_t pl1, const ctlb_bulk_tail *bt)
+                        const ctlb_resp_evt *resp, uint8_t sap, uint8_t ns, uint8_t pl1, const ctlb_bulk_tail *bt,
+                        uint8_t air)   /* which airing of this message: a retry carries fresh parity rows (#146) */
 {
     engine_ctx c;
     unsigned want;
     int sent;
+    uint32_t ov_t0;                  /* when this over began, for the receive log */
 
     if (g_tx_active)                 { g_ctlb_tx_refused++; return 0; }   /* never key over a live over */
     /* nor over a received call — the rule ctlb_key_begin applies, here at the chokepoint every send passes, so the
@@ -259,8 +259,8 @@ static int ctlb_tx_over(const uint8_t *msg, unsigned len, uint32_t dst, uint32_t
     if (resp) want = CTLB_PREAMBLES + 1u;                                  /* preambles + Response header */
     else {
         if ((len == 0u && !bt) || len > CTLB_MAX_MSG) { g_ctlb_tx_refused++; return 0; }
-        if (bt && (bt->len == 0u || bt->len > CTLB_BULK_MAX || !bt->data)) { g_ctlb_tx_refused++; return 0; }
-        want = CTLB_PREAMBLES + (len ? 1u + ctlb_blocks_for(len) : 0u)    /* preambles + header + blocks */
+        if (bt && (bt->len == 0u || bt->len > CTLB_BULK_MAX || !bt->data || !bt->par)) { g_ctlb_tx_refused++; return 0; }
+        want = CTLB_PREAMBLES + (len ? 1u + CTLB_V2_BLOCKS((len + CTLB_BULK_UNIT - 1u) / CTLB_BULK_UNIT) : 0u)   /* + header + rows */
              + ctlb_bulk_bursts(bt);                                       /* + each bulk segment's header + blocks */
     }
 
@@ -292,6 +292,7 @@ static int ctlb_tx_over(const uint8_t *msg, unsigned len, uint32_t dst, uint32_t
      * schedule channel while the initiator listened on the rendezvous left the initiator deaf (rx=0) and the pair half
      * completed — the "drifting copies" hazard mode_dmr.inc.c warns about, with pairing as the third plane. */
     c.cc = (uint8_t)(g_dmr_cc & 0x0fu); c.khz = net_active_khz(g_cur_khz); c.enc = 0;
+    ov_t0 = k_ticks;
     c.nonce = 0u; c.hold_ms = 0u;
     c.pl1 = pl1;                     /* 0 = the radio's power setting; 1..5 = this over at Very Low..Turbo */
 
@@ -316,7 +317,7 @@ static int ctlb_tx_over(const uint8_t *msg, unsigned len, uint32_t dst, uint32_t
       DMR_DRIVER.data_key(&c);
       g_ctlb_t_key_ms = (uint16_t)(k_ticks - t0); }
     /* a key rf_tx_carrier refused (band / battery) airs no bursts: sent = 0 is the caller's failure path */
-    sent = !g_tx_active ? 0 : resp ? ctlb_tx_resp_bursts(resp, sap) : ctlb_tx_bursts(msg, len, dst, src, group, ns, bt);
+    sent = !g_tx_active ? 0 : resp ? ctlb_tx_resp_bursts(resp, sap) : ctlb_tx_bursts(msg, len, dst, src, group, ns, bt, air);
     /* One un-key — the voice over's sequence (dmr_over: tx_unkey -> rx_leave -> rearm), and stock's data un-key (let
      * the queue drain so the terminator airs, then drop WORK_MODE once). tx_unkey() followed by DMR_DRIVER.leave() would
      * run hw_leave_dmr_tx twice: the second leave's terminator is written after WORK_MODE is already idle and the SCT
@@ -342,6 +343,8 @@ static int ctlb_tx_over(const uint8_t *msg, unsigned len, uint32_t dst, uint32_t
                                               * not the 2 s channel entry (mode_dmr.inc.c dmr_drv_rearm) */
       g_ctlb_t_armed_tick = k_ticks;
       g_ctlb_t_rearm_ms = (uint16_t)(k_ticks - t0); }
+    /* the receive log (#145): this radio's own over, beside what it hears, so deaf-after-its-own-transmission shows */
+    rxo_tx(ov_t0, g_data_key_type, sent > 0 ? (unsigned)sent : 0u, want, g_ctlb_t_key_ms, g_ctlb_t_unkey_ms, g_ctlb_t_rearm_ms);
 
     if (sent == (int)want) { if (resp) g_ctlb_resp_tx++; else g_ctlb_tx_msgs++; return 1; }
     return 0;
@@ -407,16 +410,22 @@ static uint8_t ctlb_ack_pl1(uint32_t peer, uint8_t ns)
     return (uint8_t)(l + 1u);
 }
 static int ctlb_tx_message(const uint8_t *msg, unsigned len, uint32_t dst, uint32_t src, int group)
-{ return ctlb_tx_over(msg, len, dst, src, group, 0, 0u, ctlb_next_ns(), (uint8_t)(ctlb_level_oneshot() + 1u), 0); }
+{ return ctlb_tx_over(msg, len, dst, src, group, 0, 0u, ctlb_next_ns(), (uint8_t)(ctlb_level_oneshot() + 1u), 0, 0u); }
 /* A retried control exchange is a ctl_xch job: the engine applies ctlb_level_for(try) itself (XCH_PWR_POLICY). */
 /* The same over at an explicit power code (0 / level+1 / PL1_PAIR), bypassing the policy: the exchange engine's one
  * send — pairing (its ladder) and a Radio Check reply (it mirrors the level the PING says it was sent at). */
 static int ctlb_tx_message_pl1(const uint8_t *msg, unsigned len, uint32_t dst, uint32_t src, int group, uint8_t pl1)
-{ return ctlb_tx_over(msg, len, dst, src, group, 0, 0u, ctlb_next_ns(), pl1, 0); }
+{ return ctlb_tx_over(msg, len, dst, src, group, 0, 0u, ctlb_next_ns(), pl1, 0, 0u); }
 /* ... with a bulk tail aired after it in the same over (#129: the hybrid pairing's ML-KEM key or ciphertext) */
 static int ctlb_tx_message_bulk(const uint8_t *msg, unsigned len, uint32_t dst, uint32_t src, int group, uint8_t pl1,
                                 const struct ctlb_bulk_tail *bt)
-{ return ctlb_tx_over(msg, len, dst, src, group, 0, 0u, ctlb_next_ns(), pl1, bt); }
+{ return ctlb_tx_over(msg, len, dst, src, group, 0, 0u, ctlb_next_ns(), pl1, bt, 0u); }
+/* ...with the message's OWN identity (#146 S3): a pairing frame's fixed N(S) (CTLB_NS_PAIR | its kind) and this airing's
+ * index, so all its re-airs add rows to one message at the receiver, each airing fresh parity. The exchange engine's send
+ * for a job with a fixed identity (xch_spec.pns); the two above draw a new N(S) per message. */
+static int ctlb_tx_frame(const uint8_t *msg, unsigned len, uint32_t dst, uint32_t src, int group, uint8_t pl1,
+                         const struct ctlb_bulk_tail *bt, uint8_t ns, uint8_t air)
+{ return ctlb_tx_over(msg, len, dst, src, group, 0, 0u, ns, pl1, bt, air); }
 
 /* ══ Confirmed-data ARQ — stock's loop ══════════════════════════════════════════════════════════════════════
  * What the stock firmware does:
@@ -599,7 +608,7 @@ static int ctlb_arq_load_and_send(const uint8_t *msg, unsigned len, uint32_t dst
     g_ctlb_arq.left = (uint8_t)CTLB_ARQ_ATTEMPTS; g_ctlb_arq.active = 1;
     g_ctlb_arq_sent++;
     { int ok = ctlb_tx_over(msg, len, dst, g_dmr_id, 0, 0, 0u, g_ctlb_arq.ns,
-                            ctlb_arq_pl1(upto, 0), 0);   /* first try: the first level (pairing ladder) */
+                            ctlb_arq_pl1(upto, 0), 0, 0u);   /* first try: the first level (pairing ladder), airing 0 */
       g_ctlb_arq.due_ms = k_ticks + CTLB_ARQ_RETRY_MS;      /* stamped after the over, like stock's re-arm */
 #ifdef CTLB_FAULT_FIRST_FAIL_REFUSES     /* R-C3: the first over's result returned -> ctlbursttxhost FAILS */
       return ok; }
@@ -705,7 +714,7 @@ static void ctlb_arq_service(void)
             g_ctlb_resp_due.pend = 0;
             t0 = k_ticks;
             (void)ctlb_tx_over(0, 0u, 0u, 0u, 0, &r, g_ctlb_resp_due_sap, 0u,
-                               ctlb_ack_pl1(r.dst, r.ns), 0);   /* climbs per repeat (pairing ladder) */
+                               ctlb_ack_pl1(r.dst, r.ns), 0, 0u);   /* climbs per repeat (pairing ladder) */
             g_ctlb_ackover_ms = k_ticks - t0;
             ctlb_key_end();
         }                                       /* busy (a call still active / PA keyed): answer on the next pass */
@@ -718,7 +727,9 @@ static void ctlb_arq_service(void)
             (void)ctlb_tx_over(g_ctlb_arq.msg, g_ctlb_arq.len, g_ctlb_arq.dst, g_dmr_id, 0, 0, 0u,
                                g_ctlb_arq.ns,            /* the SAME N(S): stock rolls its counter back */
                                /* one level up per resend (left was just decremented: 1st resend = step 1) */
-                               ctlb_arq_pl1(g_ctlb_arq.upto, (uint8_t)(CTLB_ARQ_ATTEMPTS - g_ctlb_arq.left)), 0);
+                               ctlb_arq_pl1(g_ctlb_arq.upto, (uint8_t)(CTLB_ARQ_ATTEMPTS - g_ctlb_arq.left)), 0,
+                               /* its airing: resend n carries fresh parity rows (#146), the receiver adds them up */
+                               (uint8_t)(CTLB_ARQ_ATTEMPTS - g_ctlb_arq.left));
             g_ctlb_arq.due_ms = k_ticks + CTLB_ARQ_RETRY_MS;
             ctlb_key_end();
         }

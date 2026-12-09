@@ -137,7 +137,7 @@ CRYPTO_SRC = $(CRYPTO)/sha256.c $(CRYPTO)/aes256.c $(CRYPTO)/kdf.c $(CRYPTO)/der
              $(CRYPTO)/sha512.c $(CRYPTO)/ed25519.c $(CRYPTO)/spake2.c \
              $(CRYPTO)/control.c $(CRYPTO)/replay_window.c $(CRYPTO)/kex.c $(CRYPTO)/curve25519.c $(CRYPTO)/registry.c \
              $(CRYPTO)/golay24.c $(CRYPTO)/mi.c $(CRYPTO)/voice_session.c $(CRYPTO)/iv_lease.c \
-             $(CRYPTO)/ambe_fec.c $(CRYPTO)/pqpair.c   # AESFH in-band session channel + voice TX/RX + AMBE channel coding + the hybrid pairing's root
+             $(CRYPTO)/ambe_fec.c $(CRYPTO)/pqpair.c $(CRYPTO)/fec.c   # AESFH in-band session channel + voice TX/RX + AMBE channel coding + the hybrid pairing's root + the transport's Reed-Solomon rows (#146)
 # usb_cdc BEFORE main.c: puts the USB CDC code LOW in .text (before main.o's amalgamated .text).
 # Note: the ORIGINAL reason is obsolete — it was "out of the staging-overlap tail @0x08040000",
 # but dfu staging moved to the upper bank @0x08080000 and no longer overlaps the app at
@@ -1495,35 +1495,43 @@ settingsapplyhost:
 
 # R-C3 (#129): the bulk router keeps a block whose CRC fails / a CRC that ignores the segment (a header-less block lands
 # in the wrong segment) / an armed router that does not try a block outside a train (a lost first header loses a segment)
-CTLB_MUTS = CTLB_FAULT_MISS_COUNTS_SEEN CTLB_FAULT_BULK_NO_CRC CTLB_FAULT_BULK_CRC_NO_SEG CTLB_FAULT_BULK_NO_LONE CTLB_FAULT_BULK_NO_INFLIGHT
+CTLB_MUTS = CTLB_FAULT_BULK_NO_PAR_UNITS CTLB_FAULT_BULK_REBUILD_NOP CTLB_FAULT_BULK_PARBAD_BLIND CTLB_FAULT_MISS_COUNTS_SEEN CTLB_FAULT_BULK_NO_CRC CTLB_FAULT_BULK_CRC_NO_SEG CTLB_FAULT_BULK_NO_LONE CTLB_FAULT_BULK_NO_INFLIGHT CTLB_FAULT_V2_RETRY_REPEATS CTLB_FAULT_V2_CRC_NO_ID CTLB_FAULT_V2_KEEPS_ROWS \
+            CTLB_FAULT_V2_NO_SHELF CTLB_FAULT_V2_PAIR_SHARES_ID CTLB_FAULT_V2_NO_RANK
 ctlbursthost:
-	@gcc -O2 $(HOSTW) -std=c11 tests/ctlbursthost.c -o /tmp/mon_ctlbursthost && /tmp/mon_ctlbursthost > /dev/null
-	@for d in $(CTLB_MUTS); do gcc -O2 -w -std=c11 -D$$d tests/ctlbursthost.c -o /tmp/mon_ctlbursthost_mut \
+	@gcc -O2 $(HOSTW) -std=c11 -I$(CRYPTO) tests/ctlbursthost.c $(CRYPTO)/fec.c -o /tmp/mon_ctlbursthost && /tmp/mon_ctlbursthost > /dev/null
+	@for d in $(CTLB_MUTS); do gcc -O2 -w -std=c11 -D$$d -I$(CRYPTO) tests/ctlbursthost.c $(CRYPTO)/fec.c -o /tmp/mon_ctlbursthost_mut \
 	    || { echo "  FAULT-INJECT BROKEN: -D$$d does not COMPILE"; exit 1; }; \
 	  if /tmp/mon_ctlbursthost_mut > /dev/null 2>&1; then echo "  FAULT-INJECT FAILED: -D$$d passed ctlbursthost"; exit 1; fi; done
 
 # R-C3: during a pairing the ARQ and its ACKs ride the pairing ladder (never a level) — each mutant must FAIL ctlbursttxhost
-CTLBTX_MUTS = CTLB_FAULT_KEYS_OVER_BURSTS CTLB_FAULT_BULK_UNSTAMPED CTLB_FAULT_HOLD_OUTLIVES_TRANS CTLB_FAULT_KEYS_OVER_PTT CTLB_FAULT_KEYS_OVER_DATA CTLB_FAULT_HIST_NO_TYPE CTLB_FAULT_BRACKET_KEYS_IN_ANALOG CTLB_FAULT_MODE_UNDER_LOCK CTLB_FAULT_KEYS_IN_ANALOG CTLB_FAULT_FIRST_FAIL_REFUSES CTLB_FAULT_GIVEUP_PROMOTES CTLB_FAULT_EXCL_GIVEUP_PROMOTES CTLB_FAULT_RESP_OVERWRITE CTLB_FAULT_KEYS_OVER_RX_CALL CTLB_FAULT_DUE_FROM_SERVICE CTLB_FAULT_DUE_BASELINE_STALE CTLB_FAULT_DUE_NEVER_EXPIRES CTLB_FAULT_ARQ_NO_CAP CTLB_FAULT_PAIR_ACK_CLIMBS CTLB_FAULT_PAIR_FROM_ZERO PWR_FAULT_PAIR_TRY_RUNG_ONLY CTLB_FAULT_PAIR_ARQ_LEVEL PWR_FAULT_VLOW_DERIVED
+CTLBTX_MUTS = CTLB_FAULT_BULK_NO_PAR_UNITS CTLB_FAULT_BULK_REBUILD_NOP CTLB_FAULT_KEYS_OVER_BURSTS CTLB_FAULT_BULK_UNSTAMPED CTLB_FAULT_HOLD_OUTLIVES_TRANS CTLB_FAULT_KEYS_OVER_PTT CTLB_FAULT_KEYS_OVER_DATA CTLB_FAULT_HIST_NO_TYPE CTLB_FAULT_BRACKET_KEYS_IN_ANALOG CTLB_FAULT_MODE_UNDER_LOCK CTLB_FAULT_KEYS_IN_ANALOG CTLB_FAULT_FIRST_FAIL_REFUSES CTLB_FAULT_GIVEUP_PROMOTES CTLB_FAULT_EXCL_GIVEUP_PROMOTES CTLB_FAULT_RESP_OVERWRITE CTLB_FAULT_KEYS_OVER_RX_CALL CTLB_FAULT_DUE_FROM_SERVICE CTLB_FAULT_DUE_BASELINE_STALE CTLB_FAULT_DUE_NEVER_EXPIRES CTLB_FAULT_ARQ_NO_CAP CTLB_FAULT_PAIR_ACK_CLIMBS CTLB_FAULT_PAIR_FROM_ZERO PWR_FAULT_PAIR_TRY_RUNG_ONLY CTLB_FAULT_PAIR_ARQ_LEVEL PWR_FAULT_VLOW_DERIVED
 ctlbursttxhost:
-	@gcc -O2 $(HOSTW) -std=c11 tests/ctlbursttxhost.c -o /tmp/mon_ctlbursttxhost && /tmp/mon_ctlbursttxhost > /dev/null
-	@for d in $(CTLBTX_MUTS); do gcc -O2 -w -std=c11 -D$$d tests/ctlbursttxhost.c -o /tmp/mon_ctlbursttxhost_mut \
+	@gcc -O2 $(HOSTW) -std=c11 -I$(CRYPTO) tests/ctlbursttxhost.c $(CRYPTO)/fec.c -o /tmp/mon_ctlbursttxhost && /tmp/mon_ctlbursttxhost > /dev/null
+	@for d in $(CTLBTX_MUTS); do gcc -O2 -w -std=c11 -D$$d -I$(CRYPTO) tests/ctlbursttxhost.c $(CRYPTO)/fec.c -o /tmp/mon_ctlbursttxhost_mut \
 	    || { echo "  FAULT-INJECT BROKEN: -D$$d does not COMPILE"; exit 1; }; \
 	  if /tmp/mon_ctlbursttxhost_mut > /dev/null 2>&1; then echo "  FAULT-INJECT FAILED: -D$$d passed ctlbursttxhost"; exit 1; fi; done
 
-# R-C3: the pump keeps draining past a completed message (a parked header then resets it before delivery)
+# R-C3: the pump keeps draining past a completed message (a parked header then resets it before delivery); the receive log
+# (#145) merges two overs, drops the LOST entry, names the slot's message when the one lost was the shelf's (S3), never holds
 CTLBRX_MUTS = 's/^                    return done;$$//' \
-              's/g_ctlb_rx_msg_0d = g_cbstash_pop_0d;/g_ctlb_rx_msg_0d = g_cd_0d_n;/'
+              's/g_ctlb_rx_msg_0d = g_cbstash_pop_0d;/g_ctlb_rx_msg_0d = g_cd_0d_n;/' \
+              's/^    if (g_rxo_cur.open && (uint32_t)(now - g_rxo_cur.last) > RXO_GAP_MS) rxo_close_();//' \
+              's/if (r->n_lost != lost0) {/if (0) {/' \
+              's/if (r->n_shelved != put0) rxo_lost(sheld0, sk0, ssrc0, 0u);/if (0) ;/' \
+              's/{ return !g_rxo_stop || (int32_t)(k_ticks - g_rxo_stop) < 0; }/{ return 1; }/' \
+              's/^    if (!rxo_on()) return;                                    \/\* R-C3: CTLBRX_MUTS 6 \*\///' \
+              's/^    if (g_rxo_cur.c\[RXO_T_LC\] >= 3u && !g_rxo_cur.c\[RXO_T_HDR\]) tape_note_rxbad();//'
 ctlburstrxhost:
-	@gcc -O2 $(HOSTW) -std=c11 tests/ctlburstrxhost.c -o /tmp/mon_ctlburstrxhost && /tmp/mon_ctlburstrxhost > /dev/null
+	@gcc -O2 $(HOSTW) -std=c11 -I$(CRYPTO) tests/ctlburstrxhost.c $(CRYPTO)/fec.c -o /tmp/mon_ctlburstrxhost && /tmp/mon_ctlburstrxhost > /dev/null
 	@n=0; for m in $(CTLBRX_MUTS); do n=$$((n+1)); sed "$$m" src/network/ctl_burst_rx.inc.c > /tmp/ctlbrx_mut.inc.c; \
 	  if cmp -s src/network/ctl_burst_rx.inc.c /tmp/ctlbrx_mut.inc.c; then echo "  FAULT-INJECT FAILED: ctl_burst_rx mutant $$n did not apply"; exit 1; fi; \
-	  gcc -O2 -w -std=c11 -I. -DCTLBRX_SRC='"/tmp/ctlbrx_mut.inc.c"' tests/ctlburstrxhost.c -o /tmp/mon_ctlburstrxhost_mut \
+	  gcc -O2 -w -std=c11 -I. -DCTLBRX_SRC='"/tmp/ctlbrx_mut.inc.c"' -I$(CRYPTO) tests/ctlburstrxhost.c $(CRYPTO)/fec.c -o /tmp/mon_ctlburstrxhost_mut \
 	    || { echo "  FAULT-INJECT BROKEN: ctl_burst_rx mutant $$n does not COMPILE"; exit 1; }; \
 	  if /tmp/mon_ctlburstrxhost_mut > /dev/null 2>&1; then echo "  FAULT-INJECT FAILED: ctl_burst_rx mutant $$n passed ctlburstrxhost"; exit 1; fi; done
 
 # bpwrxhost: the REAL bpw_rx_ctl (src/hopping/bandplan_wire.inc.c) + mastership + control crypto — the plan handover's
 # receive decisions in BOTH version orders. A refused pairing plan must not be ACKed whichever side is newer.
-BPWRX_MUTS = BPW_FAULT_GRANT_WITHOUT_PLAN BPW_FAULT_STEPDOWN_UNSAVED BPW_FAULT_ADOPT_KEEPS_MASTER BPW_FAULT_NET_TAKE_CC BPW_FAULT_FILE_IN_USE BPW_FAULT_JOIN_SEIZES BPW_FAULT_GRANT_WITHOUT_REG NREG_FAULT_CONFLICT_SILENT BPW_FAULT_FLAGS_DROPPED BPW_FAULT_UNDO_ROLLS_ID BPW_FAULT_ADOPT_KEEPS_HEARD BPW_FAULT_ADOPT_NO_RELAND BPW_FAULT_COMPLETE_STALE_VERSION BPW_FAULT_ADVERT_RAISES_TERM BPW_FAULT_PUSH_ONE_CHECK BPW_FAULT_HO_STARTS_OCCUPIED BPW_FAULT_ADOPT_PER_ADVERT BPW_FAULT_HO_NO_EXCL BPW_FAULT_ABORT_RUNNING_ONLY BPW_FAULT_UNDO_NO_RESTORE BPW_FAULT_PAIR_VERSION_GATED BPW_FAULT_REFUSAL_ACKED BPW_FAULT_REFUSAL_NOT_STICKY BPW_FAULT_REPLAY_ACKED BPW_FAULT_NET_UNCHECKED
+BPWRX_MUTS = BPW_FAULT_GRANT_WITHOUT_PLAN BPW_FAULT_STEPDOWN_UNSAVED BPW_FAULT_ADOPT_KEEPS_MASTER BPW_FAULT_NET_TAKE_CC BPW_FAULT_FILE_IN_USE BPW_FAULT_JOIN_SEIZES BPW_FAULT_GRANT_WITHOUT_REG NREG_FAULT_CONFLICT_SILENT BPW_FAULT_FLAGS_DROPPED BPW_FAULT_UNDO_ROLLS_ID BPW_FAULT_ADOPT_KEEPS_HEARD BPW_FAULT_ADOPT_NO_RELAND BPW_FAULT_COMPLETE_STALE_VERSION BPW_FAULT_ADVERT_RAISES_TERM BPW_FAULT_PUSH_ONE_CHECK BPW_FAULT_HO_STARTS_OCCUPIED BPW_FAULT_ADOPT_PER_ADVERT BPW_FAULT_HO_NO_EXCL BPW_FAULT_ABORT_RUNNING_ONLY BPW_FAULT_UNDO_NO_RESTORE BPW_FAULT_PAIR_VERSION_GATED BPW_FAULT_REFUSAL_ACKED BPW_FAULT_REFUSAL_NOT_STICKY BPW_FAULT_REPLAY_ACKED BPW_FAULT_NET_UNCHECKED BPW_FAULT_JOINER_GROUP_ONLY
 BPWRX_SRC = tests/bpwrxhost.c $(CRYPTO)/control.c $(CRYPTO)/aes256.c $(CRYPTO)/sha256.c $(CRYPTO)/kdf.c $(CRYPTO)/registry.c
 bpwrxhost:
 	@gcc -O2 -w -std=c11 -I. -I$(CRYPTO) $(BPWRX_SRC) -o /tmp/mon_bpwrxhost && /tmp/mon_bpwrxhost > /dev/null
@@ -1546,21 +1554,23 @@ ctlseqhost:
 	  if /tmp/mon_ctlseqhost_mut > /dev/null 2>&1; then echo "  FAULT-INJECT FAILED: -D$$d passed ctlseqhost"; exit 1; fi; done
 
 # R-C3: accepting any proof, or saving before the plan is delivered, must FAIL pairwirehost
-PAIRW_MUTS = PAIRW_FAULT_ARMS_OUTSIDE_DMR PAIR_FAULT_KC_NO_FLAGS PAIR_FAULT_TAG_ANY PAIR_FAULT_COMMIT_EARLY PAIR_FAULT_NOPLAN_NO_QUIET PAIRW_FAULT_PARK_RESAVE PAIR_FAULT_NO_HO_ABORT PAIRW_FAULT_RUNG_RESTARTS PAIRW_FAULT_CONFIRM_RESTARTS PAIRW_FAULT_ANSWER_KEEPS_CLIMBING PAIRW_FAULT_LINGER_NOT_LOW PAIR_FAULT_REFUSAL_IGNORED PAIRW_FAULT_REFUSAL_OUTLIVES PAIR_FAULT_RESTORE_KEYED PAIR_FAULT_RESTORE_NO_BANDMAP PAIR_FAULT_ARM_NO_BANDMAP PAIRW_FAULT_WIZ_SURVIVES_MODE PAIRW_FAULT_UNDECIDED_SILENT PAIRW_FAULT_UNDECIDED_SILENT_JOIN PAIRW_FAULT_MODE_UNDOES_DECIDED PAIRW_FAULT_OFFER_WAITS_QUIET PAIR_FAULT_PARK_RETUNES_OFF_DMR PAIRW_FAULT_REFUSE_ENDS_LINGER PAIRW_FAULT_LINGER_OFF_DMR PAIRW_FAULT_HO_FAIL_AS_MODE PAIRW_FAULT_NOCLOCK_AS_PLAN PAIRW_FAULT_MODE_CHANGE_ALLOWED PAIRW_FAULT_RETUNE_ALLOWED \
+PAIRW_MUTS = PAIRW_FAULT_NO_EXPECT PAIRW_FAULT_LOST_AT_UNKEY PAIRW_FAULT_KEEPS_OLD_FRAME XCH_FAULT_PAIR_NEW_IDENTITY PAIRW_FAULT_ARMS_OUTSIDE_DMR PAIR_FAULT_KC_NO_FLAGS PAIR_FAULT_TAG_ANY PAIR_FAULT_COMMIT_EARLY PAIR_FAULT_NOPLAN_NO_QUIET PAIRW_FAULT_PARK_RESAVE PAIR_FAULT_NO_HO_ABORT PAIRW_FAULT_RUNG_RESTARTS PAIRW_FAULT_CONFIRM_RESTARTS PAIRW_FAULT_ANSWER_KEEPS_CLIMBING PAIRW_FAULT_LINGER_NOT_LOW PAIR_FAULT_REFUSAL_IGNORED PAIRW_FAULT_REFUSAL_OUTLIVES PAIR_FAULT_RESTORE_KEYED PAIR_FAULT_RESTORE_NO_BANDMAP PAIR_FAULT_ARM_NO_BANDMAP PAIRW_FAULT_WIZ_SURVIVES_MODE PAIRW_FAULT_UNDECIDED_SILENT PAIRW_FAULT_UNDECIDED_SILENT_JOIN PAIRW_FAULT_MODE_UNDOES_DECIDED PAIRW_FAULT_OFFER_WAITS_QUIET PAIR_FAULT_PARK_RETUNES_OFF_DMR PAIRW_FAULT_REFUSE_ENDS_LINGER PAIRW_FAULT_LINGER_OFF_DMR PAIRW_FAULT_HO_FAIL_AS_MODE PAIRW_FAULT_NOCLOCK_AS_PLAN PAIRW_FAULT_MODE_CHANGE_ALLOWED PAIRW_FAULT_RETUNE_ALLOWED \
   PAIR_FAULT_TAKE_KEEPS_CC PAIR_FAULT_TAKE_KEEPS_TS PAIR_FAULT_GIVEBACK_KEEPS_TAKE PAIR_FAULT_GIVEBACK_STAYS_DMR PAIR_FAULT_TAKE_NO_REARM \
-  PAIR_FAULT_PARK_NO_GIVEBACK PAIR_FAULT_SWITCH_NEVER_FAILS PAIR_FAULT_CANCEL_MISSES_SWITCH PAIR_FAULT_CHAN_ANY_BAND
+  PAIR_FAULT_PARK_NO_GIVEBACK PAIR_FAULT_SWITCH_NEVER_FAILS PAIR_FAULT_CANCEL_MISSES_SWITCH PAIR_FAULT_CHAN_ANY_BAND \
+  PAIRW_FAULT_CORRUPT_UNSEEN
 # the take-over (Cc 1 / Slot 1, the receive follows it, the give-back on every exit, the FM->DMR start and its
 # failure/cancel) and the operator-set pairing channel: each guard above must FAIL pairwirehost when removed.
 # The join (PAIR_VER 3): both DMR IDs bound in the proofs, a v2 radio said, the inviter re-rooting, a registry refusal
 # ignored, the invite's checks skipped, the registry not sent to the net after a join, the joined root used under the
 # role's index, the inviter "proved" by a message under the joiner's previous key — each must FAIL pairwirehost.
 PAIRW_MUTS += PAIR_FAULT_KC_NO_IDS PAIRW_FAULT_OLDVER_SILENT PAIR_FAULT_JOIN_REROOTS PAIRW_FAULT_REFUSAL_IGNORED \
-  PAIRW_FAULT_INVITE_UNCHECKED PAIRW_FAULT_JOIN_NO_BCAST PAIRW_FAULT_JOIN_IDX_NOT_LIVE PAIRW_FAULT_JOIN_PROVED_BY_MSG
-PAIRW_SRC = tests/pairwirehost.c $(CRYPTO)/sha256.c $(CRYPTO)/kdf.c $(CRYPTO)/aes256.c $(CRYPTO)/kex.c $(CRYPTO)/curve25519.c $(CRYPTO)/pqpair.c
+  PAIRW_FAULT_INVITE_UNCHECKED PAIRW_FAULT_JOIN_NO_BCAST PAIRW_FAULT_JOIN_BCAST_NO_JOINER PAIRW_FAULT_JOIN_IDX_NOT_LIVE PAIRW_FAULT_JOIN_PROVED_BY_MSG
+PAIRW_SRC = tests/pairwirehost.c $(CRYPTO)/sha256.c $(CRYPTO)/kdf.c $(CRYPTO)/aes256.c $(CRYPTO)/kex.c $(CRYPTO)/curve25519.c $(CRYPTO)/pqpair.c $(CRYPTO)/fec.c
 # #129 v4: the hybrid half — each mutant must FAIL pairwirehost (t_pq / t_oldver)
-PAIRW_MUTS += PAIRP_FAULT_V3_NOT_OLD PAIRW_FAULT_PQ_NO_TRAILER PAIRW_FAULT_PQ_REPLY_NO_CT PAIRW_FAULT_PQ_PARTIAL \
+PAIRW_MUTS += PAIRP_FAULT_V3_NOT_OLD PAIRW_FAULT_PQ_NO_TRAILER PAIRW_FAULT_PQ_REPLY_NO_CT PAIRW_FAULT_PQ_PARTIAL PAIRW_FAULT_PQ_NO_PAR CTLB_FAULT_BULK_REBUILD_NOP \
               PAIRW_FAULT_PQ_ROOT_IGNORES_KEM PAIRW_FAULT_PQ_OUTLIVES PAIRW_FAULT_REREPLY_FROM_START PAIRW_FAULT_CONFQUIET_FROM_REQUEST \
-              PAIRW_FAULT_REPLY_AFTER_CONFIRM PAIRW_FAULT_PQT_AIR_END PAIRW_FAULT_PAKE_AFTER_BLOB PAIRW_FAULT_HO_STALE
+              PAIRW_FAULT_REPLY_AFTER_CONFIRM PAIRW_FAULT_PQT_AIR_END PAIRW_FAULT_PAKE_AFTER_BLOB PAIRW_FAULT_HO_STALE \
+              PAIRW_FAULT_JOIN_HO_RUNS_ON PAIRW_FAULT_CTL_OLDVER_SILENT
 pairwirehost:
 	@gcc -O2 $(HOSTW) -std=c11 -I$(CRYPTO) $(PAIRW_SRC) -o /tmp/mon_pairwirehost && /tmp/mon_pairwirehost > /dev/null
 	@for d in $(PAIRW_MUTS); do \
@@ -1590,8 +1600,7 @@ CTLM_MUTS = \
   's/      if (v == AESFH_RW_DUP) { g_ctlm_dup++; g_ctlm_rej_type = t; return 0; }/      if (v == AESFH_RW_DUP) { g_ctlm_dup++; return 0; }/' \
   's/          g_ctlm_last_authentic = 0;                           \/\* no ACK \*\//          (void)0;/' \
   's/if (idx != nid_my_idx(v3lease_role())) return CTLM_ENC_IDX;/if (idx != (uint16_t)v3lease_role()) return CTLM_ENC_IDX;/' \
-  's/if (ctlm_last_block_flagged()) g_ctlm_rej_air++; else g_ctlm_rej_auth++;/g_ctlm_rej_auth++;/' \
-  's/(1u << (g_ctlb_rx.want - 1u))/(1u << 0)/' \
+  's/g_ctlm_rejpar = ctlb_rx_rebuilt(\&g_ctlb_rx); }/g_ctlm_rejpar = 0u; }/' \
   's/^    g_ctlm_last_authentic = 0;$$/    (void)0;/' \
   's/g_ctlm_nospace++; g_ctlm_last_authentic = 0; return 0;/g_ctlm_nospace++; return 0;/' \
   's/^        g_ctlm_last_authentic = 0;                             \/\*/        (void)0; \/\*/' \
@@ -1599,7 +1608,9 @@ CTLM_MUTS = \
   's/    if (!v3lease_assigned())  return CTLM_ENC_NOROLE;/    (void)v3lease_assigned;/' \
   's/    if (ctl_seq_exhausted())  return CTLM_ENC_CTR_OUT;/    (void)ctl_seq_exhausted;/' \
   's/    else if (w == CTLM_ENC_NOROLE) g_ctlm_enc_norole++;/    else if (w == CTLM_ENC_NOROLE) g_ctlm_enc_norole += 2;/' \
-  's/if (xch_busy(XCH_PAIR_REPLY) \&\& pair_msg_proves())/if (xch_busy(XCH_PAIR_REPLY))/'
+  's/if (xch_busy(XCH_PAIR_REPLY) \&\& pair_msg_proves())/if (xch_busy(XCH_PAIR_REPLY))/' \
+  's/    if (g_ctlm_oldver_tk \&\& (uint32_t)(now - g_ctlm_oldver_tk) < CTLM_OLDVER_NOTE_MS) return;/    (void)0;/' \
+  's/    ui_notify(UI_WARN, "OLD RADIO: NEEDS UPDATE");/    (void)0;/'
 ctlmsghost:
 	@gcc -O2 $(HOSTW) -std=c11 -I$(CRYPTO) tests/ctlmsghost.c $(CRYPTO)/control.c $(CRYPTO)/sha256.c $(CRYPTO)/aes256.c $(CRYPTO)/kdf.c $(CRYPTO)/replay_window.c -o /tmp/mon_ctlmsghost && /tmp/mon_ctlmsghost > /dev/null
 	@n=0; for m in $(CTLM_MUTS); do n=$$((n+1)); sed "$$m" src/network/ctl_msg.inc.c > /tmp/ctlm_mut.inc.c; \
@@ -1611,7 +1622,7 @@ ctlmsghost:
 	  for d in AESFH_RW_FAULT_NO_WINDOW AESFH_RW_FAULT_EVICT AESFH_RW_FAULT_DUP_NEW; do \
 	    gcc -O2 -w -std=c11 -I. -I$(CRYPTO) -D$$d tests/ctlmsghost.c $(CRYPTO)/control.c $(CRYPTO)/sha256.c $(CRYPTO)/aes256.c $(CRYPTO)/kdf.c $(CRYPTO)/replay_window.c -o /tmp/mon_ctlmsghost_mut || { echo "  FAULT-INJECT BROKEN: $$d does not compile"; exit 1; }; \
 	    if /tmp/mon_ctlmsghost_mut > /dev/null 2>&1; then echo "  FAULT-INJECT FAILED: -D$$d (the replay window) passed ctlmsghost"; exit 1; fi; n=$$((n+1)); done; \
-	  echo "ctlmsghost: OK — $$n mutants (the per-sender replay window: no window, a current sender evicted, a duplicate processed; a duplicate not ACKed, a duplicate's type not kept for the withhold, a below-window counter ACKed; encrypted control gated on the role, not the granted index; a refused handover chunk still ACKed; exemption for every type, no exemption, stale/oow not marked as clock skew, mark never ages; air damage counted as auth, wrong block judged; a length reject in no category, the reject snapshot cut to the derived length; stale authentic verdict, nospace ACKed; stale ACKed, C4 refused resend ACKed, K2-3 encrypted send with no v3 role, K17-2 own index accepted (supersedes K16-4), K17-1 replay table keyless, C18-5 a peer sharing our index unsaid; a join's reply beacon ended by another net's message) all FAIL"
+	  echo "ctlmsghost: OK — $$n mutants (the per-sender replay window: no window, a current sender evicted, a duplicate processed; a duplicate not ACKed, a duplicate's type not kept for the withhold, a below-window counter ACKed; encrypted control gated on the role, not the granted index; a refused handover chunk still ACKed; exemption for every type, no exemption, stale/oow not marked as clock skew, mark never ages; air damage counted as auth, wrong block judged; a length reject in no category, the reject snapshot cut to the derived length; stale authentic verdict, nospace ACKed; stale ACKed, C4 refused resend ACKed, K2-3 encrypted send with no v3 role, K17-2 own index accepted (supersedes K16-4), K17-1 replay table keyless, C18-5 a peer sharing our index unsaid; a join's reply beacon ended by another net's message; #146 S4 an old radio said at every airing, an old radio unsaid) all FAIL"
 
 burstroutecheck:
 	@python3 ../../tools/check_burst_route.py

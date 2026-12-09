@@ -330,7 +330,12 @@ static void pb_note_caller(uint32_t dmr_id) { g_pb_caller_ms = g_menu_ms; g_pb_c
 
 /* A confirmed pairing (pair_decide) starts a new net: its indexes mean other radios, so the roster and the store are
  * cleared; then each radio announces itself (background, 2 airings) once `delay_ms` has passed — the caller's linger on
- * the rendezvous — so both are back on the net's channel to hear it. Time sync then keeps the names current. */
+ * the rendezvous — so both are back on the net's channel to hear it. Time sync then keeps the names current.
+ * pair_decide runs only where the exchange loaded a root (pair_hold): both sides of a pairing, and a join's JOINER. A
+ * join's inviting master loads none — its net is unchanged (pair_complete; pairwirehost t_join, PAIR_FAULT_JOIN_REROOTS)
+ * — so it never gets here, and its roster and heard hours survive every join; the joiner learns its name from its own
+ * time sync. (#156, 2026-12-08: a suspected clear of the master's roster was read into this function from the source;
+ * it never happens — HW controls on cc0a56fc kept the master's roster 2/2 — and its guard, 6161bc44, was reverted.) */
 static void pb_clear(void)
 {
     pb_init();

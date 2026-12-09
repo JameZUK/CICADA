@@ -82,7 +82,9 @@ static struct { uint32_t src; } g_ctlb_rx;
 static int g_refuse_calls, g_plan_refused, g_plan_arrived;
 static void ctlb_resp_refuse(void){ g_refuse_calls++; }
 static int g_capture; static void air_capture(const uint8_t *m, unsigned n);
-static int  ctlb_send_arq_upto(const uint8_t *m, unsigned n, uint32_t to, uint8_t upto){ (void)to;(void)upto; if (g_capture) air_capture(m, n); return 1; }
+static uint32_t g_arq_to; static unsigned g_arq_n; static uint8_t g_arq_type;   /* the last individual send (#155) */
+static int  ctlb_send_arq_upto(const uint8_t *m, unsigned n, uint32_t to, uint8_t upto){ (void)upto; g_arq_to = to; g_arq_n++; g_arq_type = m[0];
+    if (g_capture) air_capture(m, n); return 1; }
 /* the group sends (the registry's pages, a grant) are recorded by type, in order */
 static uint8_t g_grp_type[16]; static unsigned g_grp_n; static uint8_t g_grp_msg[4][AESFH_CTRL_MAX]; static unsigned g_grp_len[4];
 static int  ctlb_tx_message(const uint8_t *m, unsigned n, uint32_t tg, uint32_t id, int g){ (void)tg;(void)id;(void)g;
@@ -550,13 +552,18 @@ static void t_reg_bcast(void)
     reg_as(0u, ID_A, M2, 2u, 2u);
     memset(&g_bp, 0, sizeof g_bp);                       /* no hop plan at all */
     g_bpw_ho = 0u; g_bpw_pair_due = 0u; g_bpw_grant_due = 0u;
-    nreg_bcast_soon(1000u, 0u); g_grp_n = 0u;
+    nreg_bcast_soon(1000u, 0u, 0x2310AAu); g_grp_n = 0u; g_arq_n = 0u; g_arq_to = 0u;
     bpw_service(g_menu_ms);
-    CK(g_grp_n == 0u, "not before it is due");
+    CK(g_grp_n == 0u && g_arq_n == 0u, "not before it is due");
     g_menu_ms += 1000u; bpw_service(g_menu_ms);
     CK(g_grp_n == 1u && g_grp_type[0] == AESFH_CT_CFG_REG, "★ due: the registry goes to the net, with no hop plan (%u)", g_grp_n);
+    CK(g_arq_n == 1u && g_arq_to == 0x2310AAu && g_arq_type == AESFH_CT_CFG_REG && g_nreg_bcast_to == 0u,
+       "★ #155 ...and to the joiner itself, under the ARQ, once (sends %u to %06x)", g_arq_n, g_arq_to);
     g_menu_ms += NREG_BCAST_GAP_MS; bpw_service(g_menu_ms); bpw_service(g_menu_ms + NREG_BCAST_GAP_MS);
-    CK(g_grp_n == NREG_BCAST_TRIES, "twice in all (%u)", g_grp_n);
+    CK(g_grp_n == NREG_BCAST_TRIES && g_arq_n == 1u, "twice in all to the net, once to the joiner (%u, %u)", g_grp_n, g_arq_n);
+    /* `plan net send`: the net only — no joiner named, none sent under the ARQ */
+    nreg_bcast_soon(0u, 1u, 0u); g_grp_n = 0u; g_arq_n = 0u; bpw_service(g_menu_ms + 2u * NREG_BCAST_GAP_MS);
+    CK(g_grp_n == 1u && g_arq_n == 0u, "#155 a send with no joiner: the net only (%u, %u)", g_grp_n, g_arq_n);
 }
 
 

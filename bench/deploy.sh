@@ -41,7 +41,6 @@ scp -q "$repo/firmware/tools/mon_client.py" "$host:$dir/monitor/mon_client.py"
 tools="
 tools/benchlib.py
 tools/private_ref.py
-tools/usb_portpower.py
 bench/oracle_prefill.py
 tools/iocap_stream.py
 tools/iqpower.py

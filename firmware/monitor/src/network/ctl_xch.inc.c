@@ -120,6 +120,11 @@ typedef struct {
                                * 13/13 aired CRC-intact on the HackRF, 0 assembled. */
     const struct ctlb_bulk_tail *(*bulk)(void);   /* may be 0: a blob aired after the message in the same over, asked
                                * for at each airing (#129: the hybrid pairing's ML-KEM key or ciphertext); 0 back = none */
+    uint8_t      pns;         /* 0: each airing a new message (a fresh N(S)). Else the message's fixed identity (#146 S3:
+                               * a pairing frame, CTLB_NS_PAIR | its kind): every airing, of this job and of later jobs of
+                               * the same frame, adds rows to one message at the receiver */
+    uint8_t     *air;         /* with pns: the frame's airing counter, owned by the requester (a session's), advanced per
+                               * airing — each airing carries the next fresh parity rows */
 } xch_spec;
 
 #define XCH_EOC_MAX_MS 30000u   /* a reply waits this long for its asker's end of call, then is dropped */
@@ -316,6 +321,12 @@ static void xch_service(void)
         {   const struct ctlb_bulk_tail *bt = 0;
 #ifndef XCH_FAULT_BULK_IGNORED          /* R-C3: the job's bulk tail never airs -> xchhost FAILS */
             if (j->s.bulk) bt = j->s.bulk();
+#endif
+#ifndef XCH_FAULT_PAIR_NEW_IDENTITY     /* R-C3: a fixed-identity job airs as a new message each time -> pairwirehost t_s3_identity FAILS */
+            if (j->s.pns)
+                ok = ctlb_tx_frame(msg, n, j->s.dst, g_dmr_id, j->s.group, pl1, bt, j->s.pns,
+                                   j->s.air ? (*j->s.air)++ : (uint8_t)j->done);
+            else
 #endif
             ok = bt ? ctlb_tx_message_bulk(msg, n, j->s.dst, g_dmr_id, j->s.group, pl1, bt)
                     : ctlb_tx_message_pl1(msg, n, j->s.dst, g_dmr_id, j->s.group, pl1); }

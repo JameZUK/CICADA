@@ -120,11 +120,17 @@ static unsigned g_host_bulk_tx; static const struct ctlb_bulk_tail *g_host_bulk_
 static int ctlb_tx_message_bulk(const uint8_t *m, unsigned l, uint32_t d, uint32_t s, int g, uint8_t pl1,
                                 const struct ctlb_bulk_tail *bt)
 { g_host_bulk_tx++; g_host_bulk_last = bt; return ctlb_tx_message_pl1(m, l, d, s, g, pl1); }
+static int ctlb_tx_frame(const uint8_t *m, unsigned l, uint32_t d, uint32_t s, int g, uint8_t pl1,
+                         const struct ctlb_bulk_tail *bt, uint8_t ns, uint8_t air)
+{ (void)ns; (void)air; return bt ? ctlb_tx_message_bulk(m, l, d, s, g, pl1, bt) : ctlb_tx_message_pl1(m, l, d, s, g, pl1); }
 #include "ctl_xch.inc.c"
 static unsigned rb_build(uint8_t *m, uint8_t lvl, uint16_t t) { (void)lvl; (void)t; m[0] = 0x50u; return 45u; }
 static uint16_t g_radio_rssi;   /* stub: ctlb_rx_route77 latches the per-message RSSI (mode_dmr.inc.c) */
 static void rssi_trace_burst(void) { }   /* stub: the sampling trace lives in mode_dmr.inc.c */
 static uint16_t rssi_trace_freeze(uint16_t l) { return l; } static void rssi_trace_print(void) { }   /* stubs */
+static void tape_note_rxbad(void){}         /* stub: `sct tape rxbad`'s trigger (sct.inc.c) */
+static uint32_t mon_irq_save(void){ return 0u; }              /* stub: IRQ guard (mon.h) — the receive log claims its slot under it */
+static void mon_irq_restore(uint32_t s){ (void)s; }
 #include "ctl_burst_rx.inc.c"
 static int g_host_rtc_ok = 1;           /* stub: rtc_plausible (rtc_hop.inc.c in firmware) */
 static int rtc_plausible(void) { return g_host_rtc_ok; }
@@ -159,7 +165,7 @@ static int echo_rx_ctl(uint8_t t, uint16_t i, const uint8_t *m, unsigned l){ (vo
 static void echo_cmd(int c, char *v[]){ (void)c;(void)v; }
 static void ctlb_bulk_cmd(int c, char *v[]){ (void)c;(void)v; }   /* `ctl bulk` (ctl_bulk.inc.c) */
 static void reset(void)
-{ aesfh_rw_init(&g_ctlm_rw); g_ctlm_dup=0; g_call_rx_n=0; g_ctlm_rej_type=0; g_ctlm_rej_idx=0; g_ctlm_rej_ctr=0; g_ctlm_rej_hw=0; g_ctlm_ok=g_ctlm_reject=g_ctlm_noseed=g_ctlm_nospace=0; g_ctlm_rej_auth=g_ctlm_rej_replay=0; g_ctlm_rej_air=0; g_ctlm_rej_len=0;
+{ aesfh_rw_init(&g_ctlm_rw); g_ctlm_dup=0; g_call_rx_n=0; g_ctlm_rej_type=0; g_ctlm_rej_idx=0; g_ctlm_rej_ctr=0; g_ctlm_rej_hw=0; g_ctlm_ok=g_ctlm_reject=g_ctlm_noseed=g_ctlm_nospace=0; g_ctlm_rej_auth=g_ctlm_rej_replay=0; g_ctlm_rej_len=0;
   g_ctlm_last_type=0; g_notify=0; g_tx_calls=0; g_ctlm_rej_stale=0; g_rtc_stub=0;
   g_ctlm_ts_oow=0; g_ctlm_last_oow=0; g_ctlm_last_ctr=0; g_ctlm_skew_any=0; g_ctlm_skew_tk=0;
   for(unsigned i=0;i<32;i++) g_hseed[i]=(uint8_t)(0xA0+i); }
@@ -218,38 +224,30 @@ static void t_authentic(void)
     }
     CK(g_ctlm_reject == (uint32_t)n, "every tamper counted (%u of %u)", g_ctlm_reject, (unsigned)n);
 
-    /* a refused message keeps a snapshot of which blocks the SCT flagged — so a CMAC failure can be told apart: flag!=0 =
-     * the SCT saw the damage, flag==0 = bit errors it did not catch. */
+    /* a refused message keeps a snapshot of the transport's view of it — its rows k and whether parity rebuilt it (#146) */
     reset();
     n = build(msg, AESFH_CT_PRESENCE, 7, 500, 8);
     { uint8_t t[AESFH_CTRL_MAX]; memcpy(t,msg,n); t[n-1] ^= 0x10u;
-      g_ctlb_rx.seen = 0x000Fu; g_ctlb_rx.flagged = 0x0008u;          /* last block came in bit-6 */
+      g_ctlb_rx.k = 4u; g_ctlb_rx.par = 1u;
       CK(ctlm_open(t,(unsigned)n,&type,&idx,pay,&plen) == 0, "tampered message refused");
-      CK(g_ctlm_rejseen == 0x000Fu && g_ctlm_rejflag == 0x0008u,
-         "★ the refusal snapshots seen AND flag (seen=0x%x flag=0x%x)", g_ctlm_rejseen, g_ctlm_rejflag);
-      g_ctlb_rx.flagged = 0x0000u;
-      CK(ctlm_open(msg,(unsigned)n,&type,&idx,pay,&plen) == 1 && g_ctlm_rejflag == 0x0008u,
-         "★ a later GOOD message leaves the refusal snapshot alone"); }
+      CK(g_ctlm_rejk == 4u && g_ctlm_rejpar == 1u, "★ the refusal snapshots k AND par (k=%u par=%u)", g_ctlm_rejk, g_ctlm_rejpar);
+      g_ctlb_rx.par = 0u;
+      CK(ctlm_open(msg,(unsigned)n,&type,&idx,pay,&plen) == 1 && g_ctlm_rejpar == 1u,
+         "★ a later GOOD message leaves the refusal snapshot alone");
+      g_ctlb_rx.k = 0u; }
 
-    /* the CMAC failure classified by the SCT's verdict on the last block (its whole-message CRC-32) */
+    /* a CMAC failure is auth (#146: every row is CRC-checked before a message is rebuilt, so air damage is a lost row) */
     reset();
     n = build(msg, AESFH_CT_PRESENCE, 7, 510, 8);
     { uint8_t t[AESFH_CTRL_MAX]; memcpy(t,msg,n); t[3] ^= 0x04u;
-      g_ctlb_rx.want = 4u; g_ctlb_rx.seen = 0x000Fu; g_ctlb_rx.flagged = 0x0008u;   /* block 3 of 4 = the last */
-      CK(ctlm_open(t,(unsigned)n,&type,&idx,pay,&plen) == 0 && g_ctlm_rej_air == 1 && g_ctlm_rej_auth == 0,
-         "★ #313 CMAC failure + LAST block flagged = AIR damage, not auth (air=%u auth=%u)", g_ctlm_rej_air, g_ctlm_rej_auth);
-      g_ctlb_rx.flagged = 0x0001u;                                      /* only an earlier block flagged */
-      CK(ctlm_open(t,(unsigned)n,&type,&idx,pay,&plen) == 0 && g_ctlm_rej_auth == 1 && g_ctlm_rej_air == 1,
-         "★ #313 an earlier block's flag is not the CRC-32 verdict -> AUTH (air=%u auth=%u)", g_ctlm_rej_air, g_ctlm_rej_auth);
-      g_ctlb_rx.flagged = 0x0008u;
-      CK(ctlm_open(msg,(unsigned)n,&type,&idx,pay,&plen) == 1 && g_ctlm_rej_air == 1,
-         "★ #313 counted only: an AUTHENTIC message with the last block flagged is still ACCEPTED (stock's decision)");
-      g_ctlb_rx.want = 0u; g_ctlb_rx.seen = 0u; g_ctlb_rx.flagged = 0u; }
+      CK(ctlm_open(t,(unsigned)n,&type,&idx,pay,&plen) == 0 && g_ctlm_rej_auth == 1,
+         "★ a CMAC failure is counted auth (auth=%u)", g_ctlm_rej_auth);
+      CK(ctlm_open(msg,(unsigned)n,&type,&idx,pay,&plen) == 1, "the authentic message is accepted"); }
     /* a length reject is classified (len=), never only counted in `reject` */
     reset();
     n = build(msg, AESFH_CT_PRESENCE, 7, 511, 8);
-    CK(ctlm_open(msg,(unsigned)n - 1u,&type,&idx,pay,&plen) == 0 && g_ctlm_rej_len == 1 && g_ctlm_rej_air == 0 && g_ctlm_rej_auth == 0,
-       "★ #464 a message shorter than its header's plen = len=1 (len=%u air=%u auth=%u)", g_ctlm_rej_len, g_ctlm_rej_air, g_ctlm_rej_auth);
+    CK(ctlm_open(msg,(unsigned)n - 1u,&type,&idx,pay,&plen) == 0 && g_ctlm_rej_len == 1 && g_ctlm_rej_auth == 0,
+       "★ #464 a message shorter than its header's plen = len=1 (len=%u auth=%u)", g_ctlm_rej_len, g_ctlm_rej_auth);
     CK(ctlm_open(msg,4u,&type,&idx,pay,&plen) == 0 && g_ctlm_rej_len == 2,
        "★ #464 a message shorter than HDR+TAG = len=2 (len=%u)", g_ctlm_rej_len);
     CK(g_ctlm_reject == 2u, "★ #464 both counted in reject too (reject=%u)", g_ctlm_reject);
@@ -313,8 +311,8 @@ static void t_replay(void)
 static void t_n_senders(void)
 {
     uint8_t msg[AESFH_CTRL_MAX], a[AESFH_CTRL_MAX], pay[64], plen, type; uint16_t idx; size_t n, na;
-    #define LOAD(m, len) do{ memset(&g_ctlb_rx,0,sizeof g_ctlb_rx); memcpy(g_ctlb_rx.buf,(m),(len)); \
-        g_ctlb_rx.want = (uint8_t)(((len) + 9u) / 10u); g_ctlb_resp_cand.pend = 1; g_ctlb_resp_cand.dst = 0x55; }while(0)
+    #define LOAD(m, ln_) do{ memset(&g_ctlb_rx,0,sizeof g_ctlb_rx); memcpy(g_ctlb_rx.buf,(m),(ln_)); \
+        g_ctlb_rx.len = (uint8_t)((((ln_) + 7u) / 8u) * 8u);   /* v2 delivers k rows of 8 B */ g_ctlb_resp_cand.pend = 1; g_ctlb_resp_cand.dst = 0x55; }while(0)
     /* the ARQ: CALL A (counter 1000) is lost; the sender's next 75 counters (37.5 s at two a second) arrive; A's re-air
      * still arrives inside the window — processed once, ACKed; its later re-airs ACKed and never processed again */
     reset(); g_ctlb_resp_due.pend = 0; g_ctlb_resp_due_n = 0;
@@ -499,7 +497,7 @@ static void t_rejsnap_deliver(void)
     n = build(msg, AESFH_CT_PRESENCE, 7, 520, 8);                 /* 9+8+8 = 25 B */
     msg[n - 1u] ^= 0x01u;                                          /* a broken tag: refused */
     memset(&g_ctlb_rx, 0, sizeof g_ctlb_rx); memcpy(g_ctlb_rx.buf, msg, n);
-    g_ctlb_rx.want = (uint8_t)((n + 9u) / 10u + 1u);              /* one block more than the message, as a frame delivers */
+    g_ctlb_rx.len = (uint8_t)(((n + 7u) / 8u) * 8u);              /* v2 (#146) delivers whole 8-byte rows past the message */
     dl = ctlb_rx_len(&g_ctlb_rx);
     for (i = (unsigned)n; i < dl; i++) g_ctlb_rx.buf[i] = (uint8_t)(0xA0u + i);
     (void)ctlm_deliver();
@@ -574,8 +572,8 @@ static void t_ack_after_auth(void)
     uint8_t msg[AESFH_CTRL_MAX]; size_t n;
     reset();
     n = build(msg, AESFH_CT_PRESENCE, 7, 900, 8);
-    #define LOAD(m, len) do{ memset(&g_ctlb_rx,0,sizeof g_ctlb_rx); memcpy(g_ctlb_rx.buf,(m),(len)); \
-        g_ctlb_rx.want = (uint8_t)(((len) + 9u) / 10u); g_ctlb_resp_cand.pend = 1; g_ctlb_resp_cand.dst = 0x55; }while(0)
+    #define LOAD(m, ln_) do{ memset(&g_ctlb_rx,0,sizeof g_ctlb_rx); memcpy(g_ctlb_rx.buf,(m),(ln_)); \
+        g_ctlb_rx.len = (uint8_t)((((ln_) + 7u) / 8u) * 8u);   /* v2 delivers k rows of 8 B */ g_ctlb_resp_cand.pend = 1; g_ctlb_resp_cand.dst = 0x55; }while(0)
     { xch_spec rs; memset(&rs, 0, sizeof rs); rs.build = rb_build; rs.tries = 2u;
       xch_request(XCH_PAIR_REPLY, &rs); }          /* a pairing REPLY job still to air */
     g_ctlm_beacon_quieted = 0; g_ctlb_resp_due.pend = 0; g_ctlb_resp_withheld = 0; g_ctlb_resp_due_n = 0;
@@ -647,7 +645,7 @@ static void t_ack_after_auth(void)
 static void t_refuse(void)
 {
     uint8_t msg[AESFH_CTRL_MAX]; size_t n;
-    #define LOAD(m, len, cand) do{ memset(&g_ctlb_rx,0,sizeof g_ctlb_rx); memcpy(g_ctlb_rx.buf,(m),(len));         g_ctlb_rx.want = (uint8_t)(((len) + 9u) / 10u); g_ctlb_resp_cand.pend = (cand); g_ctlb_resp_cand.dst = 0x55; }while(0)
+    #define LOAD(m, ln_, cand) do{ memset(&g_ctlb_rx,0,sizeof g_ctlb_rx); memcpy(g_ctlb_rx.buf,(m),(ln_));         g_ctlb_rx.len = (uint8_t)((((ln_) + 7u) / 8u) * 8u);   /* v2 delivers k rows of 8 B */ g_ctlb_resp_cand.pend = (cand); g_ctlb_resp_cand.dst = 0x55; }while(0)
     reset(); g_ctlb_resp_due.pend = 0; g_ctlb_resp_due_n = 0; g_ctlb_resp_refused = 0;
     n = build(msg, AESFH_CT_CFG_CHUNK, 7, 910, 8);
     g_host_bpw_refuse = 0; LOAD(msg, n, 1); (void)ctlm_deliver();
@@ -681,10 +679,33 @@ static void t_refuse(void)
     #undef LOAD
 }
 
+/* #146 S4: a radio still on transport v1 heard (its headers counted oldver=, nothing decoded) — said on the panel and the
+ * console when the count moves, at most once per CTLM_OLDVER_NOTE_MS: an old radio keeps airing its time sync and presence,
+ * and each airing must not beep. A move inside the quiet window is said when the window has passed. */
+static void t_oldver_note(void)
+{
+    unsigned n0 = g_notify;
+    ctlm_oldver_service();
+    CK(g_notify == n0, "nothing heard: nothing said (notify +%u)", g_notify - n0);
+    g_ctlb_rx.n_oldver++; ctlm_oldver_service();
+    CK(g_notify == n0 + 1u, "★ a v1 header heard: said (notify +%u)", g_notify - n0);
+    ctlm_oldver_service();
+    CK(g_notify == n0 + 1u, "★ ...and not again while the count stands still (notify +%u)", g_notify - n0);
+    g_ctlb_rx.n_oldver++; k_ticks += 1000u; ctlm_oldver_service();
+    CK(g_notify == n0 + 1u, "★ the old radio's next airing, inside the quiet window: not said (notify +%u)", g_notify - n0);
+    k_ticks += CTLM_OLDVER_NOTE_MS; ctlm_oldver_service();
+    CK(g_notify == n0 + 2u, "★ ...said once the window has passed (notify +%u)", g_notify - n0);
+    CK(g_ctlm_oldver_said == g_ctlb_rx.n_oldver, "#154 `ctl` oldver-said= is the count last said (%u of %u)",
+       (unsigned)g_ctlm_oldver_said, (unsigned)g_ctlb_rx.n_oldver);
+    k_ticks += CTLM_OLDVER_NOTE_MS; ctlm_oldver_service();
+    CK(g_notify == n0 + 2u, "...and a window with nothing new heard says nothing (notify +%u)", g_notify - n0);
+}
+
 int main(void)
 {
     t_authentic(); t_replay_per_key(); t_replay(); t_fresh(); t_ts_oow(); t_refusals(); t_fits(); t_rejsnap_deliver(); t_padded(); t_send_route(); t_ack_after_auth(); t_n_senders();
     t_refuse();
+    t_oldver_note();
     if (fails) { printf("ctlmsghost: %d FAILED\n", fails); return 1; }
     printf("ctlmsghost: all checks passed (%u replay senders x %u counters, real AES-CMAC)\n", AESFH_RW_SENDERS, AESFH_RW_BITS);
     return 0;

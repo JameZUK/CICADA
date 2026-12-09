@@ -63,6 +63,7 @@ static void wdt_kick(void){}
 /* lc77_note routes data-class 0x77 bursts to the control-burst park (ctlb_rx_route77, ctl_burst_rx.inc.c — a file this host
  * test does not include). Stubbed inert: the routing is not what these tests measure. */
 static void ctlb_rx_route77(const uint8_t *b, int n){ (void)b; (void)n; }
+static void rxo_touch(uint8_t what){ (void)what; }   /* stub: the receive log (ctl_burst_rx.inc.c) */
 static void wdt_kick_now(void){}
 static void console_loop_alive(void){}   /* stub: the paused byte wait's beat (kernel.inc.c) */
 static void usb_cdc_poll(void){}

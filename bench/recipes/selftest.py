@@ -2322,6 +2322,56 @@ def _t39_delivery(bc, silent_set=None):
     return out
 
 
+def _t39_knob_prompt(bc):
+    """knob_check through a real RadioMon (the client stubbed): [] when a lost reply is re-asked, never judged. 2026-12-08
+    06:24Z (#158): a hub drop 0.2 s after `rf apccap` was written lost the reply; RadioMon had no last_prompt, knob_check's
+    default judged the empty reply WHOLE -> "NOT SUPPORTED BY THIS BUILD" -> the teardown called the run unsafe."""
+    import types
+    import mon_client
+    out, sent, script = [], [], {}
+    whole = [kc for kc, _e, _f, r_ in bc.RF_KNOB_DEFAULTS if r_ == "both"]
+    if not whole:
+        return ["T39 SELFTEST BROKEN: no knob is checked on every radio (role 'both') — nothing to drive"]
+    kc, exp, fix = [(k, e, f) for k, e, f, r_ in bc.RF_KNOB_DEFAULTS if k == whole[0]][0]
+    class _Stub:
+        def __init__(self, port): self.last_prompt, self.last_raw = False, b""
+        def cmd(self, c, **kw):
+            sent.append(c)
+            q = script.get(c)
+            step = q.pop(0) if q else (exp, True)
+            if isinstance(step, Exception):
+                raise step
+            txt, self.last_prompt = step
+            self.last_raw = txt.encode() + (b"\r\n> " if self.last_prompt else b"")
+            return txt
+    saved = (mon_client.Mon, bc.resolve, bc.time, bc._ACTIVE_RUN[0], bc._SILENT)
+    try:
+        mon_client.Mon = _Stub
+        bc.resolve = lambda s_: "/dev/ttyT39"
+        bc.time = types.SimpleNamespace(sleep=lambda s_: None, time=saved[2].time)
+        bc._ACTIVE_RUN[0] = None
+        bc._SILENT = set()
+        lost = ("", False)
+        cases = [   # (name, the knob's replies in order, want ok, want sends of the knob, a line that must appear)
+            ("a whole default reply", [(exp, True)], True, 1, None),
+            ("a reply lost to a port drop, then whole", [lost, (exp, True)], True, 2, None),
+            ("a read error, then whole", [OSError("device disconnected"), (exp, True)], True, 2, None),
+            ("lost three times", [lost, lost, lost], False, 3, "UNREADABLE"),
+        ]
+        for name, sc, want_ok, want_n, must in cases:
+            del sent[:]; script.clear(); script[kc] = list(sc)
+            logs = []
+            ok = bc.knob_check(bc.RadioMon("t39"), logs.append, "t39", restore=True, role="t39")
+            n = sent.count(kc)
+            if ok != want_ok or n != want_n or fix in sent or any("NOT SUPPORTED" in l for l in logs) \
+                    or (must and not any(must in l for l in logs)):
+                out.append("T39 knob read-back: %s -> ok=%r, %d send(s) of `%s` (want ok=%r, %d), fix sent=%r, logs=%r"
+                           % (name, ok, n, kc, want_ok, want_n, fix in sent, logs))
+    finally:
+        mon_client.Mon, bc.resolve, bc.time, bc._ACTIVE_RUN[0], bc._SILENT = saved
+    return out
+
+
 def t39_port_wait(bc):
     """A console client is built on benchctl.port_wait — resolve, the bounded re-enumeration wait mon() uses, and a
     BenchError — never on a bare resolve() that hands the client None (2026-12-02 21:40Z: con's keying preparation
@@ -2372,6 +2422,35 @@ def t39_port_wait(bc):
         elif not _bare_mon(bsrc.replace(anchor, mutant, 1)):
             out.append("T39 the RadioMon scan MISSED a mutant (%s)" % what)
     out += _t39_delivery(bc)
+    out += _t39_knob_prompt(bc)
+    # FAULT INJECTION (#158): a _cmd_delivered that does not hand the reply's prompt state to its RadioMon must FAIL the
+    # knob read-back check (a whole reply then never reads as whole), and so must a RadioMon with no prompt state at all
+    # read by a knob_check that assumes "whole" when it cannot tell (the 2026-12-08 06:24Z fault, both halves)
+    real = bc._cmd_delivered
+    try:
+        bc._cmd_delivered = lambda serial, port, command, sink=None, **kw: real(serial, port, command, **kw)
+        if not _t39_knob_prompt(bc):
+            out.append("T39 the knob read-back check MISSED a mutant (RadioMon never told whether its reply was whole)")
+    finally:
+        bc._cmd_delivered = real
+    import inspect as _insp
+    kc_src = _insp.getsource(bc.knob_check)
+    if 'getattr(mon, "last_prompt", False)' not in kc_src:
+        out.append("T39 SELFTEST BROKEN: knob_check's fail-closed anchor getattr(mon, \"last_prompt\", False) is absent")
+    else:
+        real_kc, real_rm = bc.knob_check, bc.RadioMon
+        try:
+            ns = {}
+            exec(compile(kc_src.replace('getattr(mon, "last_prompt", False)', 'getattr(mon, "last_prompt", True)'),
+                         "<t39-mutant>", "exec"), bc.__dict__, ns)
+            class _NoPrompt(real_rm):
+                def __init__(self, serial): self.serial = serial
+                def cmd(self, command, **kw): return real(self.serial, bc.port_wait(self.serial), command, **kw)
+            bc.knob_check, bc.RadioMon = ns["knob_check"], _NoPrompt
+            if not _t39_knob_prompt(bc):
+                out.append("T39 the knob read-back check MISSED a mutant (no prompt state, judged whole by default)")
+        finally:
+            bc.knob_check, bc.RadioMon = real_kc, real_rm
     # FAULT INJECTION: the delivery check must FAIL against a _cmd_delivered that sends once and gives up (the old path)
     real = bc._cmd_delivered
     try:

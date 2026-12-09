@@ -97,6 +97,9 @@ RDY43   = re.compile(r"sct-rdy43=(\d+)")
 # silently never match, and the block-loss line would never print.
 REASM   = re.compile(r"reasm:\s*active=(\d+)\s+want=(\d+)\s+got=(\d+)\s+(?:seen=(0x[0-9a-fA-F]+)\s+)?"
                      r"hdrs=(\d+)\s+stray=(\d+)\s+overrun=(\d+)\s+badhdr=(\d+)")
+# transport v2 (#146) replaced the reasm line: rows kept/refused, messages decoded/rebuilt, headers, rows held of k
+ROWS2   = re.compile(r"rows: ok=(\d+) bad=(\d+) dup=(\d+) stray=(\d+) tail=(\d+) \| msgs: done=(\d+) rebuilt=(\d+) fail=(\d+) "
+                      r"lost=(\d+) \| hdrs=(\d+) retry=(\d+) oldver=(\d+) held=(\d+)/(\d+)")
 # the RX LISTEN's own epilogue: the demod/sync record of THIS listen (per-listen zeroed), where in the sync progression
 # the SCT got to. Without it a NOTHING cannot say whether the SCT saw the carrier, a data sync, or nothing at all.
 # Format = the dmr2 rx report in mode_dmr.inc.c.
@@ -994,11 +997,14 @@ def _ctl_counts(ct):
     # count into a "delivered" delta (R-M1), and a zero after-read into negative deltas = "NOTHING".
     if not CTL_OK.search(ct or ""):
         return None
-    b = BURSTS.search(ct or ""); r = REASM.search(ct or "")
-    return {"ok": _grp(CTL_OK, ct), "reject": _grp(CTL_REJ, ct),
-            "parked": int(b.group(1)) if b else 0, "msgs": int(b.group(2)) if b else 0,
-            "hdrs": int(r.group(5)) if r else 0,
-            "want": r.group(2) if r else "?", "got": r.group(3) if r else "?", "seen": (r.group(4) if r else None)}
+    b = BURSTS.search(ct or ""); r = REASM.search(ct or ""); r2 = None if r else ROWS2.search(ct or "")
+    out = {"ok": _grp(CTL_OK, ct), "reject": _grp(CTL_REJ, ct),
+           "parked": int(b.group(1)) if b else 0, "msgs": int(b.group(2)) if b else 0,
+           "hdrs": int(r.group(5)) if r else 0,
+           "want": r.group(2) if r else "?", "got": r.group(3) if r else "?", "seen": (r.group(4) if r else None)}
+    if r2:   # v2: the message's k and the rows held of it; no block mask
+        out.update(hdrs=int(r2.group(10)), want=r2.group(14), got=r2.group(13), seen=None)
+    return out
 
 
 def _classify(a, b):
@@ -1255,6 +1261,12 @@ def _selftest():
     legacy = re.compile(r"reasm:\s*active=(\d+)\s+want=(\d+)\s+got=(\d+)\s+hdrs=(\d+)")
     caught = legacy.search(real) is None
     print("  legacy pattern on the real line -> %s" % ("caught (no match)" if caught else "*** NOT CAUGHT ***")); bad += not caught
+    # transport v2 (#146): the rows line gives hdrs and held/k — a v1-only parser would read hdrs 0 on every v2 radio
+    v2 = ("ctl: rx ok=3 reject=0 noseed=0 burst: parked=6 drop=0 trunc=0 notours=0 msgs=2\n  rows: ok=9 bad=1 dup=0 stray=2 "
+          "tail=1 | msgs: done=2 rebuilt=1 fail=0 lost=0 | hdrs=3 retry=1 oldver=0 held=2/5")
+    c2 = _ctl_counts(v2)
+    ok = bool(c2) and c2["hdrs"] == 3 and c2["want"] == "5" and c2["got"] == "2" and c2["seen"] is None
+    print("  v2 rows line                    -> %s" % ("ok" if ok else "*** WRONG ***")); bad += not ok
     # the classifier works on DELTAS: a stale reasm state (the last message's) with nothing new must read NOTHING
     base = _ctl_counts("ctl: rx ok=3 reject=0 noseed=0 " + real)
     cases = [("nothing new (stale 'block 2 lost' state)", base, "NOTHING"),

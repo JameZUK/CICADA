@@ -45,12 +45,9 @@ static uint32_t g_ctlm_dup;             /* re-airs of a message already processe
 static uint32_t g_ctlm_rej_auth, g_ctlm_rej_replay, g_ctlm_rej_ctr, g_ctlm_rej_hw;
 static uint32_t g_ctlm_rej_self;     /* this radio's own index reflected at it */
 static uint32_t g_ctlm_rej_twin;     /* of those, from a peer sharing this radio's index (counter above its own) */
-/* A CMAC failure classified: `air` = the SCT flagged the message's last block (bit 6 = its own whole-message CRC-32
- * verdict: 9/9 corrupt messages carried it, 0/14 clean ones did) -> the bytes were damaged on the air; `auth` = they
- * arrived as aired and still failed -> wrong key / foreign root / forgery. Counted only — the accept/refuse decision is
- * stock's (stock's MCU checks no CRC-32 either and ignores bit 6 on blocks). Without the split, corrupt pairing replies
- * read as `auth` rejects, i.e. as a key problem, when every one was air damage the SCT had already flagged. */
-static uint32_t g_ctlm_rej_air;
+/* A CMAC failure is `auth`: wrong key, a foreign root, a forgery. (v1 split off `air`, a failure whose last block the
+ * SCT had flagged; transport v2 (#146) checks every row's own CRC before a message is rebuilt, so damage on the air
+ * becomes a lost row — counted by the transport's `rows:` line — never a refused message.) */
 /* A length reject: shorter than HDR+TAG, or than its own header's plen (msg[8]) — blocks lost, or byte 8 hit on the
  * air. Counted in its own category, so a refused message can be attributed (air vs length). */
 static uint32_t g_ctlm_rej_len;
@@ -59,10 +56,6 @@ static void ctlm_rej_len(void)
 #ifndef CTLM_FAULT_LEN_UNCOUNTED     /* R-C3: a length reject in no category -> ctlmsghost FAILS */
     g_ctlm_rej_len++;
 #endif
-}
-static int ctlm_last_block_flagged(void)
-{
-    return g_ctlb_rx.want && (g_ctlb_rx.flagged & (uint16_t)(1u << (g_ctlb_rx.want - 1u))) != 0u;
 }
 static uint32_t g_ctlm_rej_stale;          /* authentic but minted outside the freshness window */
 /* Time sync is exempt from the freshness window, and only time sync. The window is judged on the receiver's clock, so a
@@ -83,11 +76,10 @@ static uint32_t g_ctlm_skew_tk; static uint8_t g_ctlm_skew_any;
 static void ctlm_note_skew(void) { g_ctlm_skew_tk = xch_now(); g_ctlm_skew_any = 1; }
 static int  ctlm_clock_skew_recent(uint32_t within_ms)
 { return g_ctlm_skew_any && (uint32_t)(xch_now() - g_ctlm_skew_tk) < within_ms; }
-/* The last message refused on the CMAC, byte for byte, as handed to the trust boundary — with the reassembly's own view
- * of it (blocks wanted, DBSN bitmap): when one message is refused while another built beside it authenticates, the
- * question is which bytes differ from what was signed. */
-static uint8_t  g_ctlm_rejbuf[CTLB_RX_BUF], g_ctlm_rejlen, g_ctlm_rejwant; static uint16_t g_ctlm_rejseen;
-static uint16_t g_ctlm_rejflag;             /* which of the refused message's blocks arrived SCT-flagged (bit 6) */
+/* The last message refused on the CMAC, byte for byte, as handed to the trust boundary — with the transport's view of
+ * it (its rows k, and whether parity rows rebuilt it): when one message is refused while another beside it
+ * authenticates, the question is which bytes differ from what was signed. */
+static uint8_t  g_ctlm_rejbuf[CTLB_RX_BUF], g_ctlm_rejlen, g_ctlm_rejk, g_ctlm_rejpar;
 static uint8_t  g_ctlm_last_authentic;     /* the last ctlm_open passed the CMAC (fresh or replay-refused) */
 static uint32_t g_ctlm_beacon_quieted;     /* pairing reply beacons ended early by an authenticated message */
 static uint16_t g_ctlm_rej_idx; static uint8_t g_ctlm_rej_type;
@@ -212,11 +204,10 @@ static int ctlm_open(const uint8_t *msg, unsigned mlen,
       mlen = real; }
     if (!aesfh_ctrl_open(msg, mlen, ckey(), &t, &idx, &ctr, p, &pl, 0)) {
         g_ctlm_reject++;                                          /* format / CMAC: wrong key or bytes */
-        if (ctlm_last_block_flagged()) g_ctlm_rej_air++; else g_ctlm_rej_auth++;   /* which of the two */
+        g_ctlm_rej_auth++;
         { unsigned i, n = delivered < CTLB_RX_BUF ? delivered : CTLB_RX_BUF;   /* snapshot the refused bytes (all of them) */
           for (i = 0; i < n; i++) g_ctlm_rejbuf[i] = msg[i];
-          g_ctlm_rejlen = (uint8_t)n; g_ctlm_rejwant = g_ctlb_rx.want; g_ctlm_rejseen = g_ctlb_rx.seen;
-          g_ctlm_rejflag = g_ctlb_rx.flagged; }
+          g_ctlm_rejlen = (uint8_t)n; g_ctlm_rejk = g_ctlb_rx.k; g_ctlm_rejpar = ctlb_rx_rebuilt(&g_ctlb_rx); }
         return 0; }
     g_ctlm_last_authentic = 1;                                 /* passed the CMAC — a replay is still authentic */
     /* Freshness — the receiver's half of the time-based counter. A radio that rebooted has an empty high-water table,
@@ -309,7 +300,9 @@ static int ctlm_deliver(void)
       g_ctlm_rxlen = (uint8_t)n; }
     /* ⓘ g_menu_ms is the 1 ms tick counter (menu_render.inc.c happens to own it) — one counter, not
      * a second one invented here. */
-    if (pair_rx_frame(g_ctlb_rx.buf, len, xch_now())) { ctlb_resp_decide(0); return 1; }   /* pairing: unauthenticated by design (group — no ACK) */
+    /* the receive log (#145): this message, and below what delivery made of it */
+    const unsigned rk = rxo_msg(g_ctlb_rx.buf, len, g_ctlb_rx.src, g_ctlb_rx.k, ctlb_rx_rebuilt(&g_ctlb_rx), g_ctlb_rx_hdr_tk);
+    if (pair_rx_frame(g_ctlb_rx.buf, len, xch_now())) { rxo_verdict(rk, RXO_V_PAIR); ctlb_resp_decide(0); return 1; }   /* pairing: unauthenticated by design (group — no ACK) */
 
     /* Trim the transport's padding here, where `len` is. ctlm_open() derives the real length from msg[8] into a local
      * copy, but every handler below is handed `len` and re-opens the raw buffer itself (aesfh_ctrl_open requires
@@ -325,6 +318,7 @@ static int ctlm_deliver(void)
        * opener rejects it — trimming is only ever allowed to shrink. */
 
     if (!ctlm_open(g_ctlb_rx.buf, len, &type, &idx, pay, &plen)) {
+        rxo_verdict(rk, RXO_V_REFUSED);
         ctlb_resp_decide(g_ctlm_last_authentic);
         /* A duplicate (an ARQ resend: same bytes) owes its ACK because its first copy was processed — unless that copy was
          * a pairing handover this radio refused, whose ACK was taken back. g_ctlm_rej_type is the duplicate's type (set by
@@ -332,6 +326,7 @@ static int ctlm_deliver(void)
          * freshness window all clear last_authentic. */
         if (g_ctlm_last_authentic && bpw_pair_withholds(g_ctlm_rej_type)) ctlb_resp_refuse();
         return 0; }
+    rxo_verdict(rk, RXO_V_OK);
     ctlb_resp_decide(1);                   /* ACK only what authenticated */
     /* A fresh authentic message ends this radio's pairing reply beacon. It proves the peer holds the new root, i.e. it
      * caught the REPLY — so further reply airings only key this radio deaf while the peer's handover (the advert, the
@@ -366,7 +361,83 @@ static int ctlm_deliver(void)
     return 1;
 }
 
+/* A radio still on transport v1 (v1.2.0 or earlier) was heard (#146 S4). Its control and pairing traffic can never be
+ * read here — the reassembler counts its headers `oldver=` and decodes nothing (ctlb_v2_rx_header) — and a net updates
+ * together, so this is how the operator learns that one radio did not. Said on the panel (a warning banner, with its
+ * tone) and on the console when the count has moved, at most once per CTLM_OLDVER_NOTE_MS: an old radio keeps airing
+ * its time sync and presence, and a beep at each of them would be intolerable. The count it was said at is kept only
+ * when it is said, so a move inside the quiet window is said when the window ends. The pairing wizard names it too, on
+ * a give-up (PWZF_OLDVER). Idle tick only (main.c): it prints and posts a banner, which the delivery path must not. */
+#define CTLM_OLDVER_NOTE_MS 600000u
+static uint16_t g_ctlm_oldver_said;      /* n_oldver when it was last said */
+static uint32_t g_ctlm_oldver_tk;        /* when (xch_now); 0 = never said */
+static void ctlm_oldver_service(void)
+{
+    const uint16_t n = g_ctlb_rx.n_oldver;
+    const uint32_t now = xch_now();
+    if (n == g_ctlm_oldver_said) return;
+    if (g_ctlm_oldver_tk && (uint32_t)(now - g_ctlm_oldver_tk) < CTLM_OLDVER_NOTE_MS) return;
+    g_ctlm_oldver_said = n; g_ctlm_oldver_tk = now ? now : 1u;
+    ui_notify(UI_WARN, "OLD RADIO: NEEDS UPDATE");
+    puts_("\n  [ctl: a radio on an earlier version was heard (oldver="); putdec((int)n);
+    puts_("): its messages cannot be read - update it]\n");
+}
+
 /* ── `ctl` ───────────────────────────────────────────────────────────────────────────────────── */
+/* The receive log (#145, ctl_burst_rx.inc.c), oldest first: how long ago each entry began (s), then
+ *   OVER  a received over: its length, every 0x77 burst the chip passed up (lc), of them refused for their slot, data
+ *         headers / blocks that reached the router, taken by the bulk park, flagged failed by the chip, lost at the full
+ *         stash; carrier (cc) and carrier-lost (cl) events
+ *   MSG   a completed message: its first byte (the type), length, the sender's low byte, its rows, par=1 when parity rows rebuilt it, what
+ *         delivery made of it (pair = a pairing frame, ok = authentic, refused), and its header-to-delivery delay
+ *   LOST  a message a new header replaced half-built: rows held / its k, the sender's low byte (`seen` is 0 since v2)
+ *   TX    this radio's own data over: its length, type, bursts aired / wanted, key, un-key and re-arm times
+ * The over still being received, if any, is printed last as "open". `ctl rxlog` and `pair` print it. */
+static void rxo_put_s(uint32_t ms) { putdec((int)(ms / 1000u)); putc_('.'); { uint32_t c = ms % 1000u / 10u; if (c < 10u) putc_('0'); putdec((int)c); } }
+static void rxo_put_over(const uint8_t *v)
+{
+    static const char *const nm[RXO_T_N] = { "lc", "slot", "hdr", "blk", "bulk", "flag", "drop", "cc", "cl" };
+    unsigned i;
+    puts_("OVER "); rxo_put_s((uint32_t)v[0] * 64u); puts_("s");
+    for (i = 0; i < RXO_T_N; i++) { putc_(' '); puts_(nm[i]); putc_('='); putdec(v[1u + i]); }
+}
+static void rxo_print(void)
+{
+    static const char *const vd[] = { "-", "pair", "ok", "refused" };
+    const uint16_t now = (uint16_t)(k_ticks >> 6);
+    const unsigned n = g_rxo_n < RXO_N ? g_rxo_n : RXO_N;
+    unsigned i;
+    puts_("rx log: "); putdec((int)g_rxo_n); puts_(" entries, ");
+    puts_(rxo_on() ? "recording" : "held (a pairing ended)"); putc_('\n');
+    for (i = 0; i < n; i++) {
+        const rxo_ent *e = &g_rxo[(uint16_t)(g_rxo_n - n + i) % RXO_N];
+        const uint8_t *v = e->v;
+        puts_("  -"); rxo_put_s((uint32_t)(uint16_t)(now - e->t) * 64u); putc_(' ');
+        if (e->ev == RXO_OVER) rxo_put_over(v);
+        else if (e->ev == RXO_MSG) {
+            puts_("MSG type="); puthex(v[0], 2); puts_(" len="); putdec(v[1]); puts_(" src="); puthex(v[2], 2);
+            puts_(" rows="); putdec(v[3]); puts_(" par="); putdec(v[4]);
+            puts_(" -> "); puts_(v[5] < sizeof vd / sizeof vd[0] ? vd[v[5]] : "?");
+            puts_(" hdr+"); rxo_put_s((uint32_t)v[6] * 64u); putc_('s');
+        } else if (e->ev == RXO_LOST) {
+            puts_("LOST got="); putdec(v[0]); putc_('/'); putdec(v[1]); puts_(" src="); puthex(v[2], 2);
+            puts_(" seen="); puthex((uint32_t)v[3] | ((uint32_t)v[4] << 8), 4);
+        } else if (e->ev == RXO_TX) {
+            puts_("TX "); rxo_put_s((uint32_t)v[0] * 64u); puts_("s type="); puthex(v[1], 2);
+            puts_(" bursts="); putdec(v[2]); putc_('/'); putdec(v[3]);
+            puts_(" key="); putdec(v[4] * 8); puts_("ms unkey="); putdec(v[5] * 8); puts_("ms rearm="); putdec(v[6] * 8); puts_("ms");
+        } else puts_("?");
+        putc_('\n');
+    }
+    if (g_rxo_cur.open) {
+        uint8_t v[1u + RXO_T_N]; unsigned k;
+        v[0] = rxo_sat((uint32_t)(g_rxo_cur.last - g_rxo_cur.t0) >> 6);
+        for (k = 0; k < RXO_T_N; k++) v[1u + k] = g_rxo_cur.c[k];
+        puts_("  -"); rxo_put_s((uint32_t)(uint16_t)(now - (uint16_t)(g_rxo_cur.t0 >> 6)) * 64u); puts_(" (open) ");
+        rxo_put_over(v); putc_('\n');
+    }
+}
+
 static void cmd_ctl(int argc, char *argv[])
 {
     const char *s = argc > 1 ? argv[1] : "";
@@ -377,6 +448,9 @@ static void cmd_ctl(int argc, char *argv[])
     /* `ctl rssi`: the last delivered control message's RSSI sampling — every 0x1B read (src 1 = 10 ms RX
      * poll, 2 = service tick) and every burst arrival, ms relative to its first burst, raw 0x1B high byte. */
     if (streq(s, "rssi")) { rssi_trace_print(); return; }   /* the RSSI sampling trace (mode_dmr.inc.c) */
+    if (streq(s, "rxlog")) {                                /* the receive log (#145): each over and message, and our own overs */
+        if (argc > 2 && streq(argv[2], "reset")) { rxo_reset(); puts_("rx log: reset, recording\n"); return; }
+        rxo_print(); return; }
     /* `ctl pwr [auto|vlow|low|mid|high|turbo]` — the data-burst power policy (ctl_burst_tx.inc.c). AUTO =
      * Very Low first, one level up per retry; broadcasts at Low; replies mirror; a fixed level holds
      * every data burst there. Pairing rides its own ladder (fractions of Very Low) whatever this says. Level names: txpower.h. */
@@ -430,7 +504,6 @@ static void cmd_ctl(int argc, char *argv[])
     puts_("ctl: rx ok="); putdec((int)g_ctlm_ok);
     puts_(" reject=");    putdec((int)g_ctlm_reject);
     puts_(" (auth=");     putdec((int)g_ctlm_rej_auth);
-    puts_(" air=");       putdec((int)g_ctlm_rej_air);     /* CMAC failed and the SCT flagged the last block */
     puts_(" len=");       putdec((int)g_ctlm_rej_len);     /* shorter than its header says (blocks lost / byte 8 hit) */
     puts_(" replay=");    putdec((int)g_ctlm_rej_replay);   /* below its sender's window (STALE): no ACK */
     puts_(" self=");      putdec((int)g_ctlm_rej_self);
@@ -453,27 +526,37 @@ static void cmd_ctl(int argc, char *argv[])
     puts_(" trunc=");     putdec((int)g_cbstash_trunc);
     puts_(" notours=");   putdec((int)g_ctlb_rx_notours);
     puts_(" msgs=");      putdec((int)g_ctlb_rx_msgs);
-    /* The reassembler's own view — is the delivery gap the header or the blocks?
-     * A block with no header (n-stray) means the header burst was lost and reassembly never even
-     * started; header-seen with got<want means blocks were lost. want=blocks the header declared,
-     * got=distinct blocks received, active=mid-message. */
-    puts_("\n  reasm: active="); putdec((int)g_ctlb_rx.active);
-    puts_(" want=");   putdec((int)g_ctlb_rx.want);
-    puts_(" got=");    putdec((int)g_ctlb_rx.got);
-    puts_(" seen=0x");  puthex(g_ctlb_rx.seen, 4);   /* which DBSNs arrived — bit N set = block N received */
-    puts_(" flag=0x");  puthex(g_ctlb_rx.flagged, 4);/* ...of those, which arrived SCT-flagged (FP bit 6) */
-    puts_(" hdrs=");   putdec((int)g_ctlb_rx.n_hdr);
-    puts_(" stray=");  putdec((int)g_ctlb_rx.n_stray);
-    puts_(" overrun=");putdec((int)g_ctlb_rx.n_overrun);
-    puts_(" badhdr="); putdec((int)g_ctlb_rx.n_bad_hdr);
+    /* Transport v2's own view (#146): rows kept (their CRC checked), refused (damaged, or another message's), already
+     * held, arriving with no message held (its header lost), the SCT's CRC-32 block; messages decoded, rebuilt from
+     * parity rows, failed, part-built ones replaced; headers, a retry's headers, and v1 control headers heard from a
+     * radio not yet updated; the rows held now of the message's k. */
+    puts_("\n  rows: ok="); putdec((int)g_ctlb_rx.n_row);
+    puts_(" bad=");     putdec((int)g_ctlb_rx.n_bad);
+    puts_(" dup=");     putdec((int)g_ctlb_rx.n_dup);
+    puts_(" stray=");   putdec((int)g_ctlb_rx.n_stray);
+    puts_(" tail=");    putdec((int)g_ctlb_rx.n_tail);
+    puts_(" | msgs: done="); putdec((int)g_ctlb_rx.n_done);
+    puts_(" rebuilt="); putdec((int)g_ctlb_rx.n_rebuilt);
+    puts_(" fail=");    putdec((int)g_ctlb_rx.n_fail);
+    puts_(" lost=");    putdec((int)g_ctlb_rx.n_lost);
+    puts_(" | hdrs=");  putdec((int)g_ctlb_rx.n_hdr);
+    puts_(" retry=");   putdec((int)g_ctlb_rx.n_retry);
+    puts_(" oldver=");  putdec((int)g_ctlb_rx.n_oldver);
+    puts_(" held=");    putdec((int)g_ctlb_rx.held); putc_('/'); putdec((int)g_ctlb_rx.k);
     puts_(" hdrflag="); putdec(g_ctlb_rx_hdr_flagged);  /* headers refused for FP bit 6 (as stock) */
+    puts_(" oldver-said="); putdec((int)g_ctlm_oldver_said);   /* #154: the oldver= count the notice last said */
+    /* S3: the second slot — rows placed on the shelf (a shelved message, or the CONFIRM a joiner expects), messages
+     * brought back from it, part-built messages put on it; and rows of a message already delivered (not strays) */
+    puts_(" | shelf: rows="); putdec((int)g_ctlb_rx.n_shelf);
+    puts_(" back=");    putdec((int)g_ctlb_rx.n_swap);
+    puts_(" put=");     putdec((int)g_ctlb_rx.n_shelved);
+    puts_(" late=");    putdec((int)g_ctlb_rx.n_late);
     /* The diagnostic mirror: txbuf = last message this radio built (`ctl send`), rxbuf = last
      * message it reassembled. On the receiver a reject with msgs>0 means rxbuf != the sender's txbuf;
      * diff the two hex dumps to see wire/framing/ordering corruption vs a byte-exact delivery. */
     /* the last CMAC-refused message: its bytes + the reassembly's want/seen (diff vs the sender's txbuf) */
-    puts_("\n  rejbuf["); putdec((int)g_ctlm_rejlen); puts_("] want="); putdec((int)g_ctlm_rejwant);
-    puts_(" seen=0x"); puthex(g_ctlm_rejseen, 4);
-    puts_(" flag=0x"); puthex(g_ctlm_rejflag, 4); puts_(":");   /* a CMAC failure with flag=0 = bit errors the SCT did not catch */
+    puts_("\n  rejbuf["); putdec((int)g_ctlm_rejlen); puts_("] k="); putdec((int)g_ctlm_rejk);
+    puts_(" par="); putdec((int)g_ctlm_rejpar); puts_(":");   /* par=1: parity rows rebuilt it */
     for (uint8_t i = 0; i < g_ctlm_rejlen; i++) { putc_(' '); puthex(g_ctlm_rejbuf[i], 2); }
     puts_("\n  txbuf["); putdec((int)g_ctlm_txlen); puts_("]:");
     for (uint8_t i = 0; i < g_ctlm_txlen; i++) { putc_(' '); puthex(g_ctlm_txbuf[i], 2); }
@@ -547,5 +630,7 @@ static void cmd_ctl(int argc, char *argv[])
     puts_("\n  usage: ctl | ctl send <paylen hex> [dst DECIMAL dmrid -> individual + ARQ]   (send KEYS THE PA)\n"
           "         ctl pwr [auto|vlow|low|mid|high|turbo]   (data-burst power; pairing: its own ladder below Very Low)\n"
           "         ctl rssi  (the last control message's RSSI reads + burst times, ms from its first burst)\n"
+          "         ctl rxlog [reset] (each received over and message, and what became of it, beside this radio's own\n"
+          "                   overs; reset = empty it and record again, e.g. after a pairing ended and held it)\n"
           "         ctl xch   (the one control-exchange keyer: each job, sent/deferred/stopped)\n");
 }

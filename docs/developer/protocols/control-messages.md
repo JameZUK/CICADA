@@ -105,24 +105,53 @@ two-radio exchange and compares it with the digest recorded before).
 ## The transport: DMR packet data
 
 Control messages ride standard DMR data bursts, which the baseband codes exactly as it does for any data call; the
-MCU supplies the header and the blocks. The sequence on the air follows the stock D878's own data call:
+MCU supplies the header and the blocks. The burst formats (frame type, data length, the preamble, the header's
+layout) are the stock D878's; what the blocks carry is ours (transport v2, firmware after v1.2.0):
 
 ```
-5 × preamble CSBK  →  data header  →  N × rate-½ confirmed data block  →  (end)
+5 × preamble CSBK  →  data header  →  k data rows  →  3 parity rows  →  the CRC-32 block  →  (end)
 ```
 
 - The **preambles** give a receiver hunting for sync something decodable before the header arrives.
-- **Confirmed data**: each 12-byte block carries 10 payload bytes plus a sequence number and a CRC-9, and the
-  message ends with a CRC-32 over the whole message. A message is at most 8 blocks: 76 bytes.
-- The receiving baseband does not drop a damaged block; it delivers it flagged. The CRC-32 and the CMAC are what
-  refuse a damaged message. The console's `ctl` counters say whether a refused message was damaged on the air (`air=`)
-  or failed authentication (`auth=`).
+- **Every block checks itself.** A message of `len` bytes is k = ⌈len/8⌉ rows of 8 bytes: at most 10 rows, a
+  76-byte message. Each row airs as one rate-½ confirmed block, carrying its 8 bytes and a CRC-16 over them, the
+  row's position and the message's identity (sender, sequence number, k). A block is kept only where its CRC checks,
+  so a block of another message, another over or another position is never taken in. The baseband's own per-block
+  check is not used: the MCU sees it as zero on good and damaged blocks alike (measured). The last block is the one
+  the baseband fills with its CRC-32, as stock's data calls end; the receiver counts it (`tail=`) and does not use it.
+- **Error correction.** Each byte column across the rows is a Reed–Solomon codeword. An airing carries the k data
+  rows and 3 parity rows; any k good rows rebuild the message, so any 3 rows lost or damaged in an airing cost
+  nothing.
+- **A retry adds, it never repeats.** Each resend of a message carries k + 3 fresh parity rows (the first five
+  airings all differ), and the receiver keeps every good row of one message across airings for 40 s, decoding as
+  soon as it holds k.
+- **Version.** A transport-v2 message's header names SAP 10, a pairing frame SAP 11. Control messages from a radio
+  still on v1.2.0 or earlier (SAP 4) are counted as `oldver=` and never decoded, and a v1.2.0 radio cannot decode
+  v2 messages: **a net updates together.** When `oldver=` moves, the radio says so — a console line and the banner
+  OLD RADIO: NEEDS UPDATE — at most once in ten minutes while more arrive, and again after a quiet spell.
+
+A message of k rows is k + 4 blocks: a 30-byte message is 8 blocks (4 under v1.2.0), a 63-byte pairing frame
+12 (7), a full 76-byte message 14 (8).
+
+### Messages that interleave
+
+The receiver builds one message at a time and keeps one more on a **shelf**. A header naming another message moves
+a part-built one to the shelf instead of dropping it, and a later header or row of the shelved message brings it
+back. A pairing frame outranks a control message on the shelf. `ctl` shows the work on its `rows:` line:
+
+| Counter | Meaning |
+|---|---|
+| `rows: ok= bad= dup= stray= tail=` | rows kept (their CRC checked); refused (damaged, or another message's); already held; arriving with no message held (its header lost); the CRC-32 blocks |
+| `msgs: done= rebuilt= fail= lost=` | messages decoded; of those, rebuilt with a parity row; decodes that failed; part-built messages dropped |
+| `hdrs= retry= oldver= held=` | headers; a retry's headers; v1 control headers from a radio not yet updated; the rows held now of the message's k |
+| `shelf: rows= back= put= late=` | rows placed on the shelf; messages brought back from it; messages put on it; rows of a message already delivered |
 
 ### Delivery
 
 - **To one radio**: confirmed-data ARQ, as stock does it. The receiver answers at the end of the call with a response
   ACK — and only once the message has **authenticated**, so a copy damaged in reassembly is refused, not acknowledged,
-  and is sent again. The sender repeats the identical message every 7.5 s, up to 5 attempts, until it hears the ACK.
+  and is sent again. The sender airs the message again every 7.5 s, up to 5 attempts, until it hears the ACK; each
+  attempt carries fresh parity rows of the same message.
 - **To the net** (group): unacknowledged, as stock does.
 - **Power**: control messages start at Low and step up one level per retry; pairing is always low. `ctl pwr` fixes the
   level for a session.
@@ -144,7 +173,9 @@ From the warm receive state, a data message starts airing about 150 ms after it 
 
 | Failure | What happens |
 |---|---|
-| a block damaged on the air | the message fails its CRC-32 or CMAC and is refused; a confirmed message is not ACKed, so it is sent again |
+| up to 3 blocks damaged or lost in an airing | the damaged blocks fail their CRC-16; the message is rebuilt from the good ones (`rebuilt=`) |
+| more than 3 blocks damaged or lost | the good rows are kept; a confirmed message is not ACKed, so it is sent again and the resend's fresh rows complete it |
+| the data header lost | the rows that follow are counted as `stray=`; the next airing's header names the message and its rows are kept |
 | a forged or tampered message | refused by the CMAC; counted as `auth=` |
 | a duplicate (the ARQ's resend of a message already processed) | ACKed again, not processed again; counted as `dup=` |
 | a replay older than the sender's window, or minted more than 2 h from this radio's clock | refused, no ACK (`replay=`, `stale=`) |
@@ -163,11 +194,23 @@ the other 48 of 50 (two damaged at the weakest level); each radio's own data tra
 reference receiver (10 of 10). At close range, strong signals overload the far
 receiver for data before they do for voice; data figures are therefore measured at a realistic link level.
 
+**Transport v2 (1.3.0)**, against 1.2.0's transport as the control:
+
+| Test | v2 | Control |
+|---|---|---|
+| Ping/pong at Very Low on the hop plan (the level where the old transport lost about 1 message in 20) | every exchange answered, two runs of 16 each way; 0 of 584 messages refused | 2 refused in 3 runs |
+| The repair, firing and not | 51 damaged rows and 28 messages rebuilt at Very Low; 0 of 78 messages needed it at the normal level | — |
+| Joins over a weak path (one radio into the furthest), 2026-12-09 | 12 of 12 completed; 0 control messages lost to damage (0–4 damaged rows per join, all repaired) | 1.2.0, run before, between and after: 7 of 9; 19 lost in 9 joins, 7 of the 9 losing at least one |
+| The key in a pairing offer, first airing | whole 6 of 6 times (32 repair units) | 0 of 12 without them |
+
+The join-completion difference is not proven on its own: both 1.2.0 failures fell in one hour of poor conditions that
+v2 was not run in. The message losses are, since 1.2.0 lost messages in the runs before and after v2's.
+
 ## How it is tested
 
 | Where | Test |
 |---|---|
-| crypto-core | `test_control` (build, open, tamper, replay), `test_ctrl_bounds` (the length field), `test_replay`, `test_replay_window` (the per-sender window; no window, evicting a current sender and re-processing a duplicate are injected and must fail), `test_ping` (also: a sender at index 40,000 resolves in 3 HMACs; a pseudonym that is not its header's index is refused), `test_timesync`, `test_echo` |
-| host | `ctlbursthost`, `ctlbursttxhost`, `ctlburstrxhost` (framing, the preamble, reassembly, flagged blocks), `ctlmsghost` (the trust boundary; 24 senders, an ARQ resend 37.5 s late), `ctlseqhost`, `xchhost` (the keyer), `pingtshost` (Radio Check, time sync and the range test through the real units, with six responders; and the two-radio wire digest) |
+| crypto-core | `test_fec` (the Reed–Solomon coder: byte-exact against an independent library for encode and erasure decode, every erasure pattern of small codes, fresh parity rows, a decode refused past the parity count; four mutants must fail), `test_control` (build, open, tamper, replay), `test_ctrl_bounds` (the length field), `test_replay`, `test_replay_window` (the per-sender window; no window, evicting a current sender and re-processing a duplicate are injected and must fail), `test_ping` (also: a sender at index 40,000 resolves in 3 HMACs; a pseudonym that is not its header's index is refused), `test_timesync`, `test_echo` |
+| host | `ctlbursthost`, `ctlbursttxhost`, `ctlburstrxhost` (framing, the preamble, reassembly, flagged blocks; transport v2: every length with up to 3 blocks lost per airing, a retry's fresh rows completing a message one airing could not, another sender's or another message's rows refused, a half-built message never absorbing a later one, a retry after delivery, the shelf, the expected CONFIRM, a pairing frame outranking control; six planted faults — a retry repeating its rows, a CRC blind to the identity, a new message keeping the old one's rows, no shelf, a pairing frame sharing control's identity, control evicting a pairing frame — must each fail them), `ctlmsghost` (the trust boundary; 24 senders, an ARQ resend 37.5 s late), `ctlseqhost`, `xchhost` (the keyer), `pingtshost` (Radio Check, time sync and the range test through the real units, with six responders; and the two-radio wire digest) |
 | gates | `check_data_burst` (the burst format against the stock D878's), `check_ct_types` (no message type defined twice), `check_burst_route`, `check_ctl_keyers` (every exchange goes through the one keyer) |
 | bench | `ctlqual` (the control plane radio to radio), `ctlrx` (reception on a listening radio), `ctldump` (the transport's counters) — see [../../bench/recipes.md](../../bench/recipes.md) |

@@ -735,7 +735,7 @@ SYNC_FAILED = "!! SYNC FAILED"     # mon_client's reply when its ping got no pon
 _SILENT = set()                    # serials whose re-send also went unanswered: no more re-sends until one answers
 
 
-def _cmd_delivered(serial, port, command, **kw):
+def _cmd_delivered(serial, port, command, sink=None, **kw):
     """THE ONE way a command reaches a bench radio: mon() and every RadioMon go through it.
 
     A command that never reached the radio is sent ONCE more, on the port as it is after a bounded wait
@@ -748,10 +748,25 @@ def _cmd_delivered(serial, port, command, **kw):
     answer") and the teardown called it unsafe because a read landed in the gap, outside mon()'s retry.
     A radio that stays silent is not dropping: once a re-send to it also goes unanswered, it gets ONE send per command
     (_SILENT) until it answers again, so a dead console costs a run one wasted re-send, not one per command (2026-12-05
-    13:34Z: a console that died mid-run doubled every command of the teardown)."""
+    13:34Z: a console that died mid-run doubled every command of the teardown).
+    sink: an object (RadioMon) that is handed the client's `last_prompt` / `last_raw` for the reply returned — False /
+    b"" until one arrives — so a caller can tell a whole reply from a cut or lost one (knob_check re-asks on those).
+    Without it a RadioMon had no last_prompt at all and knob_check judged every reply whole: a hub drop 0.2 s after
+    `rf apccap` was written left an empty reply, read as "NOT SUPPORTED BY THIS BUILD", and the teardown called the run
+    unsafe (2026-12-08 06:24Z, #158)."""
     from mon_client import Mon
+
+    def _send(p):
+        if sink is not None:
+            sink.last_prompt, sink.last_raw = False, b""
+        m = Mon(p)
+        r_ = m.cmd(command, **kw)
+        if sink is not None:
+            sink.last_prompt = bool(getattr(m, "last_prompt", False))
+            sink.last_raw = getattr(m, "last_raw", b"") or b""
+        return r_
     try:
-        r = Mon(port).cmd(command, **kw)
+        r = _send(port)
         if not (isinstance(r, str) and r.startswith(SYNC_FAILED)):
             _SILENT.discard(serial)
             return r
@@ -773,7 +788,7 @@ def _cmd_delivered(serial, port, command, **kw):
     if run is not None:
         run.log("  ⚠ USB: `%s` to %s not delivered (%s) — sent once more on %s" % (command, serial, why, port2))
     try:
-        r2 = Mon(port2).cmd(command, **kw)
+        r2 = _send(port2)
     except Exception as e:
         if "write failed" in str(e):
             _SILENT.add(serial)
@@ -792,12 +807,14 @@ class RadioMon:
     sct_version, sct_reinit, fh_clear_home, ts_quiet). Each cmd() finds the port NOW (port_wait) and goes through
     _cmd_delivered, the one retry mon() has — so a 1-2 s hub drop costs one re-send, not a refused preflight or an
     unsafe teardown. close() is a no-op: no port is held between commands. selftest T39 holds the preflight, the
-    teardown and the recipes to it."""
+    teardown and the recipes to it. last_prompt / last_raw describe the last reply exactly as mon_client's Mon does
+    (False / b"" until a reply ends at the prompt), so knob_check can judge only a whole reply (#158)."""
     def __init__(self, serial):
         self.serial = serial
+        self.last_prompt, self.last_raw = False, b""
 
     def cmd(self, command, **kw):
-        return _cmd_delivered(self.serial, port_wait(self.serial), command, **kw)
+        return _cmd_delivered(self.serial, port_wait(self.serial), command, sink=self, **kw)
 
     def close(self):
         pass
@@ -1571,10 +1588,22 @@ def knob_check(mon, log, tag, restore=True, role=None):
             # had been set. No prompt = UNREADABLE (no information, like an unreadable fault ring — never
             # "leaked"): ask again (each re-ask syncs first, which drains the late tail), and if it is still
             # unreadable, SAY SO and fail — without sending the fix for a state nobody saw.
+            # A connection that cannot say whether its reply was whole is judged NOT whole (fail closed, #158): a
+            # RadioMon once had no last_prompt, the old default here was True, and a reply lost to a hub drop was
+            # judged whole and empty -> "NOT SUPPORTED". An EMPTY reply or a read error is the port going away under
+            # the command: the re-ask waits 1 s for it (a drop lasts 1-2 s; the re-ask's port_wait covers the rest).
             r = ""
             for _try in range(3):
-                r = " ".join((mon.cmd(cmd, read_secs=10) or "").split())
-                if getattr(mon, "last_prompt", True):
+                if _try and not r:
+                    time.sleep(1.0)
+                try:
+                    r = " ".join((mon.cmd(cmd, read_secs=10) or "").split())
+                except Exception:
+                    r = ""
+                    if _try == 2:
+                        raise
+                    continue
+                if getattr(mon, "last_prompt", False):
                     break
             else:
                 log("  %s: `%s` UNREADABLE — no prompt-terminated reply in 3 reads (got: %s)"
@@ -1603,7 +1632,7 @@ def knob_check(mon, log, tag, restore=True, role=None):
                 ok = False; continue
             mon.cmd(fix, read_secs=10)
             r2 = " ".join((mon.cmd(cmd, read_secs=10) or "").split())
-            if expect in r2 and getattr(mon, "last_prompt", True):
+            if expect in r2 and getattr(mon, "last_prompt", False):
                 log("      restored via `%s`" % fix)
             else:
                 log("      RESTORE FAILED via `%s` — refusing to measure with a leaked arm" % fix)

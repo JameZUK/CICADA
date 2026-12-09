@@ -140,8 +140,12 @@ static uint32_t g_dmr_id = 0x107A8Bu;
 static uint16_t g_cd_0d_n;          /* the carrier-lost count (voice.inc.c): end of call */
 
 #include "ctl_burst.inc.c"
+#define V2NB(len) CTLB_V2_BLOCKS(((len) + 7u) / 8u)   /* a message's blocks per airing (#146 v2) */
 static uint16_t g_radio_rssi;   /* stub: ctlb_rx_route77 latches the per-message RSSI (mode_dmr.inc.c) */
 static void rssi_trace_burst(void) { }   /* stub: the sampling trace lives in mode_dmr.inc.c */
+static void tape_note_rxbad(void){}         /* stub: `sct tape rxbad`'s trigger (sct.inc.c) */
+static uint32_t mon_irq_save(void){ return 0u; }              /* stub: IRQ guard (mon.h) — the receive log claims its slot under it */
+static void mon_irq_restore(uint32_t s){ (void)s; }
 #include "ctl_burst_rx.inc.c"
 /* the pairing-in-progress hook ctl_burst_tx reads (pair_wire.inc.c on the radio) */
 static int g_host_pairing;
@@ -204,7 +208,7 @@ static void t_gi_invariant(void)
 
 static void t_sequence(void)
 {
-    uint8_t msg[45]; unsigned i, nb = ctlb_blocks_for(45);
+    uint8_t msg[45]; unsigned i, nb = V2NB(45);
     const unsigned H = CTLB_PREAMBLES;           /* index of the header burst */
     for (i = 0; i < 45; i++) msg[i] = (uint8_t)(i + 1);
     reset();
@@ -248,21 +252,22 @@ static void t_sequence(void)
     CK(g_ctlb_t_n == AIRED(nb), "timing entries %u, want %u", g_ctlb_t_n, AIRED(nb));
     for (i = 0; i < g_ctlb_t_n; i++) CK(g_ctlb_t_ms[i] == 60u, "gap %u = %u ms", i, g_ctlb_t_ms[i]);
 
-    /* the confirmed block bursts: body = {DBSN<<1, 0(CRC-9 slot), 10 payload}, payload in DBSN order */
-    for (i = 0; i < nb; i++) {
+    /* the v2 rows (#146): exactly the first airing ctlb_v2_blocks makes for this sender and N(S) — the data rows in order
+     * (8 bytes + their CRC-16), parity rows 0..2, then the SCT's CRC-32 block (DBSN 127); ctlbursthost proves the bytes */
+    { uint8_t vb[CTLB_V2_BLOCKS(CTLB_V2_MAXK)][CTLB_BLK_LEN];
+      const unsigned vn = ctlb_v2_blocks(vb, msg, 45, 0x00CCDDu, (uint8_t)((g_cap[H].buf[3 + 9] >> 4) & 7u), 0u);
+      CK(vn == nb, "the airing is %u blocks, want %u", vn, nb);
+      for (i = 0; i < nb; i++) {
         unsigned k = H + 1u + i;
         const uint8_t *b = g_cap[k].buf;
         CK(b[1] == CTLB_FP_RATE12, "block %u FrameProperty 0x%02x", i, b[1]);
         CK(b[2] == CTLB_BLK_LEN, "block %u DataLength %u", i, b[2]);
         CK(g_cap[k].len == 3u + CTLB_BLK_LEN, "block %u burst length %u", i, g_cap[k].len);
-        CK(b[3] == (uint8_t)(i << 1), "block %u DBSN<<1 = 0x%02x", i, b[3]);
+        CK(memcmp(b + 3, vb[i], CTLB_BLK_LEN) == 0, "block %u = the airing's row %u (DBSN<<1 0x%02x)", i, i, b[3]);
         CK(b[4] == 0u, "block %u CRC-9 slot zeroed = 0x%02x", i, b[4]);
-        for (unsigned j = 0; j < CTLB_CONF_PAY; j++) {
-            unsigned off = i * CTLB_CONF_PAY + j;
-            uint8_t want = (off < 45u) ? msg[off] : 0u;
-            CK(b[5 + j] == want, "block %u payload byte %u = %u, want %u", i, j, b[5 + j], want);
-        }
-    }
+      }
+      for (i = 0; i < 6u; i++) CK(g_cap[H + 1u + i].buf[3] == (uint8_t)(i << 1), "data row %u at DBSN %u", i, i);
+      CK((g_cap[H].buf[3 + 1] & 0xF0u) == CTLB_SAP_V2, "the header carries v2's SAP 10"); }
     /* The terminator is the last burst, after every block — the stock firmware ends a data call with one (FP 0x02) so the
      * SCT finishes modulating the last block before un-key. FP 0x02 is what the RX classifies CTLB_C_OTHER and ignores, so
      * it cannot disturb the already-complete message. */
@@ -342,7 +347,7 @@ static void t_refusals(void)
     /* the boundary is inclusive — exactly MAX must be accepted */
     reset();
     CK(ctlb_tx_message(msg, CTLB_MAX_MSG, 1, 2, 0) == 1, "exactly MAX must be accepted");
-    CK(g_ncap == AIRED(CTLB_MAX_BLOCKS), "%u bursts for a full message", g_ncap);
+    CK(g_ncap == AIRED(CTLB_V2_BLOCKS(CTLB_V2_MAXK)), "%u bursts for a full message", g_ncap);
     PA_SAFE();
 }
 
@@ -404,17 +409,17 @@ static void t_background_stop(void)
 /* 4. the burst-airing function has no PA authority at all */
 static void t_bursts_cannot_key(void)
 {
-    uint8_t msg[24]; unsigned nb = ctlb_blocks_for(24); memset(msg, 0x77, sizeof msg);
+    uint8_t msg[24]; unsigned nb = V2NB(24); memset(msg, 0x77, sizeof msg);
     reset();
-    int n = ctlb_tx_bursts(msg, 24, 1, 2, 0, 0, 0);
+    int n = ctlb_tx_bursts(msg, 24, 1, 2, 0, 0, 0, 0u);
     CK(n == (int)TRAIN(nb), "preambles + header + %u blocks = %u, got %d", nb, TRAIN(nb), n);
     CK(g_key == 0 && g_unkey == 0 && g_enter == 0 && g_leave == 0,
        "★ ctlb_tx_bursts must NEVER touch the PA (key=%u unkey=%u enter=%u leave=%u)",
        g_key, g_unkey, g_enter, g_leave);
     CK(!g_tx_active, "★ and must not leave the transmitter on");
     reset();
-    CK(ctlb_tx_bursts(msg, 0, 1, 2, 0, 0, 0) == -1, "refuses zero length");
-    CK(ctlb_tx_bursts(msg, CTLB_MAX_MSG + 1u, 1, 2, 0, 0, 0) == -1, "refuses over length");
+    CK(ctlb_tx_bursts(msg, 0, 1, 2, 0, 0, 0, 0u) == -1, "refuses zero length");
+    CK(ctlb_tx_bursts(msg, CTLB_MAX_MSG + 1u, 1, 2, 0, 0, 0, 0u) == -1, "refuses over length");
     CK(g_ncap == 0, "nothing aired on a refusal");
 }
 
@@ -425,9 +430,9 @@ static void t_bounded(void)
         uint8_t msg[CTLB_MAX_MSG]; memset(msg, (uint8_t)len, sizeof msg);
         reset();
         (void)ctlb_tx_message(msg, len, 1, 2, 0);
-        CK(g_ncap <= AIRED(CTLB_MAX_BLOCKS),
-           "★ len %u aired %u bursts — the ceiling is %u", len, g_ncap, AIRED(CTLB_MAX_BLOCKS));
-        CK(g_ncap == AIRED(ctlb_blocks_for(len)), "len %u: %u bursts", len, g_ncap);
+        CK(g_ncap <= AIRED(CTLB_V2_BLOCKS(CTLB_V2_MAXK)),
+           "★ len %u aired %u bursts — the ceiling is %u", len, g_ncap, AIRED(CTLB_V2_BLOCKS(CTLB_V2_MAXK)));
+        CK(g_ncap == AIRED(V2NB(len)), "len %u: %u bursts", len, g_ncap);
         CK(g_ncap <= CTLB_TRAIN_MAX, "the timing record can hold every burst of the train");
         PA_SAFE();
     }
@@ -558,7 +563,7 @@ static void t_arq(void)
     CK(g_ctlb_arq_resends == 1 && g_ncap > base, "★ #337 C7-3 the message whose first key failed was not resent");
     ctlb_arq_abort(); PA_SAFE();
 
-    /* 4. no ACK: resend the identical message every 7.5 s; give up after 5 attempts in all */
+    /* 4. no ACK: resend the message every 7.5 s — the same header (identity), FRESH parity rows (#146); give up after 5 */
     reset();
     (void)ctlb_send_arq(msg, 20, PEER);
     base = g_ncap;
@@ -566,8 +571,11 @@ static void t_arq(void)
     CK(g_ctlb_arq_resends == 0, "not before 7.5 s");
     k_ticks += 1u; ctlb_arq_service();
     CK(g_ctlb_arq_resends == 1 && g_ncap == 2u * base, "★ resent at 7.5 s");
-    CK(memcmp(&g_cap[CTLB_PREAMBLES+1].buf[5], &g_cap[base+CTLB_PREAMBLES+1].buf[5], 10) == 0, "★ byte-identical resend");
-    CK(g_cap[CTLB_PREAMBLES].buf[3+9] == g_cap[base+CTLB_PREAMBLES].buf[3+9], "★ the resend keeps its message's N(S)");
+    CK(memcmp(&g_cap[CTLB_PREAMBLES].buf[3], &g_cap[base+CTLB_PREAMBLES].buf[3], CTLB_HDR_LEN) == 0,
+       "★ the resend's header is the first airing's: the same N(S) and k — one identity, its rows add up");
+    CK(g_cap[CTLB_PREAMBLES+1].buf[3] == 0u && g_cap[base+CTLB_PREAMBLES+1].buf[3] == (uint8_t)((3u + CTLB_V2_PAR) << 1),
+       "★ #146 the resend opens with FRESH parity row %u (DBSN<<1 0x%02x), not the data again",
+       3u + CTLB_V2_PAR, g_cap[base+CTLB_PREAMBLES+1].buf[3]);
     for (i = 0; i < 10; i++) { k_ticks += CTLB_ARQ_RETRY_MS; ctlb_arq_service(); }
     CK(g_ctlb_arq_resends == CTLB_ARQ_ATTEMPTS - 1u, "★ 1 + %u resends = 5 attempts", g_ctlb_arq_resends);
     CK(g_ctlb_arq_failed == 1 && !g_ctlb_arq.active, "★ then gives up");
@@ -889,18 +897,19 @@ static void t_rx_burst_holds(void)
 }
 
 /* BULK (#129): a blob aired after the message as segments of self-checked units, and back through the receive router */
-static uint8_t g_bblob[CTLB_BULK_MAX];
+static uint8_t g_bblob[CTLB_BULK_MAX], g_bpar[CTLB_BULK_PARB];
 static void t_bulk(void)
 {
-    const unsigned L = 1584u, NB = 64u * 3u + 10u;            /* 3 full segments (63 units + CRC-32 block) + 9 + 1 */
-    ctlb_bulk_tail bt = { g_bblob, L, 0x77u };
+    const unsigned L = 1584u, NB = 64u * 3u + 42u;   /* 3 full segments (63 units + CRC-32 block) + 9 data + 32 parity + 1 */
+    ctlb_bulk_tail bt = { g_bblob, L, 0x77u, g_bpar };
     uint8_t msg[20]; unsigned i, s, k;
     for (i = 0; i < CTLB_BULK_MAX; i++) g_bblob[i] = (uint8_t)(i * 29u + (i >> 8) + 3u);
+    CK(ctlb_bulk_par_make(g_bblob, L, g_bpar) == 0, "the blob's parity units are made");
     for (i = 0; i < 20; i++) msg[i] = (uint8_t)(0xA0u + i);
 
     /* bulk alone: preambles, four segments, the terminator */
     reset();
-    CK(ctlb_tx_over(0, 0u, 9u, 0x107A8Bu, 1, 0, 0u, 0u, 1u, &bt) == 1, "a bulk-only over is sent whole");
+    CK(ctlb_tx_over(0, 0u, 9u, 0x107A8Bu, 1, 0, 0u, 0u, 1u, &bt, 0u) == 1, "a bulk-only over is sent whole");
     PA_SAFE();
     CK(g_key == 1u, "ONE key-down for the whole train (%u)", g_key);
     CK(g_ncap == CTLB_PREAMBLES + 4u + NB + 1u, "bursts %u, want %u preambles + 4 headers + %u blocks + terminator",
@@ -929,33 +938,46 @@ static void t_bulk(void)
     { static ctlb_bulk_park park; ctlb_bulk_rx rx; memset(&rx, 0, sizeof rx); memset(&park, 0, sizeof park);
       rx.cur = CTLB_BULK_CUR_NONE; park.len = (uint16_t)L; park.sess = 0x77u; rx.park = &park;
       for (i = 0; i < g_ncap; i++) (void)ctlb_bulk_route(&rx, g_cap[i].buf[1], g_cap[i].buf + 3, g_cap[i].buf[2], 5u);
-      CK(ctlb_bulk_have(&park) == 198u && rx.crcbad == 0u && rx.tail == 4u && rx.hdr == 4u,
+      CK(ctlb_bulk_have(&park) == 230u && rx.crcbad == 0u && rx.tail == 4u && rx.hdr == 4u,
          "round trip: %u units, %u bad, %u tails", ctlb_bulk_have(&park), rx.crcbad, rx.tail);
-      CK(memcmp(park.unit, g_bblob, L) == 0, "round trip: the park holds the blob byte for byte"); }
+      CK(memcmp(park.unit, g_bblob, L) == 0, "round trip: the park holds the blob byte for byte");
+      /* #160: the same capture with every 7th unit burst lost (32 of them, data and parity alike): one airing, rebuilt */
+      { unsigned lost = 0u, blk = 0u;
+        memset(&rx, 0, sizeof rx); memset(&park, 0, sizeof park);
+        rx.cur = CTLB_BULK_CUR_NONE; park.len = (uint16_t)L; park.sess = 0x77u; rx.park = &park;
+        for (i = 0; i < g_ncap; i++) {
+            if (g_cap[i].buf[1] == CTLB_FP_RATE12 && (blk++ % 7u) == 3u && lost < 32u) { lost++; continue; }
+            (void)ctlb_bulk_route(&rx, g_cap[i].buf[1], g_cap[i].buf + 3, g_cap[i].buf[2], 5u);
+        }
+        CK(lost == 32u && ctlb_bulk_have(&park) == 198u, "32 unit bursts lost on the air, no CRC-32 block among them (have %u)", ctlb_bulk_have(&park));
+        CK(ctlb_bulk_rebuild(&park) >= 0 && ctlb_bulk_data_whole(&park) && memcmp(park.unit, g_bblob, L) == 0,
+           "★ #160 rebuilt from the parity the TX path aired: the blob byte for byte, from one airing"); } }
 
-    /* message then bulk: the preambles announce the message, the message keeps SAP 4 and A, the bulk follows it */
+    /* message then bulk: the preambles announce the message, the message keeps its SAP (v2's 10) and A, the bulk follows it */
     reset();
-    CK(ctlb_tx_over(msg, 20u, 9u, 0x107A8Bu, 1, 0, 0u, 3u, 1u, &bt) == 1, "message + bulk sent whole");
+    CK(ctlb_tx_over(msg, 20u, 9u, 0x107A8Bu, 1, 0, 0u, 3u, 1u, &bt, 0u) == 1, "message + bulk sent whole");
     PA_SAFE();
-    { unsigned nm = ctlb_blocks_for(20u);
+    { unsigned nm = V2NB(20u);
       CK(g_ncap == CTLB_PREAMBLES + 1u + nm + 4u + NB + 1u, "bursts %u", g_ncap);
       CK(g_cap[CTLB_PREAMBLES - 1u].buf[6] == 1u + nm, "the last preamble announces the message");
-      CK((g_cap[CTLB_PREAMBLES].buf[4] & 0xF0u) == CTLB_HDR_SAP && (g_cap[CTLB_PREAMBLES].buf[3] & CTLB_HDR_A),
-         "the message header is control's (SAP 4, A)");
+      CK((g_cap[CTLB_PREAMBLES].buf[4] & 0xF0u) == CTLB_SAP_V2 && (g_cap[CTLB_PREAMBLES].buf[3] & CTLB_HDR_A),
+         "the message header is control's (v2's SAP 10, A)");
       CK((g_cap[CTLB_PREAMBLES + 1u + nm].buf[4] & 0xF0u) == CTLB_SAP_BULK, "the bulk follows the message's blocks"); }
 
     /* refusals: nothing keys */
     reset();
-    { ctlb_bulk_tail z = { g_bblob, 0u, 1u }, big = { g_bblob, CTLB_BULK_MAX + 1u, 1u }, nul = { 0, 100u, 1u };
-      CK(ctlb_tx_over(0, 0u, 9u, 1u, 1, 0, 0u, 0u, 1u, &z) == 0, "an empty tail is refused");
-      CK(ctlb_tx_over(0, 0u, 9u, 1u, 1, 0, 0u, 0u, 1u, &big) == 0, "a tail over CTLB_BULK_MAX is refused");
-      CK(ctlb_tx_over(0, 0u, 9u, 1u, 1, 0, 0u, 0u, 1u, &nul) == 0, "a tail with no data is refused");
-      CK(ctlb_tx_over(0, 0u, 9u, 1u, 1, 0, 0u, 0u, 1u, 0) == 0, "no message and no tail is refused");
+    { ctlb_bulk_tail z = { g_bblob, 0u, 1u, g_bpar }, big = { g_bblob, CTLB_BULK_MAX + 1u, 1u, g_bpar },
+                     nul = { 0, 100u, 1u, g_bpar }, nopar = { g_bblob, L, 1u, 0 };
+      CK(ctlb_tx_over(0, 0u, 9u, 1u, 1, 0, 0u, 0u, 1u, &nopar, 0u) == 0, "★ #160 a tail without its parity is refused");
+      CK(ctlb_tx_over(0, 0u, 9u, 1u, 1, 0, 0u, 0u, 1u, &z, 0u) == 0, "an empty tail is refused");
+      CK(ctlb_tx_over(0, 0u, 9u, 1u, 1, 0, 0u, 0u, 1u, &big, 0u) == 0, "a tail over CTLB_BULK_MAX is refused");
+      CK(ctlb_tx_over(0, 0u, 9u, 1u, 1, 0, 0u, 0u, 1u, &nul, 0u) == 0, "a tail with no data is refused");
+      CK(ctlb_tx_over(0, 0u, 9u, 1u, 1, 0, 0u, 0u, 1u, 0, 0u) == 0, "no message and no tail is refused");
       CK(g_key == 0u && g_ncap == 0u, "★ a refused bulk over never keys (key %u, bursts %u)", g_key, g_ncap); }
 
     /* a NAK mid-train stops it: no further segment, no terminator, the PA still released */
     reset(); g_nak_after = CTLB_PREAMBLES + 70u;
-    CK(ctlb_tx_over(0, 0u, 9u, 0x107A8Bu, 1, 0, 0u, 0u, 1u, &bt) == 0, "a NAK fails the over");
+    CK(ctlb_tx_over(0, 0u, 9u, 0x107A8Bu, 1, 0, 0u, 0u, 1u, &bt, 0u) == 0, "a NAK fails the over");
     PA_SAFE();
     CK(g_ncap == CTLB_PREAMBLES + 70u, "nothing aired after the NAK (%u)", g_ncap);
 }
@@ -969,6 +991,6 @@ int main(void)
     t_channel_precedence(); t_arq(); t_rx_data_holds(); t_rx_burst_holds(); t_ptt_holds(); t_bulk();
     if (fails) { printf("ctlbursttxhost: %d FAILED\n", fails); return 1; }
     printf("ctlbursttxhost: all checks passed (max %u bursts per message: %u preambles + header + %u blocks + terminator)\n",
-           AIRED(CTLB_MAX_BLOCKS), CTLB_PREAMBLES, CTLB_MAX_BLOCKS);
+           AIRED(CTLB_V2_BLOCKS(CTLB_V2_MAXK)), CTLB_PREAMBLES, CTLB_V2_BLOCKS(CTLB_V2_MAXK));
     return 0;
 }

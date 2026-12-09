@@ -10,7 +10,7 @@ ASYM     = sha512.c ed25519.c                 # signatures / PAKE / certs
 
 all: test
 
-test: test_golay24 test_prims test_kdf test_pqpair test_curve test_ed25519 demo demo_kex demo_spake2 demo_voice test_ambe49 test_ambe_fec test_identity test_interop test_control test_ctrl_bounds test_mi test_mi_v2 test_voice_v3_e2e test_v3_multicand test_v3_reacq test_v3_pianchor test_hop_skew test_wipe test_sfc_wrap test_iv_reuse test_iv_advance test_iv_lease test_replay test_rx_resync test_timesync test_ping test_echo test_voice_slot test_burst_fh test_siv test_replay_window test_registry test_kdf_v2 test_voice_talker tools/gen_v3_fixtures
+test: test_golay24 test_prims test_kdf test_pqpair test_curve test_ed25519 demo demo_kex demo_spake2 demo_voice test_ambe49 test_ambe_fec test_identity test_interop test_control test_ctrl_bounds test_mi test_mi_v2 test_voice_v3_e2e test_v3_multicand test_v3_reacq test_v3_pianchor test_hop_skew test_wipe test_sfc_wrap test_iv_reuse test_iv_advance test_iv_lease test_replay test_rx_resync test_timesync test_ping test_echo test_voice_slot test_burst_fh test_siv test_replay_window test_registry test_kdf_v2 test_voice_talker test_fec tools/gen_v3_fixtures
 	@echo "── Golay(24,12) decoder == exhaustive search, all 2^24 (#187) ──" && ./test_golay24
 	@echo "── Golay decoder fault-inject (#187) ──" && $(MAKE) --no-print-directory test_golay24_faultinject
 	@echo "── primitives ──"            && ./test_prims
@@ -62,6 +62,7 @@ test: test_golay24 test_prims test_kdf test_pqpair test_curve test_ed25519 demo 
 	  if ./test_echo_fi > /dev/null 2>&1; then echo "  FAULT-INJECT FAILED: $$d still passed test_echo"; rm -f test_echo_fi; exit 1; fi; \
 	  echo "  ok: $$d FAILS test_echo"; \
 	done; rm -f test_echo_fi
+	@echo "── Reed-Solomon erasure coding vs reedsolo (#146) ──" && ./test_fec && $(MAKE) --no-print-directory test_fec_faultinject
 	@echo "── in-band MI/session ──"  && ./test_mi
 	@echo "── MI v2 codec (Build A) ──" && ./test_mi_v2
 	@echo "── voice v3 e2e (#133 advancing-IV) ──" && ./test_voice_v3_e2e
@@ -590,9 +591,24 @@ golden_vectors: $(CORE) $(VOICE) control.c golden_vectors.c
 	$(CC) $(CFLAGS) $(CORE) $(VOICE) control.c golden_vectors.c -o $@
 
 clean:
-	rm -f tools/gen_v3_fixtures test_pqpair test_siv test_replay_window test_registry test_kdf_v2 test_voice_talker test_wipe test_ping test_echo test_echo_fi test_timesync test_timesync_fi test_timesync_fi.log test_voice_slot test_iv_lease test_rx_resync test_replay test_sfc_wrap test_hop_skew test_prims test_kdf test_curve test_ed25519 demo demo_kex demo_spake2 demo_voice test_ambe49 test_identity test_interop test_control test_ctrl_bounds test_mi test_voice_v3_e2e golden_vectors golden_vectors.txt
+	rm -f test_fec test_fec_fi test_fec_fi.log tools/gen_v3_fixtures test_pqpair test_siv test_replay_window test_registry test_kdf_v2 test_voice_talker test_wipe test_ping test_echo test_echo_fi test_timesync test_timesync_fi test_timesync_fi.log test_voice_slot test_iv_lease test_rx_resync test_replay test_sfc_wrap test_hop_skew test_prims test_kdf test_curve test_ed25519 demo demo_kex demo_spake2 demo_voice test_ambe49 test_identity test_interop test_control test_ctrl_bounds test_mi test_voice_v3_e2e golden_vectors golden_vectors.txt
 
 .PHONY: all test clean
+
+# #146 the data transport's Reed-Solomon erasure coder; kat/rs_reedsolo.txt is made by tools/gen_fec_kat.py from the
+# independent `reedsolo` library (not needed to build or test). Each mutant must FAIL test_fec in the check named after it.
+test_fec: fec.c fec.h test_fec.c kat/rs_reedsolo.txt
+	$(CC) $(CFLAGS) fec.c test_fec.c -o $@
+.PHONY: test_fec_faultinject
+test_fec_faultinject: fec.c fec.h test_fec.c kat/rs_reedsolo.txt
+	@for m in "FEC_FAULT_ROOT_OFFSET:KAT encode" "FEC_FAULT_PARITY_ROW:KAT encode" "FEC_FAULT_OVER_ERASE:erasures is refused" \
+	          "FEC_FAULT_COLUMN:8-byte rows"; do \
+	  d=$${m%%:*}; want=$${m#*:}; \
+	  $(CC) $(CFLAGS) -D$$d fec.c test_fec.c -o test_fec_fi || { echo "  FAULT-INJECT BROKEN: $$d does not compile"; exit 1; }; \
+	  if ./test_fec_fi > test_fec_fi.log 2>&1; then echo "  FAULT-INJECT FAILED: $$d passed test_fec"; rm -f test_fec_fi test_fec_fi.log; exit 1; fi; \
+	  if ! grep -q "FAIL  .*$$want" test_fec_fi.log; then echo "  FAULT-INJECT FAILED: $$d failed, but not in '$$want':"; cat test_fec_fi.log; rm -f test_fec_fi test_fec_fi.log; exit 1; fi; \
+	  rm -f test_fec_fi test_fec_fi.log; echo "  ok: $$d FAILS test_fec ($$want)"; \
+	done
 
 # ★ #193 the v3 over counter's persistent lease log (reboot + power-loss unique over indices).
 test_iv_lease: iv_lease.c iv_lease.h test_iv_lease.c

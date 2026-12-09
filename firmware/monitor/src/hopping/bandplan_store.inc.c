@@ -29,7 +29,7 @@ static void bpw_report(void);
 static void bpw_grant_arm(uint16_t to_id);   /* arm a CFG_GRANT; bpw_service sends it */
 static void nreg_force_skip(void);           /* net_reg.inc.c (later): a takeover skips what the old master may have granted */
 static void nreg_show(void);                 /* net_reg.inc.c: `plan net` */
-static void nreg_bcast_soon(uint32_t delay_ms, uint8_t tries);
+static void nreg_bcast_soon(uint32_t delay_ms, uint8_t tries, uint32_t joiner);
 
 static ms_state g_ms;
 static uint32_t bp_version(void){ return ms_version(g_bp_term, g_bp_seq); }   /* the selected channel's plan */
@@ -306,7 +306,7 @@ static void cmd_plan(int argc, char *argv[])
     /* `plan net` — the net's member registry (net_reg.inc.c): who holds which index, the next one, whether this radio may
      * invite; `plan net send` sends it to the net now (KEYS THE PA, from bpw_service) */
     if(streq(s, "net")){
-        if(argc > 2 && streq(argv[2], "send")){ nreg_bcast_soon(0u, 1u); puts_("net: the registry goes to the net on the next quiet pass (KEYS THE PA)\n"); }
+        if(argc > 2 && streq(argv[2], "send")){ nreg_bcast_soon(0u, 1u, 0u); puts_("net: the registry goes to the net on the next quiet pass (KEYS THE PA)\n"); }
         nreg_show(); return;
     }
     if(streq(s, "master")){

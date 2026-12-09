@@ -7,6 +7,13 @@ and how to bring another radio into a net that already exists.
 > and every CICADA development transmission went into a dummy load, with the radios inside a shielded box. Pairing transmits. Read the
 > [disclaimer](../../DISCLAIMER.md) and [legal and safety](../legal-and-safety.md) first.
 
+## After updating from v1.2.0 or earlier
+
+Later firmware sends its data (pairing, joins, time sync, Radio Check) in a new, error-corrected format that v1.2.0
+and earlier cannot read, and it cannot read theirs. **Update every radio of a net together.** A radio that hears one
+still on the earlier format shows **OLD RADIO: NEEDS UPDATE**; a pairing or invite with it ends with *The other radio
+runs an older version: update.*
+
 ## After updating from v1.1.0 or earlier
 
 The first time a radio starts v1.2.0 it removes a key stored by older firmware, because that key came from a pairing that
@@ -176,7 +183,7 @@ plan and role are still in use. **GREEN** tries again; **RED** leaves.
 | The net could not take another radio. | (Invite.) The master's member list is full, or could not be saved. |
 | Only the net's master can invite a radio. | Invite from the radio that shows MASTER. |
 | This radio's net is not ready to invite yet. | No net key is stored, a member's DMR ID is not known yet, or the hop plan has not been saved. |
-| The other radio runs an older version: update. | The two radios run CICADA builds whose pairing differs. Update both. |
+| The other radio runs an older version: update. | The two radios run CICADA builds whose pairing or data transport differs (a radio on v1.2.0 or earlier pairing with a later one). Update both. |
 
 On the bench, pairing mostly fails when the two radios are close enough to overload each other. Distance is the first
 thing to try.

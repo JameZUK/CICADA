@@ -200,6 +200,15 @@ CASES = [
   ("1", "the role", "2310202"), "net_ident.inc.c", 'puts_(" dmrid="); putdec(g_nid.dmr_id);'),
  ("joinota.py",    "INVITE",   "INVITE CODE: 123456\n  the joiner receives THIS net's key\n",
   ("123456",), "pair_wire.inc.c", 'puts_(join ? "INVITE CODE: " : "PAIRING CODE: ");'),
+ # #155 the registry pages a master gave a joiner; #156 the master's roster across a join (`pb`)
+ ("joinota.py",    "NET_TOJ",  "  pages tx=5/rx=0 bad=0 to-joiner=1 (owed) merged=0 full=0 conflicts=0\n",
+  ("1",), "net_reg.inc.c", 'puts_(" to-joiner="); putdec(g_nreg_pg_txj);'),
+ ("joinota.py",    "PB_HEAD",  "pb roster 3/32  present=2  heard=41  learned=3\n",
+  ("3",), "phonebook.inc.c", 'puts_("pb roster "); putdec(pb_count());'),
+ ("joinota.py",    "PB_ROW",   "  idx 13  HERE  id 16757381  rssi -3dB  R-BBBB  [stored]\n",
+  ("13", "16757381"), "phonebook.inc.c", 'puts_(e->present ? "  HERE " : "  gone ");'),
+ ("joinota.py",    "PB_ROW",   "  idx 4  gone  id --  rssi +0dB  idx 4\n",
+  ("4", "--"), "phonebook.inc.c", 'if (e->dmr_id) putdec(e->dmr_id); else puts_("--");'),
  # vbert's slot-in-the-burst line: 12 counts (clean, bit-err, unmatched, muted for slots 0, 1, 2)
  ("vbert.py",      "SLOT",     "vbert slot: 10 2 0 5 11 3 1 0 12 0 0 0\n",
   (" 10 2 0 5 11 3 1 0 12 0 0 0",), "mode_dmr.inc.c", 'puts_("\\nvbert slot:");'),

@@ -594,17 +594,23 @@ def run(ctx, args):
     return 0 if okall else 1
 
 
-def _boot_event_check(ctx, B, sid, _sleep=time.sleep, _capture=None):
-    """Read `fault` once the flash boot is BOOT_WINDOW_S old; on any fault since boot, capture BOOT_EVENT_CMDS to
-    bootevent_<sid>.txt BEFORE anything else touches the radio. Returns the count (None = unreadable, said so)."""
+def boot_faults(B, sid, _sleep=time.sleep):
+    """THE boot-fault read: wait until the boot is BOOT_WINDOW_S old, then (count, last) from `fault` — count None =
+    unreadable. One implementation for the flash boot check and bootarm (R-S5)."""
     import _common as C
-    if _capture is None:
-        import con
-        _capture = con.capture
     m = C.UPTIME.search(B.mon(sid, "uptime", read_secs=6) or "")
     if m and int(m.group(1)) < BOOT_WINDOW_S:
         _sleep(BOOT_WINDOW_S - int(m.group(1)))
-    n, last = B.parse_faults(B.mon(sid, "fault", read_secs=10) or "")
+    return B.parse_faults(B.mon(sid, "fault", read_secs=10) or "")
+
+
+def _boot_event_check(ctx, B, sid, _sleep=time.sleep, _capture=None):
+    """Read `fault` once the flash boot is BOOT_WINDOW_S old; on any fault since boot, capture BOOT_EVENT_CMDS to
+    bootevent_<sid>.txt BEFORE anything else touches the radio. Returns the count (None = unreadable, said so)."""
+    if _capture is None:
+        import con
+        _capture = con.capture
+    n, last = boot_faults(B, sid, _sleep)
     if n is None:
         ctx.log("  %s: boot check — `fault` UNREADABLE (not zero)" % sid)
         return None

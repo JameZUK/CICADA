@@ -108,5 +108,6 @@ unplugged.
 | a run is still going and should not be | `benchctl stop`, or `benchctl safe` |
 | a radio may still be keyed | `benchctl safe`; read `status`; if a radio does not answer, remove its power |
 | a radio enumerates but does not answer | `benchctl run rescue` before power-cycling |
+| a radio dropped off USB | `benchctl run rescue who=<radio>` (or `who=all`): it waits for the radio to come back, then switches its port back on, resets its hub, then the port above; a radio on another host gets that host rebooted |
 | a radio does not boot the app | the USB bootloader: flash a known image (see [../user/installing.md](../user/installing.md)) |
 | `fault` counts rising during a measurement | treat the measurement as suspect and say so |

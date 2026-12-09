@@ -5,6 +5,62 @@ This file lists what each release of CICADA contains, newest first. Versions fol
 one of them was measured into dummy loads or attenuators, with the radios inside a shielded box, and says nothing about on-air behaviour (see the
 [disclaimer](DISCLAIMER.md)).
 
+## 1.3.0 — 2026-12-09 — error-corrected data transport
+
+Every data transmission (control messages, pairing and join frames, and the post-quantum key) now carries a check on
+each block and Reed–Solomon error correction, so a few damaged or lost blocks no longer lose a message. **Update every
+radio of a net at the same time**: radios on 1.3.0 and on 1.2.0 or earlier cannot read each other's data. Keys made
+by 1.2.0 are kept, so the net does not need pairing again.
+
+- **Every block checks itself, and a message survives lost blocks (data transport v2).** A message airs as rows of 8
+  bytes, each with a CRC-16 over its data, its position and the message it belongs to, followed by 3 Reed–Solomon
+  repair rows: any k good rows of a k-row message rebuild it, so any 3 rows lost or damaged in an airing cost
+  nothing. A resend carries fresh repair rows instead of a copy, and the receiver keeps every good row of a message
+  across airings for 40 s. Before, the radio had no check on a single block: one damaged or lost block lost the whole
+  message, and a part-built message could take in blocks of a later one. A message is now 4 blocks longer than its
+  data (a 30-byte message airs as 8 blocks instead of 4, about 0.24 s more).
+  On the bench, joining a net over a weak path: 12 of 12 joins completed, against 7 of 9 on 1.2.0, and no control
+  message was lost to damage in 12 joins, against 19 lost in 9 joins on 1.2.0 (7 of the 9 lost at least one). Both
+  1.2.0 failures fell in one hour of poor conditions that the new transport was not run in. At Very Low power, every
+  exchange was answered in two runs of 16 each way and none of 584 messages was refused; the old transport refused 2
+  in 3 such runs.
+- **The post-quantum key carries 32 repair units.** The 1.5 KB of key in a pairing offer or reply is 198 self-checking
+  units; 32 Reed–Solomon units now follow them, and any 198 of the 230 rebuild the key, so a unit lost on every airing
+  no longer stalls a pairing or a join. An airing is 32 bursts (about 2 s) longer. On the bench the key arrived whole
+  in its first airing 6 of 6 times, against 0 of 12 without the repair units (the same build otherwise, tested before
+  and after).
+- **Pairing frames build up across airings.** A pairing frame keeps one identity across its re-airs, so the rows of
+  every airing add up, and a part-built frame that another message interrupts waits on a shelf instead of being
+  dropped. Before, a joining radio that lost the header of most of the master's confirmation airings never put one
+  together from the rows it did hear.
+- **A radio still on an older version is named.** A radio on 1.3.0 that hears data from one on 1.2.0 or earlier says
+  so on the console and in the banner OLD RADIO: NEEDS UPDATE (at most once in ten minutes while more arrives), and a
+  pairing or join with such a radio ends with "The other radio runs an older version: update." On the bench, the three
+  updated radios each said it once when the fourth was put back on 1.2.0, and never with all four updated.
+- **A join no longer fails when its confirmation is lost once.** The joining radio opens the net's plan with the key the
+  master's confirmation carries. If that confirmation was lost, the master's plan handover used up its tries on messages
+  the joiner could not open, and the join failed before the joiner's repeated reply could bring the confirmation round
+  again. Since 1.2.0's reply carries the post-quantum ciphertext (about 14 s on the air), one lost confirmation was
+  enough over a weaker path. Now a repeated reply stops the handover, the confirmation goes out again, and the handover
+  starts afresh once it has. Pairing two radios into a new net was not affected.
+- **Fixed: a joining radio gave up just before its confirmation arrived.** When its deadline passed during its last
+  reply, the joining radio gave up as it stopped transmitting, and the master's confirmation answering that reply
+  arrived about 0.3 s later. It now waits for the answer to its last reply.
+- **Fixed: a new member could miss the net's member list.** After a join the master sends the list of members to the
+  net twice, unacknowledged, at moments when the new member is itself transmitting its own announcements, and it could
+  miss both. The master now also sends it to the new member as an acknowledged message, resent until it is
+  acknowledged. On the bench, 3 of 3 joins left the new member with the full list.
+- **Fixed: the baseband could restart just after start-up.** In about 1 in 25 starts after a firmware install (23 of
+  570, on five radios) the baseband restarted about 2 s after the radio entered DMR, and could stay stuck until the
+  battery was removed: start-up sent the DMR receive set-up onto the FM receiver it had just started. The radio now
+  stops a running FM receiver before entering DMR, as switching from FM to DMR already did. On the bench, 0 of 32
+  starts after an install restarted; that is not yet enough starts to prove the rate.
+- **Console:** `ctl` shows the transport's work (`rows:`, `msgs:`, `shelf:`; [control messages](docs/developer/protocols/control-messages.md));
+  `ctl rxlog` lists every transmission the radio heard and its own, `pair log` each pairing frame taken or sent, and
+  `sct tape rxbad` keeps the baseband traffic around the first damaged block received.
+- **Build:** `crypto-core/fec.c` is the Reed–Solomon coder (GF(2⁸)); its tests check it byte for byte against
+  vectors made with the independent `reedsolo` library (which the build does not need).
+
 ## 1.2.0 — 2026-12-06 — post-quantum pairing
 
 Pairing becomes post-quantum: a recording of a pairing or a join gives nothing away, even to someone who can later
