@@ -217,7 +217,7 @@ KEYED_DEC = [
     ("mode_dmr.inc.c", "dmr2 walkone",     r"if\(v == MP_DEC_BAD\)\{ puts_\(\"dmr2 walkone: bad"),
     ("mode_dmr.inc.c", "dmr2 ber secs",    r"secs = parse_dec\(argv\[3\], MP_DEC_BAD\);"),
     # the rest of the bad-number-as-0 family: a slot, a grant target (TRANSMITS), the PTT profile
-    ("bandplan_store.inc.c", "plan on/off/del slot", r"uint32_t i = parse_dec\(argv\[2\],MP_DEC_BAD\);[^\n]*\n\s*if\(i == MP_DEC_BAD \|\| i >= g_bp\.n\)"),
+    ("bandplan_store.inc.c", "plan on/off/del slot", r"uint32_t i = parse_dec\(argv\[2\],MP_DEC_BAD\);[^\n]*\n\s*if\(i == MP_DEC_BAD \|\| i >= plan_shown\(\)->n\)"),
     ("bandplan_store.inc.c", "plan grant id",  r"uint32_t to = parse_dec\(argv\[2\],MP_DEC_BAD\);(?:[^\n]*\n)+?\s*if\(to == MP_DEC_BAD \|\| to > 0x00FFFFFFu \|\| "
                                                r"\(uint16_t\)to == 0u \|\| \(uint16_t\)to == 0xFFFFu\)"),   # the DMR ID, mapped as ms_init maps it
     ("main.c",         "ptt freq",         r"uint32_t v=parse_dec\(argv\[2\],MP_DEC_BAD\);(?:[^\n]*\n)+?\s*if\(v == MP_DEC_BAD \|\| \(v && "),
@@ -576,7 +576,7 @@ def selftest():
                                        "khz=parse_dec(argv[2],0); if(0){ puts_(\"hw atx: bad kHz"),
                       ("mode_dmr.inc.c", "if(v == MP_DEC_BAD){ puts_(\"dmr2 tx: bad seconds", "if(0){ puts_(\"dmr2 tx: bad seconds"),
                       ("bandplan_store.inc.c", "uint32_t to = parse_dec(argv[2],MP_DEC_BAD);", "uint32_t to = parse_dec(argv[2],0);"),
-                      ("bandplan_store.inc.c", "if(i == MP_DEC_BAD || i >= g_bp.n)", "if(i >= g_bp.n)"),
+                      ("bandplan_store.inc.c", "if(i == MP_DEC_BAD || i >= plan_shown()->n)", "if(i >= plan_shown()->n)"),
                       ("main.c", "if(v == MP_DEC_BAD || v > 15u){ puts_(\"ptt cc: bad", "if(0){ puts_(\"ptt cc: bad"),
                       ("main.c", "if(ev == MP_DEC_BAD || ev > 1u){ puts_(\"ptt enc:", "if(0){ puts_(\"ptt enc:"),
                       ("main.c", "if(v == MP_DEC_BAD || (v && ", "if((v && "),

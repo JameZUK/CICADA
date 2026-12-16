@@ -639,7 +639,9 @@ static void chan_boot_apply(void){
     g_bfh_set = (uint8_t)cs_bfh_of(&r);              /* the first encrypted call reads it */
 #endif
 #ifndef CHAN_FAULT_BOOT_NO_FH    /* R-C3: settingsstorehost t_chan_fh FAILS without it */
+    k_mutex_lock(&g_bus);                            /* the hop set changes under g_bus (#179); a no-op before the kernel */
     g_fh_enabled = (uint8_t)cs_fh_of(&r);            /* the channel's Freq Hop */
+    k_mutex_unlock(&g_bus);
 #endif
 #ifndef CHAN_FAULT_BOOT_NO_PLAN   /* R-C3: settingsstorehost t_plan_per_channel FAILS without it */
     /* the selected channel's hop plan (its own, or the base copy) — bandplan_load(1) restored mastership only */

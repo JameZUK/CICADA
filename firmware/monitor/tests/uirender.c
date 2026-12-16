@@ -165,7 +165,6 @@ static void settings_sync_from_radio(void)
     fx(SET_TIME_SYNC, 1u);                         /* On (timesync_wire.inc.c g_ts_on) */
     fx(SET_AUTO_SYNC, 2u);                         /* 10 Min (timesync_wire.inc.c TS_AUTO_DEFAULT) */
     fx(SET_GPS, 1u);                               /* On (rf.inc.c g_gps_on) */
-    fx(SET_BFH_CLPARK, 1u);                        /* Carrier Park On (rtc_hop.inc.c g_bfh_clpark) */
     fx(SET_RX_NIBGUARD, 1u);                       /* Garble Mute On (mode_dmr.inc.c g_rx_nibguard) */
     fx(SET_TX_LEADIN, TXLEAD_FULL);                /* TX Lead-in Full (rtc_hop.inc.c g_tx_leadin) */
 }
@@ -175,6 +174,7 @@ static void settings_sync_from_radio(void)
  * main screen is drawn from — and deliberately one with a fault pending and the baseband read, because those are the rows
  * worth seeing populated. */
 static unsigned plan_menu_count(void){ return 3u; }   /* the Hop Plan page's Range row: plan_menu.inc.c on target */
+static int plan_menu_unsent(void){ return 0; }   /* the Send to Net row's "Not sent" (#111): plan_menu.inc.c on target */
 static const char *about_info(uint8_t id, char *buf)
 {
     char *p = buf;

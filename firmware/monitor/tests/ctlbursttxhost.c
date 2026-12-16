@@ -139,19 +139,21 @@ static uint8_t g_mode = MODE_DMR;
 static uint32_t g_dmr_id = 0x107A8Bu;
 static uint16_t g_cd_0d_n;          /* the carrier-lost count (voice.inc.c): end of call */
 
+static uint32_t mon_irq_save(void){ return 0u; }              /* stub: IRQ guard (mon.h) — the receive log and the preamble record are taken under it */
+static void mon_irq_restore(uint32_t s){ (void)s; }
 #include "ctl_burst.inc.c"
 #define V2NB(len) CTLB_V2_BLOCKS(((len) + 7u) / 8u)   /* a message's blocks per airing (#146 v2) */
 static uint16_t g_radio_rssi;   /* stub: ctlb_rx_route77 latches the per-message RSSI (mode_dmr.inc.c) */
 static void rssi_trace_burst(void) { }   /* stub: the sampling trace lives in mode_dmr.inc.c */
 static void tape_note_rxbad(void){}         /* stub: `sct tape rxbad`'s trigger (sct.inc.c) */
-static uint32_t mon_irq_save(void){ return 0u; }              /* stub: IRQ guard (mon.h) — the receive log claims its slot under it */
-static void mon_irq_restore(uint32_t s){ (void)s; }
 #include "ctl_burst_rx.inc.c"
 /* the pairing-in-progress hook ctl_burst_tx reads (pair_wire.inc.c on the radio) */
 static int g_host_pairing;
 static int pair_low_power(void) { return g_host_pairing; }
 static uint8_t g_host_rung_base;       /* pair_rung_base(): where the radio's pairing ladder stands */
 static uint8_t pair_rung_base(void) { return g_host_rung_base; }
+static unsigned g_host_heard_n; static uint8_t g_host_heard_pos;   /* pair_heard_at(): an ACKed pairing try's position */
+static void pair_heard_at(uint8_t pos) { g_host_heard_n++; g_host_heard_pos = pos; g_host_rung_base = pos; }   /* the count moves, as pair_wire's */
 static int g_host_ptt;                  /* panel.inc.c ptt_holds_background(): PTT held (under Busy Hold) */
 static int ptt_holds_background(void) { return g_host_ptt; }
 #include "ctl_burst_tx.inc.c"
@@ -172,6 +174,7 @@ static void reset(void)
   g_stub_call_active=0; g_stub_rx_open=0; g_ctlb_rxholding=0; g_ctlb_rxheld=g_ctlb_rxheld_expired=0; g_locks=g_unlocks=0; g_ctlb_due_tick=0; g_ctlb_arq_qr=g_ctlb_arq_qn=0; g_ctlb_arq_qfull=0;
   g_ctlb_resp_due_new=0; g_ctlb_resp_due_tk=0; g_ctlb_resp_expired=0; g_ctlb_resp_due_0d=0; g_cd_0d_n=0; g_ctlb_arq_held=0; g_ctlb_arq_excl=0; g_ctlb_resp_qn=0; g_ctlb_resp_lost=0;
   g_ctlb_route_tk=0; g_ctlb_route_t0=0; g_ctlb_burstheld=g_ctlb_burstheld_expired=0; g_ctlb_burstheld_run=g_ctlb_burstexp_run=0;
+  g_ctlb_ackwin_tk=0; g_ctlb_ackheld=g_ctlb_ackheld_win=0;
   g_bulk_rx.cur=CTLB_BULK_CUR_NONE; }
 
 /* the train, as the stock firmware shapes it: P preambles, then the header, then the blocks. TRAIN is the count of message
@@ -754,6 +757,32 @@ static void t_power(void)
     for (i = 0; i < 10; i++) { k_ticks += CTLB_ARQ_RETRY_MS; ctlb_arq_service(); }
     CK(g_nkey_pl >= 1u && g_key_pl[0] == pair_pl1(8u), "★ #464 a pairing handover's first try continues the ladder (%02x)", g_key_pl[0]);
     g_host_rung_base = 0u;
+    /* #165: a pairing message's ACK names the rung that reached the peer — the latest try's. It is held, so the next message
+     * (the plan's next chunk) starts there instead of back at the bottom of the ladder (HW 2026-12-10 s_f165c: the weaker
+     * sender's advert was ACKed at its 8/8 try after a lost 5/8 one in 15 of 18 re-keys; the chunk, held, 12/12 first time). */
+    g_host_rung_base = 2u; g_host_heard_n = 0u;
+    reset(); g_nkey_pl = 0;
+    (void)ctlb_send_arq_upto(msg, 20, PEER, CTLB_UPTO_PAIR);           /* try 0: position 2 (5/8) */
+    k_ticks += CTLB_ARQ_RETRY_MS; ctlb_arq_service();                   /* try 1: position 7 (8/8) */
+    g_ctlb_resp_in.pend = 1; g_ctlb_resp_in.dst = g_dmr_id; g_ctlb_resp_in.src = PEER; g_ctlb_resp_in.cls = CTLB_RESP_ACK_CLS;
+    g_ctlb_resp_in.ns = g_ctlb_arq.ns; ctlb_arq_service();
+    CK(g_nkey_pl == 2u && g_key_pl[0] == pair_try_pl1(2u, 0) && g_key_pl[1] == pair_try_pl1(2u, 1) && pl1_pair_e8(g_key_pl[0]) == 5u
+       && pl1_pair_e8(g_key_pl[1]) == 8u && g_ctlb_arq_acked == 1u && !g_ctlb_arq.active,
+       "the case: tried at 5/8 then 8/8, ACKed after the second (keys %u: %02x %02x, acked %u)", g_nkey_pl, g_key_pl[0], g_key_pl[1],
+       g_ctlb_arq_acked);
+    CK(g_host_heard_n == 1u && g_host_heard_pos == (uint8_t)pair_try_pos(2u, 1u),
+       "★ #165 the ACK holds the rung of the try it answered (held %u at %u, want %u)", g_host_heard_n, g_host_heard_pos,
+       (unsigned)pair_try_pos(2u, 1u));
+    (void)ctlb_send_arq_upto(msg, 20, PEER, CTLB_UPTO_PAIR);           /* the next message */
+    CK(g_nkey_pl == 3u && g_key_pl[2] == g_key_pl[1],
+       "★ #165 ...so the next message's first try keys at the rung that was heard (%02x, heard at %02x)", g_key_pl[2], g_key_pl[1]);
+    /* non-firing: an ACK of a message sent under the user's policy holds nothing (it never rode the ladder) */
+    g_host_heard_n = 0u; reset(); g_nkey_pl = 0;
+    (void)ctlb_send_arq_upto(msg, 20, PEER, CTLB_UPTO_POLICY);
+    g_ctlb_resp_in.pend = 1; g_ctlb_resp_in.dst = g_dmr_id; g_ctlb_resp_in.src = PEER; g_ctlb_resp_in.cls = CTLB_RESP_ACK_CLS;
+    g_ctlb_resp_in.ns = g_ctlb_arq.ns; ctlb_arq_service();
+    CK(g_ctlb_arq_acked == 1u && g_host_heard_n == 0u, "★ #165 a policy message's ACK holds no pairing rung (held %u)", g_host_heard_n);
+    g_host_rung_base = 0u;
     g_host_pairing = 0;
     CK(ctlb_ack_pl1(PEER, 7u) == 1u + PWR_VLOW, "★ #305 out of pairing the ACK is a level again (Very Low first)");
     CK(pwr_vlow_apc(59u, 55u) == 55u && pwr_vlow_apc(35u, 29u) == 29u, "★ #308 a MEASURED Very Low is used (R-5E6F 55, R-1A2B 29)");
@@ -844,6 +873,78 @@ static void t_rx_data_holds(void)
  * at CTLB_RXHOLD_MAX_MS, far short of a v4 pairing over (a message + four bulk segments, ~13.6 s). S5 2026-12-05: a joiner
  * finished the initiator's key mid-OFFER and keyed its REPLY at once over the OFFER's last segment; the initiator, still
  * transmitting, missed the REPLY's frame in every run. Every burst here goes through the real feed (ctlb_rx_route77). */
+/* #168: an ARQ try's ACK is on its way back as the try un-keys — nothing keys over it. HW 2026-12-10: a pairing CONFIRM
+ * re-air keyed ~70 ms after a handover try and the joiner's ACK was lost (2 of 22 re-keys). The window opens at the try's
+ * un-key, holds every keyer for CTLB_ACK_WIN_MS while the message is unanswered, and ends early when the ACK is taken. */
+static void t_ack_window(void)
+{
+    uint8_t msg[20]; unsigned i;
+    const uint32_t PEER = 0x105E6Fu;
+    for (i = 0; i < 20; i++) msg[i] = (uint8_t)(0xA0 + i);
+
+    /* control: no message under ARQ -> the bracket opens at once */
+    reset();
+    CK(ctlb_key_begin() == 1 && g_ctlb_ackheld == 0, "control: idle, nothing under ARQ, the bracket opens"); ctlb_key_end();
+
+    /* firing: a first try just un-keyed -> held for the whole window, counted once, the bus released each time */
+    reset();
+    CK(ctlb_send_arq(msg, 20, PEER) == 1 && g_ctlb_arq.active, "the message is under ARQ");
+    CK(g_ctlb_ackwin_tk != 0u, "★ #168 the first try's un-key opened an ACK window");
+    { unsigned l0 = g_locks, u0 = g_unlocks;
+      CK(ctlb_key_begin() == 0, "★ #168 a keyer due right after the try keyed over the ACK on its way back");
+      CK(ctlb_key_begin() == 0, "still held on the next tick");
+      CK(g_locks - l0 == g_unlocks - u0, "the bus is released when held");
+      CK(g_ctlb_ackheld == 1, "★ #168 the hold is counted once per try (%u)", g_ctlb_ackheld); }
+    k_ticks += CTLB_ACK_WIN_MS - 1u;
+    CK(ctlb_key_begin() == 0, "held to the window's last ms");
+    k_ticks += 1u;
+    CK(ctlb_key_begin() == 1, "★ #168 the bracket opens CTLB_ACK_WIN_MS after the try with no ACK"); ctlb_key_end();
+    CK(g_ctlb_ackheld == 1, "one try, one count (%u)", g_ctlb_ackheld);
+
+    /* the ACK ends the window early */
+    reset();
+    (void)ctlb_send_arq(msg, 20, PEER);
+    k_ticks += 300u;
+    CK(ctlb_key_begin() == 0, "held before the ACK");
+    g_ctlb_resp_in.pend = 1; g_ctlb_resp_in.dst = g_dmr_id; g_ctlb_resp_in.src = PEER;
+    g_ctlb_resp_in.cls = CTLB_RESP_ACK_CLS; g_ctlb_resp_in.typ = CTLB_RESP_ACK_TYP; g_ctlb_resp_in.ns = g_ctlb_arq.ns;
+    ctlb_arq_service();
+    CK(!g_ctlb_arq.active && g_ctlb_arq_acked == 1, "the ACK is taken");
+    CK(ctlb_key_begin() == 1, "★ #168 the ACK taken ends the window: the bracket opens at once"); ctlb_key_end();
+
+    /* each resend opens its own window, counted again */
+    reset();
+    (void)ctlb_send_arq(msg, 20, PEER);
+    k_ticks += CTLB_ARQ_RETRY_MS; ctlb_arq_service();
+    CK(g_ctlb_arq_resends == 1 && g_ctlb_arq.active, "the unanswered message is resent");
+    CK(ctlb_key_begin() == 0, "★ #168 a resend's ACK is held for too");
+    CK(g_ctlb_ackheld == 1, "counted for the resend (%u)", g_ctlb_ackheld);
+    k_ticks += CTLB_ACK_WIN_MS; CK(ctlb_key_begin() == 1, "and opens after its window"); ctlb_key_end();
+
+    /* a first key that failed aired nothing: no ACK is coming, no window */
+    reset(); g_tx_active = 1;
+    (void)ctlb_send_arq(msg, 20, PEER);
+    g_tx_active = 0;
+    CK(g_ctlb_arq.active && g_ctlb_ackwin_tk == 0u, "★ #168 a try that never aired opened a window (%u)", g_ctlb_ackwin_tk);
+    CK(ctlb_key_begin() == 1, "nothing held for a try that did not air"); ctlb_key_end();
+    ctlb_arq_abort();
+
+    /* a new message does not inherit the last one's window: its first try keys, and the window is its own */
+    reset();
+    (void)ctlb_send_arq(msg, 20, PEER);
+    (void)ctlb_send_arq(msg, 20, PEER);                     /* queued behind the first */
+    k_ticks += 200u;
+    g_ctlb_resp_in.pend = 1; g_ctlb_resp_in.dst = g_dmr_id; g_ctlb_resp_in.src = PEER;
+    g_ctlb_resp_in.cls = CTLB_RESP_ACK_CLS; g_ctlb_resp_in.typ = CTLB_RESP_ACK_TYP; g_ctlb_resp_in.ns = g_ctlb_arq.ns;
+    { uint32_t sent0 = g_ctlb_arq_sent, k0 = g_key;
+      ctlb_arq_service();                                   /* ACK taken, the queued message promoted and aired */
+      CK(g_ctlb_arq_sent == sent0 + 1u && g_key > k0 && g_ctlb_arq.active, "★ #168 the queued message aired after the ACK"); }
+    CK(g_ctlb_ackwin_tk == k_ticks, "its window is its own try's (%u vs %u)", g_ctlb_ackwin_tk, k_ticks);
+    ctlb_arq_abort();
+    CK(ctlb_key_begin() == 1, "an aborted message's window holds nothing"); ctlb_key_end();
+    PA_SAFE();
+}
+
 static void t_rx_burst_holds(void)
 {
     static uint8_t blob[CTLB_BULK_MAX];
@@ -898,6 +999,59 @@ static void t_rx_burst_holds(void)
 
 /* BULK (#129): a blob aired after the message as segments of self-checked units, and back through the receive router */
 static uint8_t g_bblob[CTLB_BULK_MAX], g_bpar[CTLB_BULK_PARB];
+/* #176: a one-shot message aired twice (ctlb_tx_message_twice, Send to Net's chunks) — two whole overs at one level, the
+ * second under the first's N(S) and carrying airing 1's rows (fresh parity, no row of the first repeated). And what that is
+ * for, on the receive code: a member that held 5 of the 6 rows it needed from the first airing, and lost the second's header
+ * too, completes from the second's first row (placed by its CRC against the identity held); one that took the first whole
+ * builds it again from the second (the replay window then counts it a duplicate, ctlmsghost). A failed first airing is not
+ * followed by a second. Mutants: CTLB_FAULT_TWICE_NEW_NS, CTLB_FAULT_TWICE_SAME_ROWS. */
+static void t_twice(void)
+{
+    enum { L = 45 };
+    uint8_t msg[L], out[CTLB_V2_MAXK * CTLB_BULK_UNIT], vb[CTLB_V2_BLOCKS(CTLB_V2_MAXK)][CTLB_BLK_LEN];
+    unsigned i, j;
+    const unsigned nb = V2NB(L), k = (L + 7u) / 8u, H = CTLB_PREAMBLES, A = AIRED(nb);
+    for (i = 0; i < L; i++) msg[i] = (uint8_t)(3u * i + 7u);
+    reset(); g_nkey_pl = 0;
+    CK(ctlb_tx_message_twice(msg, L, 0x000009u, 0x00CCDDu, 1) == 1, "#176 sent twice");
+    PA_SAFE();
+    CK(g_key == 2u && g_ncap == 2u * A, "#176 two whole overs: keyed %u, %u bursts (want 2, %u)", g_key, g_ncap, 2u * A);
+    CK(g_nkey_pl == 2u && g_key_pl[0] == g_key_pl[1] && g_key_pl[0] == 1u + PWR_LOW,
+       "#176 both airings at the one-shot level (pl1 %u, %u)", g_key_pl[0], g_key_pl[1]);
+    CK(g_cap[A].buf[5] == 0xC0u && (g_cap[A + H].buf[3] & 0x80u), "#176 the second airing is a group over too");
+    const uint8_t ns0 = (uint8_t)((g_cap[H].buf[3 + 9] >> 4) & 7u), ns1 = (uint8_t)((g_cap[A + H].buf[3 + 9] >> 4) & 7u);
+    CK(ns0 == ns1, "★ #176 the second airing carries the first's N(S) (%u, %u)", ns0, ns1);
+    CK(ctlb_v2_blocks(vb, msg, L, 0x00CCDDu, ns0, 1u) == nb, "airing 1 is %u blocks", nb);
+    { unsigned same = 0u, rep = 0u;
+      for (i = 0; i < nb; i++) if (memcmp(g_cap[A + H + 1u + i].buf + 3, vb[i], CTLB_BLK_LEN) == 0) same++;
+      for (i = 0; i + 1u < nb; i++)                      /* the rows (the SCT's CRC-32 block, DBSN 127, ends both) */
+          for (j = 0; j + 1u < nb; j++) if (g_cap[A + H + 1u + i].buf[3] == g_cap[H + 1u + j].buf[3]) rep++;
+      CK(same == nb && rep == 0u, "★ #176 the second airing is airing 1's rows: %u of %u match, %u of the first's repeated", same, nb, rep); }
+
+    /* a member that lost the first airing's last 4 rows (5 held, 6 needed) and the second's header: its first row completes it */
+    { ctlb_v2_rx s; ctlb_rx_init(&s); int ready = 0;
+      (void)ctlb_v2_rx_header(&s, g_cap[H].buf + 3, 1000u);
+      for (i = 0; i < nb; i++) if (i < k - 1u || i + 1u == nb) ready |= ctlb_v2_rx_block(&s, g_cap[H + 1u + i].buf + 3, 1000u + 60u * i);
+      CK(!ready && s.held == k - 1u, "#176 the first airing alone: %u of %u rows held, nothing to decode", s.held, k);
+      ready = ctlb_v2_rx_block(&s, g_cap[A + H + 1u].buf + 3, 2500u);
+      CK(ready && ctlb_v2_rx_decode(&s, out) >= L && memcmp(out, msg, L) == 0 && s.n_rebuilt == 1u,
+         "★ #176 the second airing's first row completes it, its header lost (held %u, rebuilt %u)", s.held, s.n_rebuilt); }
+    /* a member that took the first whole builds it again from the second (its header heard) */
+    { ctlb_v2_rx s; ctlb_rx_init(&s); int ready = 0;
+      (void)ctlb_v2_rx_header(&s, g_cap[H].buf + 3, 1000u);
+      for (i = 0; i < nb; i++) ready |= ctlb_v2_rx_block(&s, g_cap[H + 1u + i].buf + 3, 1000u + 60u * i);
+      CK(ready && ctlb_v2_rx_decode(&s, out) >= L && memcmp(out, msg, L) == 0, "#176 the first airing whole: delivered");
+      (void)ctlb_v2_rx_header(&s, g_cap[A + H].buf + 3, 2500u); ready = 0;
+      for (i = 0; i < nb; i++) ready |= ctlb_v2_rx_block(&s, g_cap[A + H + 1u + i].buf + 3, 2500u + 60u * i);
+      CK(ready && ctlb_v2_rx_decode(&s, out) >= L && memcmp(out, msg, L) == 0 && s.n_done == 2u,
+         "#176 ...and the second builds it again, the same bytes (done %u)", s.n_done); }
+
+    /* a failed first airing ends the send: no second over */
+    reset(); g_nak_after = 1u;
+    CK(ctlb_tx_message_twice(msg, L, 0x000009u, 0x00CCDDu, 1) == 0 && g_key <= 1u, "#176 a failed first airing: no second (keyed %u)", g_key);
+    PA_SAFE();
+}
+
 static void t_bulk(void)
 {
     const unsigned L = 1584u, NB = 64u * 3u + 42u;   /* 3 full segments (63 units + CRC-32 block) + 9 data + 32 parity + 1 */
@@ -988,7 +1142,7 @@ int main(void)
     t_power();
     t_sequence();
     t_gi_invariant(); t_refusals(); t_nak_and_abort(); t_background_stop(); t_bursts_cannot_key(); t_bounded();
-    t_channel_precedence(); t_arq(); t_rx_data_holds(); t_rx_burst_holds(); t_ptt_holds(); t_bulk();
+    t_channel_precedence(); t_arq(); t_rx_data_holds(); t_rx_burst_holds(); t_ack_window(); t_ptt_holds(); t_bulk(); t_twice();
     if (fails) { printf("ctlbursttxhost: %d FAILED\n", fails); return 1; }
     printf("ctlbursttxhost: all checks passed (max %u bursts per message: %u preambles + header + %u blocks + terminator)\n",
            AIRED(CTLB_V2_BLOCKS(CTLB_V2_MAXK)), CTLB_PREAMBLES, CTLB_V2_BLOCKS(CTLB_V2_MAXK));

@@ -8,6 +8,8 @@
 #include <stdio.h>
 #include <string.h>
 
+static uint32_t mon_irq_save(void){ return 0u; }              /* stub: IRQ guard (mon.h) — the receive log and the preamble record are taken under it */
+static void mon_irq_restore(uint32_t s){ (void)s; }
 #include "ctl_burst.inc.c"
 static uint16_t g_radio_rssi;   /* stub: ctlb_rx_route77 latches the per-message RSSI (mode_dmr.inc.c) */
 static void rssi_trace_burst(void) { }   /* stub: the sampling trace lives in mode_dmr.inc.c */
@@ -17,8 +19,6 @@ static void con_sec_snap(void) { }   /* stub: console section ticks (kernel.inc.
 static uint16_t g_cd_0d_n;                /* the 0x0d end-of-call count (voice.inc.c in firmware) */
 static unsigned g_rxbad_n;                 /* stub: `sct tape rxbad`'s trigger (sct.inc.c), counted */
 static void tape_note_rxbad(void){ g_rxbad_n++; }
-static uint32_t mon_irq_save(void){ return 0u; }              /* stub: IRQ guard (mon.h) — the receive log claims its slot under it */
-static void mon_irq_restore(uint32_t s){ (void)s; }
 #ifndef CTLBRX_SRC                        /* the Makefile compiles sed mutants through this */
 #define CTLBRX_SRC "ctl_burst_rx.inc.c"
 #endif
@@ -39,6 +39,7 @@ static void reset(void)
     memset(&g_ctlb_resp_in,0,sizeof g_ctlb_resp_in); memset(&g_ctlb_resp_due,0,sizeof g_ctlb_resp_due);
     memset(&g_ctlb_resp_cand,0,sizeof g_ctlb_resp_cand); g_ctlb_resp_withheld=0;
     g_ctlb_resp_rx=g_ctlb_resp_due_n=0; g_ctlb_resp_due_sap=0;
+    memset(&g_ctlb_pre,0,sizeof g_ctlb_pre);   /* #172: no over's preambles carried over */
 }
 /* build the inbound frame shape the drain hands us: f[0]=0x43 f[1]=FP f[2]=LEN f[3..]=body */
 static int mkframe(uint8_t *f, uint8_t fp, const uint8_t *body, uint8_t len)
@@ -518,9 +519,46 @@ static void t_rxo(void)
        g_rxo_cur.c[RXO_T_HDR], g_rxo_cur.c[RXO_T_BLK]);
 }
 
+/* #172: the one live feed, end to end — preambles through ctlb_rx_route77, the header lost, the rows through the pump:
+ * the message is named by its preambles and delivered; a broadcast owes no ACK, an individual message does */
+static void t_pre77(void)
+{
+    uint8_t f[40], hdr[CTLB_HDR_LEN], blk[CTLB_BLK_LEN], pre[CTLB_CSBK_LEN], msg[30];
+    unsigned i, a, nb = V2NB(30), got; uint32_t t_open = 0u;
+    for (i = 0; i < 30; i++) msg[i] = (uint8_t)(0x31u + 3u * i);
+    for (a = 0; a < 2u; a++) {                         /* a = 0: a broadcast; a = 1: to one radio */
+        const int grp = a == 0u;
+        reset();
+        k_ticks = 20000u + 5000u * a; got = 0u;
+        for (i = 0; i < CTLB_PREAMBLES; i++) {
+            k_ticks += 60u;
+            ctlb_preamble_build(pre, 9u, 0x0A0B0Cu, (uint8_t)((CTLB_PREAMBLES - i) + nb), grp);
+            ctlb_rx_route77(f, mkframe(f, CTLB_FP_CSBK, pre, CTLB_CSBK_LEN));
+        }
+        CK(g_cbstash_push_n == 0u, "preambles are noted, never parked: %u", g_cbstash_push_n);
+        v2hdr(hdr, 9u, 0x0A0B0Cu, nb, grp);           /* only to make the rows: the header itself is lost */
+        for (i = 0; i < nb && !got; i++) {
+            k_ticks += 60u; v2blk(blk, hdr, msg, 30, i);
+            if (i == 0u) t_open = k_ticks;                /* the row that opens it */
+            ctlb_rx_route77(f, mkframe(f, CTLB_FP_RATE12, blk, CTLB_BLK_LEN));
+            got += ctlb_rx_pump(&R);
+        }
+        CK(got == 1u && memcmp(R.buf, msg, 30) == 0, "★ %s with its header lost: delivered from the 0x77 feed",
+           grp ? "a broadcast" : "an individual message");
+        CK(R.how == CTLB_V2_PRE && R.n_pre == 1u && R.group == (uint8_t)grp && R.dst == 9u,
+           "named by its preambles (how %u pre %u group %u dst %06x)", R.how, R.n_pre, R.group, (unsigned)R.dst);
+        CK(grp ? !g_ctlb_resp_cand.pend
+               : (g_ctlb_resp_cand.pend && g_ctlb_resp_cand.dst == 0x0A0B0Cu && g_ctlb_resp_cand.src == 9u),
+           "%s (cand %u to %06x)", grp ? "a broadcast owes no ACK" : "★ an individual message owes its sender an ACK",
+           g_ctlb_resp_cand.pend, (unsigned)g_ctlb_resp_cand.dst);
+        CK(g_ctlb_rx_hdr_tk == t_open, "its ACK budget runs from the row that opened it (%u vs %u)",
+           (unsigned)g_ctlb_rx_hdr_tk, (unsigned)t_open);
+    }
+}
+
 int main(void)
 {
-    t_park(); t_pump(); t_hdr_tick(); t_flagged(); t_not_ours(); t_restart(); t_malformed(); t_route77(); t_arq(); t_two_parked(); t_eoc_stamp(); t_rxo();
+    t_park(); t_pump(); t_hdr_tick(); t_flagged(); t_not_ours(); t_restart(); t_malformed(); t_route77(); t_arq(); t_two_parked(); t_eoc_stamp(); t_rxo(); t_pre77();
 
     if (fails) { printf("ctlburstrxhost: %d FAILED\n", fails); return 1; }
     printf("ctlburstrxhost: all checks passed (park %u x %u B)\n", CBSTASH_N, CBSTASH_PAY);

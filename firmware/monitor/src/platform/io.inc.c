@@ -331,11 +331,29 @@ static int  io_rx_ready(void){ uint32_t b=g_ubase;
                    if(!g_io_raw){ evt_drain(); iocap_drain(); }
                    return usb_cdc_rx_ready(); }
     return uart_rx_ready(b); }
-static char io_getc(void){ uint32_t b=g_ubase; return g_io_usb ? (char)usb_cdc_getc() : uart_getc(b); }
+/* #166: who may read the console. The REPL's line reader (wait_key) and a console command it is running, nothing else:
+ * any other reader takes a byte of the operator's next command (measured 2026-12-08/09 over 30,700 bench commands:
+ * whole lines and FIRST BYTES lost - `plan` arrived as `lan` - and a `hop clear` that never ran). g_io_in_cmd is set by
+ * repl() around dispatch() and cleared on its fault landing; io_cmd_context() (main.c) adds "and this is the console
+ * thread". Two counters show the rule working, each with the return address of the last caller (map it with
+ * addr2line on monitor.elf), printed by `usb`:
+ *   console-held  = times a loop outside a command found input queued and LEFT it for the REPL (the rule firing)
+ *   console-stray = bytes read by anything that is neither the REPL's reader nor a running command (must stay 0) */
+static volatile uint8_t g_io_in_cmd = 0;
+static uint8_t  g_io_repl_up = 0;            /* the REPL is running: boot's stale-input drain before it is deliberate */
+static uint8_t  g_io_repl_rd = 0;            /* 1 while wait_key() takes the REPL's own byte */
+static uint8_t  g_io_holding = 0;            /* the current queued input was already counted as held */
+static uint32_t g_io_held = 0, g_io_held_ra = 0, g_io_stray = 0, g_io_stray_ra = 0;
+static int io_cmd_context(void);             /* fwd-decl (main.c) */
+static __attribute__((noinline)) char io_getc(void){
+    if(g_io_repl_up && !g_io_repl_rd && !io_cmd_context()){ g_io_stray++; g_io_stray_ra = (uint32_t)__builtin_return_address(0); }
+    uint32_t b=g_ubase; return g_io_usb ? (char)usb_cdc_getc() : uart_getc(b); }
+/* the operator's stop keys: ESC, q/Q, Ctrl-C, Ctrl-D. One definition for both readers below. */
+static int io_is_stop(int c){ return c==27 || c=='q' || c=='Q' || c==3 || c==4; }
 /* io_abort_requested(): "did the operator ask to stop", not "did a byte arrive". mon_client does ping/pong
  * sync, so merely holding a console connection injects bytes; aborting a long TX/RX loop on any byte would
  * silently truncate every held-connection measurement (a 6 s TX ending after ~2.5 s).
- * So the byte is consumed and the loop aborts only on a real stop key (ESC, q/Q, Ctrl-C, Ctrl-D). Anything
+ * So, inside a console command, the byte is consumed and the loop aborts only on a real stop key (ESC, q/Q, Ctrl-C, Ctrl-D). Anything
  * else (newlines, pings, stray sync bytes) is swallowed and the loop continues. Loops stay bounded by their
  * own `secs` argument and by the PA interlock regardless, so this cannot create a stuck TX. */
 static void keydown_check(void);          /* fwd-decl (defined in the RF section) */
@@ -365,9 +383,18 @@ static int io_abort_requested(void){
      * stopped only by the PA cap (keydown_check, above) and by a latch that rose during it (power-off); a stale
      * operator abort is ignored. The bytes stay queued for the REPL once the over ends. */
     if(g_ctlb_keying) return io_abort_latched() && !g_ctlb_latch0;
-    if(!io_rx_ready()) return 0;
+    if(!io_rx_ready()){ g_io_holding = 0; return 0; }
+    /* #166: outside a console command (a PTT over keyed from the REPL's idle loop: the button, `ptt sim`, an echo answer)
+     * the queued bytes are the operator's NEXT command, not this loop's. Leave them for the REPL; a stop key anywhere in
+     * the queue still stops the over (the teardown's bare ESCs break a `ptt sim` over exactly as before). The UART console
+     * cannot be looked past its one receive register, so there nothing is read outside a command. */
+    if(!io_cmd_context()){
+        if(g_io_usb && usb_cdc_rx_take_stop(io_is_stop) >= 0){ g_io_holding = 0; g_io_abort_latch = 1; return 1; }
+        if(!g_io_holding){ g_io_holding = 1; g_io_held++; g_io_held_ra = (uint32_t)__builtin_return_address(0); }
+        return 0;
+    }
     char c = io_getc();                       /* consume: an unread byte would re-trigger forever */
-    if(c==27 || c=='q' || c=='Q' || c==3 || c==4){ g_io_abort_latch = 1; return 1; }
+    if(io_is_stop(c)){ g_io_abort_latch = 1; return 1; }
     return 0;
 }
 /* console pacing in time: wait `ms` or until a key is waiting (returns 1 if a key is). Not a spin count,

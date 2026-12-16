@@ -552,6 +552,18 @@ static uint32_t hop_index(uint64_t slot, uint32_t ctr, uint32_t n){ return aesfh
 static uint32_t bfh_index(uint64_t slot, uint32_t iv, uint32_t burst, uint32_t every, uint32_t n){
     return aesfh_bfh_index_net(ckey(), hop_net(), slot, iv, burst, every, n);
 }
+/* ══ THE HOP SET CHANGES ONLY UNDER g_bus (#179) ══
+ * The live hop set is g_bp (bandplan.inc.c), g_hop_mode, g_fh_enabled and the legacy list (g_hopset_n, g_hopset[]):
+ * hop_N() and hop_freq_hz() read them. The dwell tick (fh_hop_tick, mode_dmr.inc.c) reads them under g_bus, but in two
+ * steps: N, then the schedule's HMAC, then the channel. A write between the two hands the tick N from one set and the
+ * channel from the other — past the end of the new set, where bp_freq_hz_in() returns 0, and the tick landed on 0 kHz
+ * (E-0303 on the master right after Send to Net installed its plan: 2 of 6 ctlqual plan runs, 2026-12-12).
+ * "RAM only, no device" is NOT "safe without the bus" for this state: the console's idle loop (bpw_service, settings_drain,
+ * ctlm_deliver, xch_service) runs without g_bus, and the scheduler is round robin (rtos.inc.c), so it can run between any
+ * two lines of the service's tick. So every write takes g_bus — re-entrant, so free under a console command, which already
+ * holds it — around the RAM change only: a NAND save that follows stays outside (g_nand is its lock; a page program under
+ * g_bus would stall the RX service). check_bandplan PART 3 holds every writer to it; fh_hop_tick refuses a channel of 0
+ * (E-0A01) so a writer the rule missed is named instead of tuned to. */
 static uint32_t g_hopset[16];          /* kHz */
 static uint32_t g_hopset_n = 0;
 static uint64_t g_hop_slot = 0;
@@ -618,12 +630,9 @@ static uint8_t g_bfh_ovr = BFH_OVR_NONE;          /* burst FH bench override (`h
  * reads bfh_conceal_of(setting, override) (bfh.h) — one resolver. */
 static uint8_t g_bfh_conceal = 0u;                /* the user's Hop Conceal (prefs); default off */
 static uint8_t g_bfh_conceal_ovr = BFH_OVR_NONE;  /* `hop burst conceal on|off`, RAM only; NONE = the setting */
-/* The burst-FH receiver parks on the SCT's carrier lost while free-wheeling (bfh_rx_freewheel, g_bfh_cl) — on/off,
- * default on, a setting + a bench override (the concealment pattern). g_bfh_clpark is the user's setting (Hopping >
- * Carrier Park); g_bfh_clpark_ovr is the bench override: RAM only, dropped by `hop burst chan` and every boot, so an A/B
- * can never be saved as the user's choice. Resolved by bfh_flag_of (bfh.h). */
-static uint8_t g_bfh_clpark = 1u;                 /* Hopping > Carrier Park (SET_BFH_CLPARK, prefs; default On) */
-static uint8_t g_bfh_clpark_ovr = BFH_OVR_NONE;   /* `hop burst clpark on|off`, RAM only; NONE = the setting */
+/* (Hopping > Carrier Park — g_bfh_clpark, its bench override `hop burst clpark on|off` — was retired on 2026-12-14,
+ * operator, after #70's A/B s_f70b: a burst-FH receiver no longer parks on the baseband's carrier lost; it follows the
+ * call for BFH_RX_FOLLOW_MS (bfh_rx_follow). On it was the old drop-at-once behaviour; its prefs id stays, inert.) */
 /* The TX lead-in. What it does and why is on g_slotgate_hold (rf.inc.c): with it, an over's carrier stays on through
  * this radio's off-slot, so each burst no longer begins with the carrier appearing — which is what costs the receiver
  * the burst's first voice frame. g_tx_leadin is the user's setting (Hopping > Advanced > TX Lead-in, prefs; default
@@ -644,15 +653,18 @@ static void bfh_status_print(void);                /* fwd: mode_dmr.inc.c owns t
  * is a channel field, written back with the channel by the one settings save, which already holds through a call. */
 static void fh_set_enabled(uint8_t on)
 {
+    k_mutex_lock(&g_bus);            /* the hop set changes under g_bus (#179): the menu's toggle runs off it (settings_drain) */
     g_fh_enabled = on ? 1u : 0u;
     if(on && !g_hop_mode && !g_hopset_n && bp_total()){ g_hop_mode = 1; g_hop_ctr = 0; }
+    k_mutex_unlock(&g_bus);
     /* off returns the radio to its channel (it would otherwise stay on whichever hop channel it last landed on). The tune
      * is device work, so it is the settings service's (bus held). */
     if(!on) g_chan_retune = 1u;
     /* no store here: the caller is the setting's apply (SET_FH_EN), and the channel write-back stores it */
 }
+/* 0 past the end of the set, in both modes (bp_freq_hz_in's rule): an index from a stale N is never a read past g_hopset[] */
 static uint32_t hop_freq_hz(uint32_t idx){
-    return g_hop_mode ? bp_freq_hz_in(idx, hop_sel()) : (g_hopset[idx]*1000u);
+    return g_hop_mode ? bp_freq_hz_in(idx, hop_sel()) : (idx < g_hopset_n && idx < 16u ? g_hopset[idx]*1000u : 0u);
 }
 
 /* The one answer to "what channel is the net on right now?" — pure arithmetic on the shared clock, no state, so two
@@ -681,7 +693,8 @@ static uint32_t hop_freq_hz(uint32_t idx){
 /* The selected channel's plan says (g_bp.flags BP_F_OVERS) — per channel, carried by the plan over the air. Read, never
  * stored: no second copy to go stale when a channel is selected or a plan adopted. */
 static uint8_t fh_bandmode(void) { return (g_bp.flags & BP_F_OVERS) ? FHB_MODE_OVERS : FHB_MODE_LIVE; }
-static int plan_edit(int op, unsigned i, const bp_range_t *r);   /* plan_edit.inc.c (later): the one edit of the live plan */
+static int plan_edit(int op, unsigned i, const bp_range_t *r);   /* plan_edit.inc.c (later): the one edit of the channel's plan */
+static int plan_draft_held(void);                                /* plan_edit.inc.c: a net master's edit waits for Send to Net (#111) */
 static uint8_t    g_fh_held     = FHB_NONE;        /* the band an over holds; FHB_NONE = no over (search, if two bands) */
 static uint32_t   g_fh_held_until;                 /* k_ticks: the hang after the over (refreshed while it lasts)      */
 static fhb_search g_fh_srch;                       /* the dual-watch search state (fhband.h)                           */
@@ -866,6 +879,9 @@ static void hop_one(void){
 static int fh_q(uint32_t idx, uint16_t *dlv, uint16_t *dec);   /* fwd: mode_dmr.inc.c, same TU */
 static uint32_t g_fh_dwell_waited = 0;   /* hop ticks that let a dwell edge wait for a call's start (fh_hop_tick, bfh_rv.h) —
                                           * one per tick while it waits, so a held edge counts many; 0 = never held */
+static uint32_t g_fh_nochan = 0;         /* dwells whose schedule found no channel (fh_hop_tick: E-0A01, #179) — a hop-set
+                                          * writer outside g_bus; the tick kept its channel and retried. `hop`: nochan= */
+static uint32_t g_fh_nochan_ctr = 0xFFFFFFFFu;   /* the dwell last counted in g_fh_nochan: once per dwell, not per tick */
 static uint32_t g_fh_edge_early = 0;     /* deferred edges taken before edge + FH_EDGE_DEFER_MS: the call that deferred them
                                           * had ended, or never came (`hop`: dwell-early=) */
 static void cmd_hop(int argc, char *argv[])
@@ -881,7 +897,9 @@ static void cmd_hop(int argc, char *argv[])
              * pairing is undecided, as `plan add|on|off|del` are: the edit would be saved under the handover's version. */
             if(pair_pending() || pwz_active()){ puts_("hop band: REFUSED — a pairing is undecided\n"); return; }
             (void)plan_edit(PLAN_ED_FLAGS, streq(argv[2],"overs") ? BP_F_OVERS : 0u, 0);
-            puts_("band change edited — `plan save` keeps it, `plan push` sends it\n");
+            /* #111: a net master's edit is a draft — the radio hops the net's plan until `plan push` airs it */
+            puts_(plan_draft_held() ? "band change edited in the DRAFT — this radio hops on until `plan push` sends it\n"
+                                    : "band change edited — `plan save` keeps it, `plan push` sends it\n");
             return;
         }
         puts_("band change: "); puts_(fh_bandmode() == FHB_MODE_OVERS ? "BETWEEN OVERS" : "LIVE");
@@ -955,14 +973,18 @@ static void cmd_hop(int argc, char *argv[])
         uint32_t k=parse_dec(argv[2],0);
         /* `hop tx` keys on these: the same calibrated-window check `hop range` gets (bp_range_check) */
         if(k && !bp_band_of(k)){ puts_("REFUSED: "); putdec(k); puts_(" kHz is outside the calibrated VHF/UHF windows\n"); }
-        else if(k && g_hopset_n<16){ g_hopset[g_hopset_n++]=k; g_hop_mode=0; puts_("added\n"); } else puts_("hopset full or bad arg\n");
+        else if(k && g_hopset_n<16){ k_mutex_lock(&g_bus); g_hopset[g_hopset_n++]=k; g_hop_mode=0; k_mutex_unlock(&g_bus); puts_("added\n"); }
+        else puts_("hopset full or bad arg\n");
     } else if (streq(s,"range") && argc>4){
         /* hop range <base_kHz> <step_Hz> <count> : channel i = base_kHz*1000 + i*step_Hz (no 16-ch cap).
          * step in Hz so 12500=12.5 kHz, 6250=6.25 kHz (DMR/dPMR rasters) are exact. */
         uint32_t b=parse_dec(argv[2],0); uint32_t st=parse_dec(argv[3],0); uint32_t n=parse_dec(argv[4],0);
         /* Validated: an out-of-band or uint32-wrapping range accepted silently shows up only as "FH does not work". A
          * refusal names the fault: the user can fix it, and a bench log records why. */
+        k_mutex_lock(&g_bus);                                            /* the hop set changes under g_bus (#179) */
         int e = bp_set_single(b, st, n);
+        if(e == BP_OK){ g_hop_mode=1; g_hop_ctr=0; }
+        k_mutex_unlock(&g_bus);
         if(e != BP_OK){
             puts_("REFUSED: "); puts_(bp_why(e));
             puts_("\n  usage: hop range <base_kHz> <step_Hz> <count>\n"
@@ -970,11 +992,11 @@ static void cmd_hop(int argc, char *argv[])
                   "  count 1-2000; one range may not cross the VHF/UHF divide (the calibration differs).\n");
             return;
         }
-        g_hop_mode=1; g_hop_ctr=0;
         uint32_t top=bp_freq_hz(bp_total()-1u);                          /* top freq in Hz */
         puts_("range set: "); putdec(b); puts_(".."); putdec(top/1000u); puts_(" kHz, "); putdec(n);
         puts_(" ch @"); putdec(st); puts_(" Hz\n");
-    } else if (streq(s,"clear")){ g_hopset_n=0; g_hop_ctr=0; g_hop_mode=0; puts_("hopset cleared (list mode)\n");
+    } else if (streq(s,"clear")){ k_mutex_lock(&g_bus); g_hopset_n=0; g_hop_ctr=0; g_hop_mode=0; k_mutex_unlock(&g_bus);
+        puts_("hopset cleared (list mode)\n");
     } else if (streq(s,"off") || streq(s,"on")){
         /* the channel's Freq Hop — the Freq Hop row's one path (menu_set, R-U1), so the channel in use is written back
          * with it (store-on-change, held through a call). The plan stays either way. */
@@ -990,16 +1012,15 @@ static void cmd_hop(int argc, char *argv[])
         int ok = 1;
         if      (streq(a,"on"))   g_bfh_ovr = bfh_on() ? bfh_cur() : (uint8_t)(BFH_EVERY_DEFAULT + 1u);   /* keeps the interval */
         else if (streq(a,"off"))  g_bfh_ovr = 0u;
-        else if (streq(a,"chan")) { g_bfh_ovr = BFH_OVR_NONE; g_bfh_conceal_ovr = BFH_OVR_NONE; g_bfh_clpark_ovr = BFH_OVR_NONE; }   /* every override */
+        else if (streq(a,"chan")) { g_bfh_ovr = BFH_OVR_NONE; g_bfh_conceal_ovr = BFH_OVR_NONE; }   /* every override */
         else if (streq(a,"every") && argc>3){
             uint8_t e = bfh_enc_of_every(parse_dec(argv[3], 0));
             if(e) g_bfh_ovr = e; else ok = 0;                    /* an interval is ON at that interval */
         }
         else if (streq(a,"conceal") && argc>3){ if(streq(argv[3],"on")) g_bfh_conceal_ovr = 1u; else if(streq(argv[3],"off")) g_bfh_conceal_ovr = 0u; else ok = 0; }   /* the override, never the setting */
-        else if (streq(a,"clpark") && argc>3){ if(streq(argv[3],"on")) g_bfh_clpark_ovr = 1u; else if(streq(argv[3],"off")) g_bfh_clpark_ovr = 0u; else ok = 0; }   /* the override, never the setting */
         else if (a[0]) ok = 0;
-        if(!ok){ puts_("usage: hop burst [on|off|every 1|2|3|6|chan|conceal on|off|clpark on|off]  (a bench override, RAM only: `chan` or a boot"
-                       " returns to the channel's Burst FH and the Hop Conceal / carrier-lost park settings; set THOSE with `chan burst` / Chan Set and Security > Hop Conceal)\n"); return; }
+        if(!ok){ puts_("usage: hop burst [on|off|every 1|2|3|6|chan|conceal on|off]  (a bench override, RAM only: `chan` or a boot"
+                       " returns to the channel's Burst FH and the Hop Conceal setting; set THOSE with `chan burst` / Chan Set and Security > Hop Conceal)\n"); return; }
         bfh_status_print();
     } else if (streq(s,"slot") && argc>2){
         if (streq(argv[2],"rtc")){ g_hop_slot = rtc_read()/HOP_SLOT_SECONDS; g_hop_ctr=0;  /* hop-slot-exempt: a
@@ -1138,7 +1159,8 @@ static void cmd_hop(int argc, char *argv[])
             if(rtc_fine(&sec, &ms)){ fh_dwell_t dw; fh_dwell_at(sec, &dw);
                 puts_("  edge-in="); putdec((dw.t0 + dw.len) * 1000u - (sec * 1000u + ms)); puts_("ms"); }
             puts_("  dwell-waits="); putdec(g_fh_dwell_waited);     /* hop ticks that held a dwell edge for a call's start (bfh_rv.h) */
-            puts_("  dwell-early="); putdec(g_fh_edge_early); }     /* deferred edges released when no call was up any more */
+            puts_("  dwell-early="); putdec(g_fh_edge_early);       /* deferred edges released when no call was up any more */
+            puts_("  nochan="); putdec(g_fh_nochan); }              /* dwells that found no channel in the hop set (E-0A01, #179) */
         puts_("\n  hop seed|add|range|clear|on|off|slot|step|run|auto|tx|quality|band|burst   (on/off = FH master enable, persisted; burst = burst FH, RAM only)\n");
     }
 }

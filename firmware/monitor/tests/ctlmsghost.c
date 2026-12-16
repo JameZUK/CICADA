@@ -50,6 +50,7 @@ static uint32_t g_ctlb_tx_msgs, g_ctlb_tx_bursts, g_ctlb_tx_naks, g_ctlb_tx_abor
 static uint32_t g_ctlb_ptt_held;   /* ctl_burst_tx.inc.c: presses a control over waited behind (`ctl` prints it) */
 static uint32_t g_ctlb_rxheld, g_ctlb_rxheld_expired;   /* the key bracket's open-call holds (ctl_burst_tx.inc.c), printed by `ctl` */
 static uint32_t g_ctlb_burstheld, g_ctlb_burstheld_expired;   /* its received-data-burst holds (#138), printed by `ctl` */
+static uint32_t g_ctlb_ackheld;                               /* its ACK-window holds (#168), printed by `ctl` */
 static uint8_t  g_ctlb_t_ms[1], g_ctlb_t_n;
 static uint16_t g_ctlb_t_key_ms, g_ctlb_t_unkey_ms, g_ctlb_t_rearm_ms;
 static uint32_t g_rearm_tail, g_rearm_full;   /* post-TX re-arm depth (mode_dmr.inc.c) */
@@ -87,6 +88,8 @@ static void pb_note_heard(uint16_t idx, uint16_t rssi_raw) { (void)idx; (void)rs
 static int  pb_rx_ctl(uint8_t type, uint16_t from_idx, const uint8_t *msg, unsigned mlen)
 { (void)type; (void)from_idx; (void)msg; (void)mlen; return 0; }
 
+static uint32_t mon_irq_save(void){ return 0u; }              /* stub: IRQ guard (mon.h) — the receive log and the preamble record are taken under it */
+static void mon_irq_restore(uint32_t s){ (void)s; }
 #include "ctl_burst.inc.c"
 /* the real control-exchange engine: (C) below must cancel the pairing reply job through it. */
 #define MON_HOST_BUILD 1
@@ -129,8 +132,6 @@ static uint16_t g_radio_rssi;   /* stub: ctlb_rx_route77 latches the per-message
 static void rssi_trace_burst(void) { }   /* stub: the sampling trace lives in mode_dmr.inc.c */
 static uint16_t rssi_trace_freeze(uint16_t l) { return l; } static void rssi_trace_print(void) { }   /* stubs */
 static void tape_note_rxbad(void){}         /* stub: `sct tape rxbad`'s trigger (sct.inc.c) */
-static uint32_t mon_irq_save(void){ return 0u; }              /* stub: IRQ guard (mon.h) — the receive log claims its slot under it */
-static void mon_irq_restore(uint32_t s){ (void)s; }
 #include "ctl_burst_rx.inc.c"
 static int g_host_rtc_ok = 1;           /* stub: rtc_plausible (rtc_hop.inc.c in firmware) */
 static int rtc_plausible(void) { return g_host_rtc_ok; }

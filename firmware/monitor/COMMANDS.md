@@ -78,8 +78,9 @@ comment on their declaration.
   hop seed <hex>|stored|add <kHz>|range <base> <step> <count>|clear|on|off|slot|step|run|auto|tx [n][ms]|band live|overs
        seed+time frequency hopping; auto = follow the call schedule, auto <dwell> = a manual sweep;
        tx = a keyed hop demo (DUMMY LOAD ONLY)
-  plan show|add <base_kHz> <step_Hz> <count>|on|off|del <i>|clear|save
-       the FH band plan: up to 8 ranges, persisted
+  plan show|add <base_kHz> <step_Hz> <count>|on|off|del <i>|clear|local|save
+       the FH band plan: up to 8 ranges, persisted; a paired master's edit waits for `plan push`
+       (local = hop the waiting edit on this radio only, unsaved and unsent: the bench's)
   plan master|force|grant <id>  who may edit the plan (one master)
   plan net [send]      the net's members (index, DMR ID), the next index; send = to the net (TRANSMITS)
   plan advert          announce the plan's version to the net (TRANSMITS)
@@ -172,14 +173,13 @@ comment on their declaration.
 - **voice_cmds** — `voice`
 - **voice_paths** — `sq`
 
-## Knobs (94, all documented)
+## Knobs (93, all documented)
 
 | knob | purpose |
 |---|---|
 | `g_amp_on_pins` | PE3 only, as stock (its jack handler sets PE3; a received call moves |
 | `g_ap_on` | Tx Power = Auto: the background loop (ping_wire.inc.c) sets g_tx_pl; a fixed level turns it off |
 | `g_apc_cap` | =255 — stock: per-unit cal value flows through UNCLIPPED (the number |
-| `g_bfh_clpark_ovr` | `hop burst clpark on/off`, RAM only; NONE = the setting |
 | `g_bfh_conceal_ovr` | `hop burst conceal on/off`, RAM only; NONE = the setting |
 | `g_bfh_ovr` | burst FH bench override (`hop burst ...`), RAM only; NONE = the channel's |
 | `g_bl_timeout_ms` | backlight idle timeout, ms (`bl <sec>`; 0 = never blank) |

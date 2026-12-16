@@ -64,12 +64,12 @@ typedef struct {
     bp_range_t r[BP_MAX_RANGES];
 } bandplan_t;
 /* Band change is the plan's, per channel: it travels with the plan. Set = a hop that crosses VHF/UHF waits for the gap
- * between overs (fhband.h FHB_MODE_OVERS); clear = Live. bp_serialise writes the flags byte only when a flag is set, so
+ * between overs (fhband.h FHB_MODE_OVERS); clear = Live. bp_serialise_of writes the flags byte only when a flag is set, so
  * a Live plan's bytes — and its digest — are exactly what every older build sends and expects. */
 #define BP_F_OVERS 0x01u
 #define BP_F_KNOWN BP_F_OVERS
 /* the ops of plan_edit() (plan_edit.inc.c) — here, so every unit that names one sees it (FLAGS: i = the new BP_F_* bits) */
-enum { PLAN_ED_ADD = 0, PLAN_ED_SET, PLAN_ED_ON, PLAN_ED_OFF, PLAN_ED_DEL, PLAN_ED_FLAGS };
+enum { PLAN_ED_ADD = 0, PLAN_ED_SET, PLAN_ED_ON, PLAN_ED_OFF, PLAN_ED_DEL, PLAN_ED_FLAGS, PLAN_ED_CLEAR };
 
 static bandplan_t g_bp;           /* the live plan */
 
@@ -187,6 +187,14 @@ static int bp_ed_del(bandplan_t *p, unsigned i)
     p->n--; p->r[p->n].on = 0u;
     return BP_OK;
 }
+/* every range and the policy bits: an empty plan (`plan clear`) */
+static int bp_ed_clear(bandplan_t *p)
+{
+    for(unsigned k = 0; k < BP_MAX_RANGES; k++){ p->r[k].base_kHz = 0u; p->r[k].step_Hz = 0u; p->r[k].count = 0u;
+                                                 p->r[k].on = 0u; p->r[k]._pad = 0u; }
+    p->n = 0u; p->flags = 0u;
+    return BP_OK;
+}
 
 /* Does this plan hold enabled ranges in both bands?
  *
@@ -229,13 +237,15 @@ static int bp_range_in(const bp_range_t *r, uint32_t mask)
     (void)mask; return r->on;
 #endif
 }
-/* The bands the plan has at least one enabled range in — hopbands.h's `present`. */
-static uint32_t bp_bands_on(void)
+/* The bands a plan has at least one enabled range in — hopbands.h's `present`. Of any plan: the Hop Plan page asks it of
+ * the plan it shows, which on a master in a net is the draft (plan_edit.inc.c, #111). */
+static uint32_t bp_bands_on_of(const bandplan_t *p)
 {
     uint32_t m = 0u, i;
-    for(i = 0; i < g_bp.n && i < BP_MAX_RANGES; i++) if(g_bp.r[i].on) m |= bp_range_bandbit(&g_bp.r[i]);
+    for(i = 0; i < p->n && i < BP_MAX_RANGES; i++) if(p->r[i].on) m |= bp_range_bandbit(&p->r[i]);
     return m;
 }
+static uint32_t bp_bands_on(void) { return bp_bands_on_of(&g_bp); }   /* the live plan's */
 /* Total channels across enabled ranges in `mask`. This is the N handed to aesfh_hop_index(). */
 static uint32_t bp_total_in(uint32_t mask)
 {
@@ -310,16 +320,17 @@ static uint32_t bp_freq_hz(uint32_t idx){ return bp_freq_hz_in(idx, BP_BANDS_ALL
 /* Whole-plan check: every defined range must be valid, whether enabled or not — an invalid range
  * sitting disabled is a trap for whoever enables it later. Returns BP_OK or the first fault, and
  * writes the offending slot to *which. */
-static int bp_check(uint32_t *which)
+static int bp_check_of(const bandplan_t *p, uint32_t *which)
 {
     uint32_t i;
-    if(g_bp.n > BP_MAX_RANGES){ if(which) *which = 0; return BP_E_COUNT; }
-    for(i = 0; i < g_bp.n; i++){
-        int e = bp_range_check(&g_bp.r[i]);
+    if(p->n > BP_MAX_RANGES){ if(which) *which = 0; return BP_E_COUNT; }
+    for(i = 0; i < p->n; i++){
+        int e = bp_range_check(&p->r[i]);
         if(e != BP_OK){ if(which) *which = i; return e; }
     }
     return BP_OK;
 }
+static int bp_check(uint32_t *which) { return bp_check_of(&g_bp, which); }   /* the live plan */
 
 /* Serialisation for the digest — the bytes two radios must agree on, and nothing else.
  * Note: only semantic fields, in a fixed order, little-endian: no padding, no struct memcpy. A digest
@@ -328,24 +339,24 @@ static int bp_check(uint32_t *which)
  * Note: disabled ranges are excluded: two radios whose hopsets are identical must agree, regardless of
  * what either happens to be storing but not using. The digest describes the hopset, not the editor
  * state. Returns bytes written, or 0 if the buffer is too small. */
-static uint32_t bp_serialise(uint8_t *out, uint32_t max)
+static uint32_t bp_serialise_of(const bandplan_t *p, uint8_t *out, uint32_t max)
 {
     uint32_t i, n = 0;
     /* the flags byte first, and only when a flag is set: a Live plan serialises exactly as before (its digest unchanged,
      * an older build still adopts it); a Between-Overs plan is 10k+1 bytes, which an older build's deserialiser refuses
      * whole (n % 10) — never misreads. bpw_deserialise is the inverse. */
 #ifndef BP_FAULT_FLAGS_ALWAYS       /* R-C3: bandplanhost t_flags FAILS (a Live plan's bytes — its digest — change) */
-    if(g_bp.flags & BP_F_KNOWN)
+    if(p->flags & BP_F_KNOWN)
 #endif
-    { if(max < 1u) return 0u; out[n++] = (uint8_t)(g_bp.flags & BP_F_KNOWN); }
-    for(i = 0; i < g_bp.n && i < BP_MAX_RANGES; i++){
-        if(!g_bp.r[i].on) continue;
+    { if(max < 1u) return 0u; out[n++] = (uint8_t)(p->flags & BP_F_KNOWN); }
+    for(i = 0; i < p->n && i < BP_MAX_RANGES; i++){
+        if(!p->r[i].on) continue;
         if(n + 10u > max) return 0u;
-        out[n++] = (uint8_t)(g_bp.r[i].base_kHz      ); out[n++] = (uint8_t)(g_bp.r[i].base_kHz >>  8);
-        out[n++] = (uint8_t)(g_bp.r[i].base_kHz >> 16); out[n++] = (uint8_t)(g_bp.r[i].base_kHz >> 24);
-        out[n++] = (uint8_t)(g_bp.r[i].step_Hz       ); out[n++] = (uint8_t)(g_bp.r[i].step_Hz  >>  8);
-        out[n++] = (uint8_t)(g_bp.r[i].step_Hz  >> 16); out[n++] = (uint8_t)(g_bp.r[i].step_Hz  >> 24);
-        out[n++] = (uint8_t)(g_bp.r[i].count         ); out[n++] = (uint8_t)(g_bp.r[i].count    >>  8);
+        out[n++] = (uint8_t)(p->r[i].base_kHz      ); out[n++] = (uint8_t)(p->r[i].base_kHz >>  8);
+        out[n++] = (uint8_t)(p->r[i].base_kHz >> 16); out[n++] = (uint8_t)(p->r[i].base_kHz >> 24);
+        out[n++] = (uint8_t)(p->r[i].step_Hz       ); out[n++] = (uint8_t)(p->r[i].step_Hz  >>  8);
+        out[n++] = (uint8_t)(p->r[i].step_Hz  >> 16); out[n++] = (uint8_t)(p->r[i].step_Hz  >> 24);
+        out[n++] = (uint8_t)(p->r[i].count         ); out[n++] = (uint8_t)(p->r[i].count    >>  8);
     }
     return n;
 }

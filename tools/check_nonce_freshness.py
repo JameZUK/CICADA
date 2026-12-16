@@ -404,7 +404,7 @@ def check(sources):
                    "exchange whose key is in use, unsaved")
     # the plan push latches its index and re-judges it per chunk
     bwk = _strip_rx(sources.get("bandplan_wire.inc.c", ""))
-    bpt = re.search(r"static int bpw_push_to\(uint32_t to\)\s*\{(.*?)\n\}", bwk, re.S)
+    bpt = re.search(r"static int bpw_push_of\(uint32_t to, const bandplan_t \*p, uint32_t ver\)\s*\{(.*?)\n\}", bwk, re.S)
     # LOOP-SCOPED: the re-check and the seal must both be in the chunk loop, the check FIRST — function-wide matches
     #   would pass a seal moved out of the loop or a check moved below it
     def _loop(t, head):
@@ -420,7 +420,7 @@ def check(sources):
     sel = bpl.find("AESFH_CT_CFG_CHUNK, idx,")
     if not bpt or "const uint16_t idx = g_my_idx;" not in bpt.group(1) or not chk or sel < 0 or chk.start() > sel \
             or "AESFH_CT_CFG_CHUNK, g_my_idx" in bpt.group(1):
-        bad.append("bandplan_wire.inc.c: bpw_push_to() seals its chunks with a live g_my_idx checked once — an index changed mid-push "
+        bad.append("bandplan_wire.inc.c: bpw_push_of() seals its chunks with a live g_my_idx checked once — an index changed mid-push "
                    "seals the rest off the role")
     # THE v3 IV_0 ITSELF: role half in bit 31, the persisted lease as the over counter, and the drawn value is what the
     #   key consumes. Without this, dropping the role bit (both radios draw the same IV_0s under one seed — a two-time

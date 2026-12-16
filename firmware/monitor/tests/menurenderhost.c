@@ -172,6 +172,7 @@ static pairwiz_ui g_pwui;
 static void pairwiz_paint(int full){ if (full) g_pw_full++; else g_pw_part++; }
 static int  fmradio_scanning(void){ return 0; }
 static unsigned plan_menu_count(void){ return 3u; }   /* the Hop Plan page's Range row ("2 of 3"): plan_menu.inc.c on target */
+static int plan_menu_unsent(void){ return 0; }   /* the Send to Net row's "Not sent" (#111): plan_menu.inc.c on target */
 
 /* the rows whose values come from rf/sct/rtc_hop. This harness proves the renderer routes each row to the right provider,
  * so a fixed plausible value per accessor is the right fidelity — the real ones live in units a host build does not

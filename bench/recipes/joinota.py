@@ -822,8 +822,8 @@ def _join(ctx, args, A, J, jid, a0, net0, beacon, finish, rxsecs, wipe, cut=None
         ctx.log("  joiner before the exchange: key %s identity %s" % (jpre["kcv"], jpre["nid"]))
     taped = args.get("tape") == "1"
     if taped:                                  # #145: arm before the joiner joins, so the whole exchange is on the ring
-        t = B.mon(J, "sct tape rxbad", read_secs=6) or ""
-        ctx.log("  joiner `sct tape rxbad`: %s" % ("ARMED" if "ARMED-ON-BAD-RECEIVE" in t else "⛔ not armed: " + " ".join(t.split())[:80]))
+        import _common as C
+        C.arm_rx_tape(ctx, J, "joiner")
     if args.get("hackrf") == "1" and cut:
         ctx.log("  ⛔ hackrf=1 with cut=%s — the capture is timed from the master's match, a cut run is timed from the PLAN step" % cut)
         return 1

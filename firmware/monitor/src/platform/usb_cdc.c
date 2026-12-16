@@ -227,6 +227,7 @@ static uint8_t g_line_coding[7] = {0x00,0xC2,0x01,0x00,0,0,8};  /* 115200 8N1 */
 #define TB 2048   /* TX ring: big output bursts (help/status/decode dumps) fit before a slow host drains,
                    * which shrinks the overflow window */
 static volatile uint8_t rx_buf[RB]; static volatile uint16_t rx_h=0, rx_t=0;
+static uint16_t rx_clean=0;   /* #166: how many unread bytes from rx_t on are known to hold no stop key (usb_cdc_rx_take_stop) */
 static uint8_t tx_buf[TB]; static uint16_t tx_h=0, tx_t=0;
 static uint8_t bulk_in_busy=0;
 
@@ -438,7 +439,30 @@ int  usb_cdc_getc(void){
     uint32_t _p=usb_lock();                       /* atomic vs bulk_out_done (rx_h) + the idle-thread poll */
     if (rx_h==rx_t){ usb_unlock(_p); return -1; }
     uint8_t c=rx_buf[rx_t]; rx_t=(uint16_t)((rx_t+1)%RB);
+    if (rx_clean) rx_clean--;                     /* #166: the byte read was one already found stop-free */
     usb_unlock(_p); return c;
+}
+/* #166: "is there a stop key in what the host has sent", for a loop that is NOT running a console command (a PTT over keyed
+ * from the REPL's idle loop). Such a loop must not read the console a byte at a time: every non-stop byte it reads is a
+ * byte of the next command, gone (a `hop clear` sent while a radio aired an over was never run, and `plan` arrived as
+ * `lan`). Looking past the head instead keeps the queue for the REPL and still finds the teardown's bare ESC behind
+ * whatever is queued ahead of it. A stop byte found is taken with everything ahead of it, which is what the old
+ * byte-at-a-time read did on its way to the same stop byte; with none, nothing is taken. rx_clean counts the unread
+ * bytes already found stop-free (a COUNT from rx_t, so it cannot alias however much input flows through; usb_cdc_getc,
+ * the only other reader, counts it down), so a loop that asks every pass looks only at what arrived since (the scan
+ * runs with interrupts masked). */
+int usb_cdc_rx_take_stop(int (*is_stop)(int)){
+    usb_cdc_poll();
+    uint32_t _p=usb_lock();
+    uint16_t len = (uint16_t)((rx_h + RB - rx_t) % RB);
+    if (rx_clean > len) rx_clean = len;           /* cannot happen (only the readers shrink len); clamp, never overrun */
+    for (uint16_t i = rx_clean; i < len; i++){
+        uint16_t at = (uint16_t)((rx_t + i) % RB);
+        int c = rx_buf[at];
+        if (is_stop(c)){ rx_t = (uint16_t)((at + 1u) % RB); rx_clean = 0; usb_unlock(_p); return c; }
+    }
+    rx_clean = len;
+    usb_unlock(_p); return -1;
 }
 void usb_cdc_putc(uint8_t c){
     uint16_t nh=(uint16_t)((tx_h+1)%TB);

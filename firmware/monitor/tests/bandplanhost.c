@@ -169,7 +169,7 @@ static void t_serialise(void)
     g_bp.n = 2;
     g_bp.r[0] = (bp_range_t){ 145000, 12500, 4, 1, 0 };
     g_bp.r[1] = (bp_range_t){ 433000, 12500, 3, 0, 0 };   /* disabled */
-    uint32_t na = bp_serialise(a, sizeof a);
+    uint32_t na = bp_serialise_of(&g_bp, a, sizeof a);
     CK(na == 10, "★ one enabled range serialises to 10 B, got %u", na);
 
     /* The invariant that matters: two radios with the same hopset must produce the same bytes, however the
@@ -178,17 +178,17 @@ static void t_serialise(void)
     memset(&g_bp, 0, sizeof g_bp);
     g_bp.n = 1;
     g_bp.r[0] = (bp_range_t){ 145000, 12500, 4, 1, 0 };
-    uint32_t nb = bp_serialise(b, sizeof b);
+    uint32_t nb = bp_serialise_of(&g_bp, b, sizeof b);
     CK(na == nb && memcmp(a, b, na) == 0,
        "★ identical hopsets must serialise identically regardless of disabled ranges");
 
     /* A padding byte must not reach the digest. */
     g_bp.r[0]._pad = 0xAB;
-    uint8_t c[128]; uint32_t nc = bp_serialise(c, sizeof c);
+    uint8_t c[128]; uint32_t nc = bp_serialise_of(&g_bp, c, sizeof c);
     CK(nc == nb && memcmp(b, c, nb) == 0, "★ struct padding must not affect the digest bytes");
 
     /* And a too-small buffer must refuse rather than truncate. */
-    CK(bp_serialise(a, 4) == 0u, "a short buffer must return 0, not a partial record");
+    CK(bp_serialise_of(&g_bp, a, 4) == 0u, "a short buffer must return 0, not a partial record");
 }
 
 /* ── an erased per-MHz cal entry inside a range must refuse the range, not only one at its ends ────────── */
@@ -289,16 +289,16 @@ static void t_flags(void)
     g_bp.n = 2;
     g_bp.r[0] = (bp_range_t){ 145000, 12500, 4, 1, 0 };
     g_bp.r[1] = (bp_range_t){ 433000, 12500, 3, 1, 0 };
-    uint32_t nl = bp_serialise(live, sizeof live);
+    uint32_t nl = bp_serialise_of(&g_bp, live, sizeof live);
     CK(nl == 20u, "★ a Live plan has NO flags byte (20 B for two ranges), got %u", nl);
     g_bp.flags = BP_F_OVERS;
-    uint32_t no = bp_serialise(over, sizeof over);
+    uint32_t no = bp_serialise_of(&g_bp, over, sizeof over);
     CK(no == nl + 1u && over[0] == BP_F_OVERS && memcmp(over + 1, live, nl) == 0,
        "★ a Per-Over plan is 0x01 then the Live bytes (%u B, first 0x%02x)", no, over[0]);
     g_bp.flags = BP_F_OVERS | 0x80u;   /* a bit this build does not know is never sent */
-    uint32_t nu = bp_serialise(over, sizeof over);
+    uint32_t nu = bp_serialise_of(&g_bp, over, sizeof over);
     CK(nu == no && over[0] == BP_F_OVERS, "an unknown flag bit is not serialised (first 0x%02x)", over[0]);
-    CK(bp_serialise(over, 0u) == 0u, "no room for the flags byte returns 0, not a partial record");
+    CK(bp_serialise_of(&g_bp, over, 0u) == 0u, "no room for the flags byte returns 0, not a partial record");
     g_bp.flags = 0u;
 }
 

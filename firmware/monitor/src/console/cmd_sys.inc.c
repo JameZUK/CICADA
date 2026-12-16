@@ -92,8 +92,9 @@ static void cmd_help(void)
     puts_("  hop seed <hex>|stored|add <kHz>|range <base> <step> <count>|clear|on|off|slot|step|run|auto|tx [n][ms]|band live|overs\n");
     puts_("       seed+time frequency hopping; auto = follow the call schedule, auto <dwell> = a manual sweep;\n");
     puts_("       tx = a keyed hop demo (DUMMY LOAD ONLY)\n");
-    puts_("  plan show|add <base_kHz> <step_Hz> <count>|on|off|del <i>|clear|save\n");
-    puts_("       the FH band plan: up to 8 ranges, persisted\n");
+    puts_("  plan show|add <base_kHz> <step_Hz> <count>|on|off|del <i>|clear|local|save\n");
+    puts_("       the FH band plan: up to 8 ranges, persisted; a paired master's edit waits for `plan push`\n");
+    puts_("       (local = hop the waiting edit on this radio only, unsaved and unsent: the bench's)\n");
     puts_("  plan master|force|grant <id>  who may edit the plan (one master)\n");
     puts_("  plan net [send]      the net's members (index, DMR ID), the next index; send = to the net (TRANSMITS)\n");
     puts_("  plan advert          announce the plan's version to the net (TRANSMITS)\n");

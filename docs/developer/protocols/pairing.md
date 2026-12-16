@@ -48,7 +48,11 @@ is used, so it is the one place that has to resist one.
    decapsulation key is wiped once used.
 6. **The plan.** The initiator becomes the net's plan master and time authority, and hands over its hop plan for the
    channel in use, authenticated under the new key, under confirmed-data ARQ: a copy damaged in reassembly is refused
-   and resent. The joiner then syncs its clock to the initiator.
+   and resent. Each message's tries ride the pairing power ladder; once the joiner ACKs a try, the next message starts
+   at that try's rung instead of back at the bottom of the ladder. A joiner that re-replies meanwhile has had none of
+   the handover's tries (any one of them would have been its proof), so the initiator stops the handover, airs the
+   CONFIRM again and starts the handover afresh once that airing is done (`pair` wire: `ho-restart=`), with no new
+   term. The joiner then syncs its clock to the initiator.
 7. **Roles.** The two radios take opposite halves of the voice IV space
    ([voice-encryption.md](voice-encryption.md#the-iv)), so they can never draw the same IV.
 8. **Saved.** Both radios store the root (sealed) and say **PAIRED**. Otherwise they say **NOT PAIRED** with the
@@ -112,7 +116,10 @@ re-air of a frame carries the next fresh rows of the same codeword, so the far r
 already holds and completes the frame from airings that each arrived short. A joiner waiting for its CONFIRM names it
 in advance (the master, the frame kind, its length), so the CONFIRM's rows are placed by their CRC even from an airing
 whose data header was lost; and a part-built frame waits on the receiver's shelf while the master's other messages
-arrive, instead of being dropped.
+arrive, instead of being dropped. While it waits — for the CONFIRM, then for the plan handover — the joiner also
+expects the master's **control messages** to it: a row matching nothing held is tried against the master's control
+identities, so a handover airing whose header was lost still lands
+([control-messages.md](control-messages.md#a-lost-header)).
 
 The checksum is not security — anyone can compute it. It lets a frame damaged on the air be **discarded before it
 counts as a guess**, so interference cannot burn the attempt budget and lock the operator out. A received burst is
@@ -324,7 +331,7 @@ refused before the transmitter keys. `cfg wipe` (or Wipe Keys) clears the key an
 | blocks of a frame lost or damaged | up to 3 in an airing: the frame is rebuilt from the rest; more: the good rows are kept and the next re-air completes it |
 | a frame that still fails its checksum | discarded; no attempt used |
 | a damaged plan block | rebuilt from the message's parity rows; if too many are lost, the message is not ACKed and its resend's fresh rows complete it |
-| a join's CONFIRM lost | the joiner re-replies; the master airs the CONFIRM again and starts the plan handover afresh |
+| the CONFIRM lost (a join), or none of the plan's tries heard (a pairing) | the joiner re-replies; the master airs the CONFIRM again and starts the plan handover afresh |
 | cancelled, or the radio left DMR | both radios keep their previous key, plan and role; the radio's settings are restored |
 | a power cut before the finish | the previous key, plan and role are what is stored, so the radio boots as it was |
 | a damaged piece of a key blob | not placed; the next airing fills it in; no attempt used |

@@ -25,6 +25,19 @@ first, each rung followed by a bounded watch for the radio itself:
   beside m3) until someone replugs it. Such a rung is skipped and said. Read 2026-12-08: m3's hub per-port, every hub
   on tx's and m2's path ganged, the root hub none.
   A radio on another host (the Pi): reboot that host — its USB is what fails (operator 2026-11-22); the radio runs on.
+  That holds whether the radio is MISSING from USB or still enumerated with a console that says nothing through the
+  whole sync-free probe (revive_remote): both Pi incidents, 2026-11-22 and 2026-12-11 (0 bytes to newline, ping and
+  id), were the second kind, and the recipe used to stop at "NOT RECOVERED" with the Pi never rebooted.
+  Only a host that ANSWERS is rebooted, and only a NEW boot id says the reboot happened (_recover_remote). A host that
+  does not answer is off the network or unpowered: its radios are out of reach because the host is, so it is waited
+  for and never rebooted (2026-12-14 18:45Z: the lab lost the network to the Pi for ~3 min, the old rung "rebooted" it
+  with an ask that could not resolve its name, and credited the radio's return to a reboot that never ran).
+  A LAB radio in that state gets its OWN port switched off and on (revive_local), where its hub can switch port power:
+  a fresh enumeration of that radio only. #183 (2026-12-13): m2 sat enumerated for 1 h 52 min (08:48-10:40Z) answering
+  nothing — not the probe, not `reboot` (09:57Z; never ran: no reset in its uptime, nothing dropped from its input
+  ring) — while its console was alive: its output ring was full at a command start (txfree=0 before a `ping`), and the
+  port cycle brought it back in 1 s, flushing what it had printed meanwhile; no reset, .noinit intact, the other radio
+  on that ganged hub never dropped. The recipe used to stop at "NOT RECOVERED" there and leave it for the operator.
 
 WHY IT PROBES THE CONSOLE (R-B7). A radio can enumerate perfectly and answer nothing to every tool, because every tool
 asks the same way: mon_client.sync() sends `ping` and waits ONE SECOND for `pong`, ten times. A radio whose foreground
@@ -149,14 +162,7 @@ def recover(log, sid, h):
         log("  ✅ %s back by itself after %.0f s -> %s" % (sid, h.now() - t0, port))
         return port
     if r:
-        log("  %s is on %s — rebooting that host (its USB is what fails; the radio keeps running)" % (sid, r["host"]))
-        rc, out = h.reboot_host(r["host"])
-        log("    reboot asked: rc=%s %s" % (rc, " ".join(out.split())[:120]))
-        t0 = h.now()
-        port = _watch(h, sid, HOST_WAIT_S, 5.0)
-        log(("  ✅ %s back %.0f s after the host reboot -> %s" % (sid, h.now() - t0, port)) if port else
-            ("  ⛔ %s still missing %d s after the host reboot" % (sid, HOST_WAIT_S)))
-        return port
+        return _recover_remote(log, sid, h, r["host"])
     name = h.known_port(sid)
     if not name or not ladder(name):
         log("  ⛔ %s: no remembered USB port (%r) — the host-side rungs need one; nothing reset" % (sid, name))
@@ -186,6 +192,181 @@ def recover(log, sid, h):
         log("    %s still missing %d s after rung %d" % (sid, RUNG_WAIT_S, i))
     log("  ⛔ %s: every rung tried, still not on USB — the operator's hands are needed (cable / power)" % sid)
     return None
+
+
+def _await_host(h, host, secs, step=5.0):
+    """The host's boot id once it answers within `secs`, else None. A host that does not answer cannot be rebooted
+    from here, and its radios are out of reach because the HOST is, not because their USB failed."""
+    t0 = h.now()
+    while True:
+        b = h.boot_id(host)
+        if b or h.now() - t0 >= secs:
+            return b
+        h.sleep(step)
+
+
+def _watch_after_reboot(h, sid, host, before, secs, step=5.0):
+    """After a reboot ask: (the radio's port or None, 1 if the host came back with a NEW boot id). The radio on USB is
+    the verdict; the boot id is the only evidence that the reboot is what happened (the ask's rc is not: a reboot
+    closes the asking connection, rc=255 either way)."""
+    t0, rebooted = h.now(), 0
+    while True:
+        if not rebooted:
+            b = h.boot_id(host)
+            rebooted = int(bool(b) and b != before)
+        p = h.present(sid)
+        if p or h.now() - t0 >= secs:
+            return p, rebooted
+        h.sleep(step)
+
+
+def _recover_remote(log, sid, h, host):
+    """A radio on another host, MISSING from USB after rung 1: its host's USB is what fails (operator 2026-11-22), so
+    that host is rebooted — but only a host that ANSWERS. 2026-12-14 18:45Z: the lab lost the network to the Pi for
+    ~3 min; the old rung asked a reboot that could not even resolve the host's name (rc=255), the radio came back with
+    the network, and the log said it was "back 68 s after the host reboot" — a reboot that never ran. So: a host that
+    does not answer is waited for and never rebooted; a radio that returns with it is credited to the host coming back;
+    after a reboot ask, only a NEW boot id says the reboot happened -> the radio's port, or None."""
+    before = h.boot_id(host)
+    if not before:
+        log("  %s is on %s, which does not answer (no boot id): the radio is out of reach because its HOST is, not "
+            "because its USB failed — waiting up to %d s for the host; nothing is rebooted" % (sid, host, HOST_WAIT_S))
+        t0 = h.now()
+        before = _await_host(h, host, HOST_WAIT_S)
+        if not before:
+            log("  ⛔ %s still does not answer after %d s — nothing was reset; its network or power needs the "
+                "operator's hands" % (host, HOST_WAIT_S))
+            return None
+        log("  %s answers again after %.0f s" % (host, h.now() - t0))
+        port = _watch(h, sid, RUNG_WAIT_S, 5.0)
+        if port:
+            log("  ✅ %s back with its host, %.0f s into the wait for it -> %s (nothing reset)"
+                % (sid, h.now() - t0, port))
+            return port
+    log("  %s is on %s, which answers but does not show it on USB — rebooting that host (its USB is what fails; the "
+        "radio keeps running)" % (sid, host))
+    rc, out = h.reboot_host(host)
+    log("    reboot asked: rc=%s %s" % (rc, " ".join(out.split())[:120]))
+    t0 = h.now()
+    port, rebooted = _watch_after_reboot(h, sid, host, before, HOST_WAIT_S)
+    if port and rebooted:
+        log("  ✅ %s back %.0f s after the host reboot (new boot id) -> %s" % (sid, h.now() - t0, port))
+    elif port:
+        log("  ✅ %s back %.0f s after the ask — but %s did NOT reboot (same boot id): something else brought it "
+            "back -> %s" % (sid, h.now() - t0, host, port))
+    elif rebooted:
+        log("  ⛔ %s still missing %d s after the host rebooted (new boot id)" % (sid, HOST_WAIT_S))
+    else:
+        log("  ⛔ %s did not reboot (no new boot id) and %s is still missing after %d s — nothing was reset"
+            % (host, sid, HOST_WAIT_S))
+    return port
+
+
+def _rebooted(h, host, before, secs, step=5.0):
+    """1 once `host` answers with a boot id other than `before` within `secs`, else 0. The host's own boot id is the
+    direct observation of a reboot. Watching the radio LEAVE USB is not: on 2026-12-11 the Pi was down ~10-20 s (shut
+    down 09:26:07, kernel up 09:26:17) and every presence poll in between still read the radio present through the
+    shared ssh master, so the old check said "the host did not go down" about a host that had rebooted."""
+    t0 = h.now()
+    while h.now() - t0 < secs:
+        b = h.boot_id(host)
+        if b and b != before:
+            return 1
+        h.sleep(step)
+    return 0
+
+
+def revive_remote(log, sid, h):
+    """A radio on another host that is ON USB but answered nothing through the sync-free probe: reboot that host (its
+    USB is what fails — operator 2026-11-22), see the radio LEAVE USB, then come back -> its port, or None. A local radio
+    is never touched here (None, no action)."""
+    r = h.remote(sid)
+    if not r:
+        return None
+    before = h.boot_id(r["host"])
+    if not before:
+        log("  ⛔ %s is on %s, which does not answer (no boot id) — nothing to reboot from here" % (sid, r["host"]))
+        return None
+    log("  %s is on %s, enumerated but silent — rebooting that host (its USB is what fails; the radio keeps running)"
+        % (sid, r["host"]))
+    rc, out = h.reboot_host(r["host"])
+    log("    reboot asked: rc=%s %s" % (rc, " ".join(out.split())[:120]))
+    t0 = h.now()
+    if not _rebooted(h, r["host"], before, HOST_WAIT_S):
+        log("  ⛔ %s never came back with a new boot id in %d s — it did not reboot (or is not back), so nothing "
+            "was reset" % (r["host"], HOST_WAIT_S))
+        return None
+    log("  %s rebooted (new boot id) and answers, %.0f s after the ask" % (r["host"], h.now() - t0))
+    port = _watch(h, sid, HOST_WAIT_S, 5.0)
+    log(("  ✅ %s on USB again %.0f s after the host reboot -> %s" % (sid, h.now() - t0, port)) if port else
+        ("  ⛔ %s still missing %d s after the host came back" % (sid, HOST_WAIT_S)))
+    return port
+
+
+def revive_local(log, sid, h):
+    """A radio on THIS host that is ON USB but answered nothing through the sync-free probe: switch its own hub port off,
+    see it LEAVE USB, switch the port back on -> its port once it is on USB again, or None. Only where that hub can
+    switch port power (the ladder's guard, can_switch): elsewhere nothing is touched. The port is switched back on
+    whether or not the radio left — a revive must never leave a port off. A radio on another host is not touched here
+    (revive_remote's case). #183: what this clears, and why the radio itself is not reset to do it, is in the docstring."""
+    if h.remote(sid):
+        return None
+    name = h.known_port(sid)
+    up = usb_upstream(name)
+    if up is None:
+        log("  ⛔ %s: no remembered USB port (%r) — its port cannot be cycled; nothing reset" % (sid, name))
+        return None
+    hub = up[0]
+    sw = h.switching(hub)
+    if not can_switch(sw):
+        log("  ⛔ %s is enumerated but silent, and its port is on %s, which reports %s power switching: switching it off "
+            "would only disconnect it, for good — nothing touched; the operator's hands are needed" % (sid, hub, sw or "UNREAD"))
+        return None
+    path = port_disable_path(name)
+    log("  %s is enumerated but silent — its own port off and on (%s, %s: %s power switching): a fresh enumeration of "
+        "this radio only; it keeps running" % (sid, path, hub, sw))
+    rc, out = h.sudo(["tee", path], "1\n")
+    t0 = h.now()
+    while h.present(sid) and h.now() - t0 < 15:
+        h.sleep(1.0)
+    left = not h.present(sid)
+    rc2, out2 = h.sudo(["tee", path], "0\n")
+    if not left:
+        log("  ⛔ %s still on USB 15 s after its port was switched off (rc=%s %s) — the cycle did nothing; the port is "
+            "switched back on (rc=%s)" % (sid, rc, " ".join((out or "").split())[:80], rc2))
+        return None
+    t0 = h.now()
+    port = _watch(h, sid, RUNG_WAIT_S)
+    log(("  ✅ %s on USB again %.0f s after its port came back on -> %s" % (sid, h.now() - t0, port)) if port else
+        ("  ⛔ %s left USB but is still missing %d s after its port was switched back on (rc=%s)" % (sid, RUNG_WAIT_S, rc2)))
+    return port
+
+
+def _verdict_id(B, sid):
+    """The radio's `id` on a CLEAN command line -> what it said. A bare newline goes first and ends whatever the radio
+    holds of a line: bytes that reached it while its host's USB was failing are still in its line editor, and a bare
+    `id` is appended to them and answered `? unknown — try 'help'` (2026-12-15 07:28Z: the Pi's radio back after the Pi reboot,
+    alive, judged NOT RECOVERED on exactly that reply; it answered every safe check a minute later)."""
+    B.mon_raw(sid, "", read_secs=3)
+    return B.mon_raw(sid, "id", read_secs=20)
+
+
+def _answers_after_revive(ctx, B, sid, h):
+    """revive_remote (a radio on another host) or revive_local (on this one), then the verdict that counts: the radio
+    answers `id` with its build stamp -> 1, else 0."""
+    remote = bool(h.remote(sid))
+    port = (revive_remote if remote else revive_local)(ctx.log, sid, h)
+    if not port:
+        return 0
+    how = "the host reboot" if remote else "its port cycle"
+    r = _verdict_id(B, sid)
+    if _has_stamp(r):
+        ctx.log("  ✅ %s on %s answers after %s: %s" % (sid, port, how, [l.strip() for l in r.splitlines()
+                                                                      if l.strip().startswith("build ")][0]))
+        return 1
+    ctx.log("  ⛔ %s back on USB after %s but still not answering `id` — the radio itself, not the USB path: next "
+            "`rescue who=<tag> cmd=reboot`, then the operator" % (sid, how))
+    return 0
 
 
 def _devnum(h, name):
@@ -292,6 +473,16 @@ class Host:
             return p.returncode, p.stdout + p.stderr
         except Exception as e:
             return -1, str(e)
+    def boot_id(self, host):
+        """The host's kernel boot id (new on every boot), or None when it does not answer. Its own connection
+        (ControlPath=none): a shared master can outlive the host it was connected to."""
+        try:
+            p = subprocess.run(["ssh", "-o", "ControlPath=none", "-o", "ConnectTimeout=10", "-o", "BatchMode=yes", host,
+                                "cat /proc/sys/kernel/random/boot_id"], capture_output=True, text=True, timeout=30)
+            b = p.stdout.strip()
+            return b if p.returncode == 0 and b else None
+        except Exception:
+            return None
     def reboot_host(self, host):
         from mon_client import ssh_argv
         try:
@@ -351,7 +542,7 @@ def run(ctx, args):
                 ctx.log("  ✅ %s on %s answers: %s" % (tag, port, [l.strip() for l in r.splitlines() if l.strip().startswith("build ")][0]))
                 continue
             ctx.log("  %s on %s did not answer `id` — the sync-free probe" % (tag, port))
-            if not _probe(ctx, B, sid, secs):
+            if not _probe(ctx, B, sid, secs) and not _answers_after_revive(ctx, B, sid, h):
                 bad.append(tag)
         ctx.log("-- DONE: %s --" % ("every radio on USB and answering" if not bad else "NOT RECOVERED: " + " ".join(bad)))
         return 1 if bad else 0
@@ -370,6 +561,8 @@ def run(ctx, args):
     ctx.log("rescue: %s on %s — sync-free probe, %.0f s window per attempt." % (sid, port, secs))
     ctx.log("  (every other tool gates on a 1 s ping/pong; a console that is merely SLOW looks dead to it)")
     got = _probe(ctx, B, sid, secs, args.get("cmd"))
+    if not got:
+        got = _answers_after_revive(ctx, B, sid, h)
     ctx.log("-- DONE --")
     if drilled:
         ctx.log("  ⛔ the drill FAILED (above); the radio is %s" % ("back and answering" if got else "back on USB but silent"))
@@ -391,8 +584,12 @@ class _Fake:
     """A radio off USB on a simulated host. `fix(act)` says which host action brings it back (None: none does);
     `self_back` the seconds after which it re-presents by itself; `remote` makes it another host's radio."""
     def __init__(self, known="3-2.4", fix=None, self_back=None, remote=None, disabled="1", up=False, drop=None, own=None,
-                 sw=None):
+                 sw=None, host_reboots=True, host_up=True, host_back=None):
         self.t, self.acts, self.up, self.dev = 0.0, [], up, 7
+        # the remote host's boot id: a reboot (when it takes) is DOWN for 20 s, then answers with a new id
+        self.boots, self.down_until, self.host_reboots, self.host_up = 1, None, host_reboots, host_up
+        # a host off the network answers nothing (host_up=False) — from `host_back` s on, it answers again
+        self.host_back = host_back
         # each hub's power switching as the lab read it 2026-12-08, unless a check says otherwise
         self.sw = dict({"3-2": "per-port", "usb3": "none", "3-9.4.4": "ganged", "3-9.4": "ganged"}, **(sw or {}))
         self.known, self.fix, self.self_back, self.rem, self.drop = known, fix, self_back, remote, drop
@@ -422,7 +619,16 @@ class _Fake:
     def sudo(self, argv, stdin):
         self._did((argv[0], argv[-1], stdin)); return 0, ""
     def reboot_host(self, host):
-        self._did(("reboot", host, None)); return 255, "Connection closed"
+        self._did(("reboot", host, None))
+        if self.host_reboots:
+            self.boots, self.down_until = self.boots + 1, self.t + 20
+        return 255, "Connection closed"
+    def boot_id(self, host):
+        if not self.host_up and (self.host_back is None or self.t < self.host_back):
+            return None
+        if self.down_until is not None and self.t < self.down_until:
+            return None
+        return "boot-%d" % self.boots
     def now(self): return self.t
     def sleep(self, s): self.t += s
 
@@ -492,6 +698,97 @@ def _checks():
     f = _Fake(remote={"host": "pi"}, fix=lambda a: a[0] == "reboot")
     if rec(logs.append, "S", f) is None or f.acts != [("reboot", "pi", None)]:
         bad.append("remote: acts=%r" % f.acts)
+    # 7a. another host's radio MISSING while that host is off the network (2026-12-14 18:45Z): the host is waited for,
+    #     never rebooted; back with the host -> its port, nothing reset, and no line credits a reboot; a host that never
+    #     answers again -> None, still nothing asked
+    lg = []
+    f = _Fake(remote={"host": "pi"}, host_up=False, host_back=SELF_WAIT_S + 68, self_back=SELF_WAIT_S + 68)
+    if rec(lg.append, "S", f) != "/dev/ttyACM9" or f.acts or any("reboot" in x and "\u2705" in x for x in lg):
+        bad.append("missing remote, host off the network then back: acts=%r log=%r" % (f.acts, lg[-1:]))
+    f = _Fake(remote={"host": "pi"}, host_up=False)
+    if rec(logs.append, "S", f) is not None or f.acts or f.t < SELF_WAIT_S + HOST_WAIT_S:
+        bad.append("missing remote, host never answers: acts=%r t=%r" % (f.acts, f.t))
+    #     the host answers, the reboot ask does not take, the radio comes back anyway: its port, and the log says the
+    #     host did NOT reboot — the old rung said "back N s after the host reboot" here
+    lg = []
+    f = _Fake(remote={"host": "pi"}, host_reboots=False, self_back=SELF_WAIT_S + 30)
+    if rec(lg.append, "S", f) != "/dev/ttyACM9" or f.acts != [("reboot", "pi", None)] \
+            or not any("did NOT reboot" in x for x in lg) or any("after the host reboot" in x for x in lg):
+        bad.append("missing remote, reboot did not take, radio back: acts=%r log=%r" % (f.acts, lg[-1:]))
+    #     the host reboots (new boot id) and the radio never comes back: None
+    f = _Fake(remote={"host": "pi"})
+    if rec(logs.append, "S", f) is not None or f.acts != [("reboot", "pi", None)]:
+        bad.append("missing remote, rebooted host, radio never back: acts=%r" % f.acts)
+    # 7b. another host's radio ON USB but silent (revive_remote): that host rebooted — proven by a NEW boot id, never
+    #     by the radio seeming to leave USB (on HW it read present throughout a 20 s outage) — and the radio on USB
+    #     after; a local radio is never touched; a host that does not reboot, or does not answer, is not a recovery
+    rv = g["revive_remote"]
+    f = _Fake(up=True, remote={"host": "pi"})
+    if rv(logs.append, "S", f) != "/dev/ttyACM9" or f.acts != [("reboot", "pi", None)] or f.t < 20:
+        bad.append("silent remote, radio present throughout the reboot: acts=%r t=%r" % (f.acts, f.t))
+    f = _Fake(up=True, remote={"host": "pi"}, drop=lambda a: a[0] == "reboot", self_back=90)
+    if rv(logs.append, "S", f) != "/dev/ttyACM9" or f.t < 90:
+        bad.append("silent remote, radio re-enumerates after the reboot: t=%r" % f.t)
+    f = _Fake(up=True)
+    if rv(logs.append, "S", f) is not None or f.acts:
+        bad.append("silent LOCAL radio touched: acts=%r" % f.acts)
+    f = _Fake(up=True, remote={"host": "pi"}, host_reboots=False)
+    if rv(logs.append, "S", f) is not None or f.t < HOST_WAIT_S:
+        bad.append("silent remote whose host never rebooted counted as revived: t=%r" % f.t)
+    f = _Fake(up=True, remote={"host": "pi"}, host_up=False)
+    if rv(logs.append, "S", f) is not None or f.acts:
+        bad.append("unreachable host rebooted blind: acts=%r" % f.acts)
+    f = _Fake(up=True, remote={"host": "pi"}, drop=lambda a: a[0] == "reboot")
+    if rv(logs.append, "S", f) is not None:
+        bad.append("silent remote never back on USB counted as revived")
+    # 7c. a LOCAL radio ON USB but silent (revive_local, #183): its own port off — it LEAVES USB — then on, and the
+    #     verdict is the radio back on USB; nothing wider is touched. The firing case, as on HW 2026-12-13 10:37Z.
+    rl = g["revive_local"]
+    f = _Fake(up=True, disabled="0", drop=lambda a: a == ("tee", P4, "1\n"), fix=lambda a: a == ("tee", P4, "0\n"))
+    if rl(logs.append, "S", f) != "/dev/ttyACM9" or f.acts != [("tee", P4, "1\n"), ("tee", P4, "0\n")] \
+            or f.dis[P4] != "0":
+        bad.append("silent local radio: acts=%r disable=%r" % (f.acts, f.dis.get(P4)))
+    #     a port that cannot switch power (or whose descriptor was unread): nothing touched, not revived (the guard)
+    for kind in (None, "none"):
+        f = _Fake(up=True, disabled="0", sw={"3-2": kind}, drop=lambda a: a == ("tee", P4, "1\n"))
+        if rl(logs.append, "S", f) is not None or f.acts:
+            bad.append("silent local radio on a hub reporting %r switching: acts=%r" % (kind, f.acts))
+    #     the switch-off did not take (the radio never left): the port is switched back ON and it is not a revive
+    f = _Fake(up=True, disabled="0")
+    if rl(logs.append, "S", f) is not None or f.acts != [("tee", P4, "1\n"), ("tee", P4, "0\n")] or f.dis[P4] != "0":
+        bad.append("silent local radio that never left USB: acts=%r disable=%r" % (f.acts, f.dis.get(P4)))
+    #     it left and never came back: not a revive, and the port is still left ON
+    f = _Fake(up=True, disabled="0", drop=lambda a: a == ("tee", P4, "1\n"))
+    if rl(logs.append, "S", f) is not None or f.dis[P4] != "0" or f.t < RUNG_WAIT_S:
+        bad.append("silent local radio never back counted as revived: acts=%r t=%r" % (f.acts, f.t))
+    #     another host's radio and an unknown port: never touched from here
+    for kw in ({"remote": {"host": "pi"}}, {"known": None}):
+        f = _Fake(up=True, disabled="0", drop=lambda a: a == ("tee", P4, "1\n"), **kw)
+        if rl(logs.append, "S", f) is not None or f.acts:
+            bad.append("revive_local %r: acts=%r" % (kw, f.acts))
+    # 7d. the dispatch the run uses (_answers_after_revive): a silent LOCAL radio is port-cycled and the verdict is its
+    #     `id`; a radio that comes back still mute is not counted
+    class _B:
+        def __init__(self, reply): self.reply = reply
+        def mon_raw(self, sid, what, read_secs=0): return self.reply
+    class _Ctx:
+        log = staticmethod(logs.append)
+    for reply, want in (("id\r\nbuild 72dc29bd 2026-12-13\r\n", 1), ("", 0)):
+        f = _Fake(up=True, disabled="0", drop=lambda a: a == ("tee", P4, "1\n"), fix=lambda a: a == ("tee", P4, "0\n"))
+        if g["_answers_after_revive"](_Ctx, _B(reply), "S", f) != want or f.acts != [("tee", P4, "1\n"), ("tee", P4, "0\n")]:
+            bad.append("_answers_after_revive local, reply %r: acts=%r" % (reply[:12], f.acts))
+    # 7e. the verdict asks on a CLEAN line: a radio back on USB with stale bytes in its line editor (2026-12-15 07:28Z,
+    #     the Pi's radio after the Pi reboot) answers a bare `id` with `? unknown`; after a bare newline, its stamp
+    class _Stale:
+        def __init__(self): self.held, self.sent = "pa safe", []
+        def mon_raw(self, sid, what, read_secs=0):
+            self.sent.append(what)
+            line, self.held = self.held + what, ""
+            return "id\r\nbuild 72dc29bd 2026-12-15\r\n> " if line == "id" else "? unknown — try 'help'\r\n> "
+    st = _Stale()
+    f = _Fake(up=True, disabled="0", drop=lambda a: a == ("tee", P4, "1\n"), fix=lambda a: a == ("tee", P4, "0\n"))
+    if g["_answers_after_revive"](_Ctx, st, "S", f) != 1 or st.sent[-1] != "id":
+        bad.append("_answers_after_revive on a radio with stale input: sent=%r" % st.sent)
     # 8. no remembered port: nothing is reset blind
     f = _Fake(known=None)
     if rec(logs.append, "S", f) is not None or f.acts:
@@ -549,6 +846,28 @@ def _selftest():
         ("an unread descriptor taken as switchable", "can_switch", lambda kind: kind != "none"),
         ("'No power switching' read as switching", "power_switching",
          lambda text: None if not text or "switching" not in text else "ganged"),
+        ("a silent remote radio never gets its host rebooted", "revive_remote", lambda log, sid, h: None),
+        ("a silent local radio is left for the operator (#183's old behaviour)", "revive_local", lambda log, sid, h: None),
+        ("a local revive that leaves its port switched off", "revive_local",
+         lambda log, sid, h: (h.sudo(["tee", port_disable_path(h.known_port(sid))], "1\n"),
+                              _watch(h, sid, RUNG_WAIT_S))[1] if not h.remote(sid) and h.known_port(sid) else None),
+        ("a local revive counted on the radio merely still being there", "revive_local",
+         lambda log, sid, h: None if h.remote(sid) or not h.known_port(sid) or not can_switch(h.switching(
+             usb_upstream(h.known_port(sid))[0])) else (h.sudo(["tee", port_disable_path(h.known_port(sid))], "1\n"),
+                                                         h.sudo(["tee", port_disable_path(h.known_port(sid))], "0\n"),
+                                                         h.present(sid))[2]),
+        ("the host reboot taken on trust (boot id never compared)", "_rebooted", lambda h, host, before, secs, step=5.0: 1),
+        ("a missing remote radio's host taken as answering (rebooted blind)", "_await_host",
+         lambda h, host, secs, step=5.0: "boot-1"),
+        ("the 2026-12-14 rung: reboot asked blind, the radio's return credited to it", "_recover_remote",
+         lambda log, sid, h, host: (log("  %s is on %s — rebooting that host" % (sid, host)), h.reboot_host(host),
+                                    (lambda p: (log(("  \u2705 %s back after the host reboot -> %s" % (sid, p)) if p else
+                                                    ("  \u26d4 %s still missing after the host reboot" % sid)), p)[1])(
+                                        _watch(h, sid, HOST_WAIT_S, 5.0)))[2]),
+        ("the verdict `id` sent onto stale input (2026-12-15's NOT RECOVERED)", "_verdict_id",
+         lambda B, sid: B.mon_raw(sid, "id", read_secs=20)),
+        ("a missing remote radio's reboot taken on trust", "_watch_after_reboot",
+         lambda h, sid, host, before, secs, step=5.0: (_watch(h, sid, secs, step), 1)),
     ]
     _orig = {k: g[k] for _, k, _ in mutants}
     for why, name, fn in mutants:

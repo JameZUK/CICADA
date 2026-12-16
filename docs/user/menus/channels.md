@@ -86,7 +86,7 @@ seconds after the last one, never during a call. An edit that breaks a rule is r
 | Band Change | Live, Per Over | For a plan with VHF and UHF ranges: **Live** follows the hop across bands mid-over; **Per Over** keeps an over in one band. Belongs to the plan, so Send to Net shares it. Reads `ONE BAND` on a one-band plan. |
 | Add Range | action | A new range: one channel, on the channel you are on. Then edit it. |
 | Delete Range | action, asks first | Deletes the range shown. |
-| Send to Net | action, asks first, **transmits** | Sends this channel's plan to the paired radio. |
+| Send to Net | action, asks first, **transmits** | Sends this channel's plan to the net. On a paired master, edits wait for it (the row reads `Not sent`): the radio hops the old plan until they have been sent, then switches. |
 | Plan | read-only | How many ranges are in use and how many channels they hold. |
 | Plan ID | read-only | A fingerprint of the hop set. **It must match on both radios**, or they hop different channels and never hear each other. |
 

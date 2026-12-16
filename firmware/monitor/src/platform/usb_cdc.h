@@ -10,6 +10,8 @@ void usb_cdc_poll(void);          /* service USB events; call often (loops + wai
 int  usb_cdc_ready(void);         /* 1 once the host has configured the device (DTR up)  */
 int  usb_cdc_rx_ready(void);      /* >0 if an RX byte is available                       */
 int  usb_cdc_getc(void);          /* next RX byte, or -1 if none                          */
+int  usb_cdc_rx_take_stop(int (*is_stop)(int)); /* the first unread byte is_stop() accepts, taken with everything queued
+                                  * ahead of it; -1 = none, and then nothing is taken (#166)                         */
 void usb_cdc_putc(uint8_t c);     /* queue a TX byte (auto-flushes; polls while waiting)  */
 int  usb_cdc_tx_space(void);      /* bytes free in the TX ring (check before a whole line) */
 int  usb_cdc_putc_nb(uint8_t c);  /* non-blocking: 1=queued, 0=ring full (drop). For the event trace. */

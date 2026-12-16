@@ -77,8 +77,9 @@ static inline uint8_t pair_rung_8ths(uint16_t try_n) { return PAIR_RUNG_8THS[try
  * works as before. Each further sweep of PAIR_RUNGS airings moves the window's top up one power level, to the channel's
  * power (pair_win_tops), and after the top the next sweep starts again at window 0, so a peer that overloads side by
  * side meets a low window again within one cycle. An answer pulls the radio's count back to the start of the window
- * that was heard (pair_answered, pair_wire.inc.c), so a pairing climbs only while it goes unanswered. With the channel at
- * Very Low/Low there is no window above, and the ladder is exactly window 0. Why: on a placement where one radio's Very
+ * that was heard (pair_answered, pair_wire.inc.c), so a pairing climbs only while it goes unanswered; an ACKed handover
+ * try holds the count at that try's own rung (pair_heard_at, #165), so the next message starts at the rung that was
+ * heard. With the channel at Very Low/Low there is no window above, and the ladder is exactly window 0. Why: on a placement where one radio's Very
  * Low = Low = APC 42 and its link level was 56, its replies aired at 31/36 were never heard. A deliberate deviation
  * (R-R2): stock has no pairing.
  * The sweep rides pl1 bits 4..6 (PL1_PAIR_F | sweep<<4 | e8); the radio picks the window as sweep % its window count
@@ -93,14 +94,16 @@ static inline uint8_t pair_pl1(uint16_t try_n)
  * (channel at Low) the tries are the plain rungs (6,7,5,8,6 eighths), and with more windows each unanswered try is one
  * level louder. */
 #define PAIR_TRY_STRIDE (PAIR_RUNGS + 1u)
-static inline uint8_t pair_try_pl1(uint16_t base, uint16_t try_n)
+/* the ladder position try `try_n` keys at, from `base` (pair_try_pl1's, and what an ACKed try is held at — #165) */
+static inline uint16_t pair_try_pos(uint16_t base, uint16_t try_n)
 {
 #ifndef PWR_FAULT_PAIR_TRY_RUNG_ONLY             /* fault injection (R-C3): a try moves one rung, not a window -> ctlbursttxhost fails */
-    return pair_pl1((uint16_t)(base + try_n * PAIR_TRY_STRIDE));
+    return (uint16_t)(base + try_n * PAIR_TRY_STRIDE);
 #else
-    return pair_pl1((uint16_t)(base + try_n));
+    return (uint16_t)(base + try_n);
 #endif
 }
+static inline uint8_t pair_try_pl1(uint16_t base, uint16_t try_n) { return pair_pl1(pair_try_pos(base, try_n)); }
 static inline uint8_t pl1_pair_e8(uint8_t pl1)    { return (uint8_t)(pl1 & 0x0Fu); }
 static inline uint8_t pl1_pair_sweep(uint8_t pl1) { return (uint8_t)((pl1 >> 4) & 0x07u); }
 /* the rung's APC from a window's top APC: e8/8 of it, never above it (rf_apc_pair in rf.inc.c is the caller) */

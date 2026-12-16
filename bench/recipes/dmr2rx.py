@@ -17,7 +17,8 @@ misread as an RX VOID (an absent reading is not a zero, R-M1).
 Encrypted, into the dummy load. At most 30 s PA-hot on the TX radio.
 Args: secs=10 (TX key-down), rxpad=12 (extra RX-window seconds over secs, for arm + settle),
       pre=/txpre= mon command(s) on the RX / TX radio before the call; several separated by ';'
-               (e.g. a two-band FH plan: pre='plan clear;plan add 440000 25000 1;plan add 145500 25000 1;hop on')
+               (e.g. a two-band FH plan: pre='plan clear;plan add 440000 25000 1;plan add 145500 25000 1;hop on';
+               a `plan` edit is followed by `plan local` there: the paired master holds it as a draft otherwise, #111)
       plain=1 (BOTH ends unencrypted — isolates dmr_ambe_crypt49 from the RX delivery failure)
       hackrf=1 ALSO capture the TX on air with the HackRF and report its burst timing + where any
                retune excursion lands (tools/burst_timing.py); hackoff=<Hz> excursion offset (default 1000000),
@@ -34,7 +35,7 @@ import os, re, sys, threading, time
 FH_REPORT_KEYS = ("FH-v3:", "FH band:", "FH cross-band:", "PLL:", "re-acquisition:", "delivered-on", "FH band-change:", "PLL(TX):")
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import _common as C  # noqa: F401  (kept for HOME/parity; orchestration is local by design)
+import _common as C  # HOME/parity, and plan_local (#111); orchestration is local by design
 
 RX_REQUIRED = True
 
@@ -185,6 +186,8 @@ def run(ctx, args):
         for _c in [c.strip() for c in pre.split(";") if c.strip()]:   # a two-band plan needs several commands
             r = B.mon(B.RX_ID, _c, read_secs=8)
             ctx.log("  RX pre: %s -> %s" % (_c, " ".join((r or "").split())[:80]))
+        if not C.plan_local(ctx, B.RX_ID, [c.strip() for c in pre.split(";")]):   # #111: a master's edit is a draft
+            return 1
 
     if args.get("rxcap", "0") not in ("0", ""):
         B.mon(B.RX_ID, "dmr2 rxcap 1", read_secs=6)    # re-arming clears the ring
@@ -222,6 +225,9 @@ def run(ctx, args):
         for _c in [c.strip() for c in args["txpre"].split(";") if c.strip()]:   # ';' separates several
             _r = B.mon(B.TX_ID, _c, read_secs=15) or ""
             ctx.log("  TX txpre: %s -> %s" % (_c, " ".join(_r.split())[:80]))
+        if not C.plan_local(ctx, B.TX_ID, [c.strip() for c in args["txpre"].split(";")]):   # #111, as `pre`
+            th.join(timeout=rxwin + 30)   # the listen owns the RX port: let it end before the run does (no key)
+            return 1
     # Log when the TX actually keyed, relative to the RX listen. The radio's `acquire=` is measured from the START OF
     # THE LISTEN, but the TX does not key until after a fixed 5 s sleep AND after `txpre`, a console round-trip that
     # only runs on some arms. So `acquire` is (this delay) + (true RX acquisition), and the delay is NOT constant

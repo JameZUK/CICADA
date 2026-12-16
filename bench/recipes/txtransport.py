@@ -184,6 +184,8 @@ def _run_body(ctx, args):
                     if "added as slot" not in r:
                         ctx.log("  ⛔ VOID: %s refused `plan add %s` (%s)" % (sid, " ".join(parts), r[:120] or "<no reply>"))
                         return 1
+                if not C.plan_local(ctx, sid, ["plan clear"]):   # #111: a paired master holds its edit as a draft
+                    return 1
                 pl = " ".join((B.mon(sid, "plan", read_secs=8) or "").split())
                 m = re.search(r"hopset N=(\d+)\s+(\w+).*?digest=([0-9a-f]+)", pl)
                 ctx.log("  %s plan: %s" % ("TX" if sid == B.TX_ID else "RX",
@@ -203,8 +205,8 @@ def _run_body(ctx, args):
             st = B.mon(sid, "hop burst", read_secs=6) or ""
             ctx.log("  %s %s" % ("TX" if sid == B.TX_ID else "RX", " ".join(st.split())[:220]))
     # the txapc=link cap must be checked AFTER this block chose what the TX radio transmits on (the bench channel, a
-    # hop range, a multi-range plan): a link level holds only on the frequencies it was measured on.
-    import _common as C
+    # hop range, a multi-range plan): a link level holds only on the frequencies it was measured on. (C is the module's
+    # import: a local `import _common as C` here would make C local to the whole function and unbound above it.)
     if not C.link_check(ctx):
         ctx.log("  ⛔ VOID: txapc=link is not measured for this run's hop set — pass a calibrated level (txapc=vlow)")
         return 1

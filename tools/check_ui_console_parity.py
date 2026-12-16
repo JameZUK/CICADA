@@ -32,7 +32,8 @@ onto it.
           silent and asks for a reset (E-0202 B4) — and it runs without g_bus.
 
   RULE 7  ONE PLAN EDIT, ONE PLAN SAVE: the plan edits bp_ed_add/set/on/del (bandplan.inc.c) are called only inside
-          plan_edit() (plan_edit.inc.c), and plan_edit() / plan_save_bumped() are what the console's `plan` (cmd_plan)
+          plan_ed_apply(), and plan_ed_apply() only inside plan_edit() (both plan_edit.inc.c: the dispatcher exists so
+          the live plan is edited inside plan_edit's g_bus span, #179), and plan_edit() / plan_save_bumped() are what the console's `plan` (cmd_plan)
           and the menu's Hop Plan page (plan_menu.inc.c) both call. The page reaches the store only through
           plan_save_bumped() — never bandplan_save() itself — so a menu edit bumps the version exactly as a `plan save`
           does, and a peer with the same version and different ranges cannot exist.
@@ -270,9 +271,15 @@ def main():
     # RULE 7 -- one plan edit, one plan save: the console's `plan` and the menu's Hop Plan page share them
     for ed in ("bp_ed_add", "bp_ed_set", "bp_ed_on", "bp_ed_del"):
         sites = call_sites(units, ed)
-        if not sites or any(fn != "plan_edit" for _, fn in sites):
-            bad.append("%s() must be called only inside plan_edit() (plan_edit.inc.c) -- found %s. A second caller is a second "
-                       "plan edit that skips the hop-counter reset the console's and the menu's edits share" % (ed, sites))
+        if not sites or any(s_ != ("plan_edit.inc.c", "plan_ed_apply") for s_ in sites):
+            bad.append("%s() must be called only inside plan_ed_apply() (plan_edit.inc.c) -- found %s. A second caller is a "
+                       "second plan edit that skips the hop-counter reset the console's and the menu's edits share" % (ed, sites))
+    # plan_ed_apply() is plan_edit()'s dispatcher (#179: it edits the live plan inside plan_edit's g_bus span) -- a caller
+    # outside plan_edit() is the same second edit one step removed
+    da = call_sites(units, "plan_ed_apply")
+    if not da or any(s_ != ("plan_edit.inc.c", "plan_edit") for s_ in da):
+        bad.append("plan_ed_apply() must be called only inside plan_edit() (plan_edit.inc.c) -- found %s. A second caller "
+                   "is a second plan edit (no draft hold, no g_bus span, no re-land)" % (da,))
     for fn_name, need in (("plan_edit", {"cmd_plan", "plan_menu_apply"}),
                           ("plan_save_bumped", {"cmd_plan", "plan_menu_apply", "plan_menu_service"})):
         callers = {fn for _, fn in call_sites(units, fn_name)}
@@ -288,7 +295,7 @@ def main():
     if "cmd_plan" not in {fn for _, fn in call_sites(units, "bpw_net_request")}:
         bad.append("cmd_plan does not call bpw_net_request(): the console's `plan push` must be the Hop Plan page's Send to "
                    "Net (R-U1) -- the advert, then the chunks, keyed by bpw_service")
-    own = [s_ for fn_ in ("bpw_push", "bpw_push_to") for s_ in call_sites(units, fn_) if s_[1] == "cmd_plan"]
+    own = [s_ for fn_ in ("bpw_push", "bpw_push_to", "bpw_push_of") for s_ in call_sites(units, fn_) if s_[1] == "cmd_plan"]
     if own:
         bad.append("cmd_plan sends plan chunks itself (%s): with no advert ahead of them every peer drops them "
                    "(ver != g_bpw_ver), and they key outside bpw_service's bracket" % own)
@@ -309,7 +316,7 @@ def main():
           % (SERVICE_FN, TICK_FN, len(SHARED_SETUP), LISTEN_FN, len(SINGLE_SITE), "dmr_rx_crypto_arm"))
     print("UI/console TX parity: every DMR voice over is keyed by %s() (RULE 4); the button keys every mode "
           "through radio_over() and the FM over has one body (RULE 5); every mode switch is hw_set_mode() (RULE 6)" % TX_OVER_FN)
-    print("UI/console plan parity: bp_ed_* only inside plan_edit(); `plan` and the Hop Plan page share plan_edit() and "
+    print("UI/console plan parity: bp_ed_* only inside plan_ed_apply(), which only plan_edit() calls; `plan` and the Hop Plan page share plan_edit() and "
           "plan_save_bumped() (RULE 7); `plan push` and Send to Net are one request, bpw_net_request() (RULE 8)")
     return 0
 
@@ -345,10 +352,13 @@ def selftest():
         ("RULE 7: the console keeps its own copy of the add", "bandplan_store.inc.c",
          "        int e = plan_edit(PLAN_ED_ADD, 0u, &r);",
          "        int e = bp_ed_add(&g_bp, &r);"),
+        ("RULE 7: the page calls the edit's dispatcher itself, around plan_edit (#179)", "plan_menu.inc.c",
+         "    case ACT_PLAN_DEL:  e = plan_edit(PLAN_ED_DEL, i, 0); break;",
+         "    case ACT_PLAN_DEL:  e = plan_ed_apply(&g_bp, PLAN_ED_DEL, i, 0); break;"),
         ("RULE 8: the console sends the chunks itself again (no advert)", "bandplan_store.inc.c",
-         "        if(!bpw_net_request()){", "        if(!bpw_push()){"),
+         "        if(!bpw_net_request()){", "        if(!bpw_push_to(0u)){"),
         ("RULE 8: the page's Send to Net keys its own pair", "plan_menu.inc.c",
-         "#define PLAN_MENU_NET_SEND() bpw_net_request()", "#define PLAN_MENU_NET_SEND() (bpw_advert() && bpw_push())"),
+         "#define PLAN_MENU_NET_SEND() bpw_net_request()", "#define PLAN_MENU_NET_SEND() (bpw_advert() && bpw_push_to(0u))"),
         ("RULE 6: `ptt arm` open-codes the mode switch again", "main.c",
          "                int r = hw_set_mode(g_pttp_mode);",
          "                mon_set_mode(g_pttp_mode); int r = radio_mode_entry(g_pttp_mode);"),

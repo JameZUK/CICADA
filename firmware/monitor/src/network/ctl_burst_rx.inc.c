@@ -217,7 +217,8 @@ static void rxo_class(uint8_t fp)
 }
 /* a completed message (ctlm_deliver): returns its entry's index for rxo_verdict, or RXO_N when not recording */
 enum { RXO_V_PAIR = 1, RXO_V_OK, RXO_V_REFUSED };
-static unsigned rxo_msg(const uint8_t *buf, unsigned len, uint32_t src, uint8_t rows, uint8_t par, uint32_t hdr_tk)
+static unsigned rxo_msg(const uint8_t *buf, unsigned len, uint32_t src, uint8_t rows, uint8_t par, uint32_t hdr_tk,
+                        uint8_t how)
 {
     uint32_t pm; rxo_ent *e; unsigned k;
     if (!rxo_on()) return RXO_N;
@@ -226,6 +227,7 @@ static unsigned rxo_msg(const uint8_t *buf, unsigned len, uint32_t src, uint8_t 
     e = rxo_slot_(k_ticks, RXO_MSG);
     e->v[0] = len ? buf[0] : 0u; e->v[1] = rxo_sat(len); e->v[2] = (uint8_t)src; e->v[3] = rows; e->v[4] = par;   /* its k data rows; 1 = parity rows rebuilt it */
     e->v[6] = rxo_sat((uint32_t)(k_ticks - hdr_tk) >> 6);     /* its header's arrival -> delivery, 64 ms units */
+    e->v[7] = how;                                             /* #165: opened by its header, by an expectation, or a retry */
     mon_irq_restore(pm);
     return k;
 }
@@ -277,6 +279,13 @@ static void ctlb_rx_route77(const uint8_t *b, int n)
     /* a bulk segment (#129) is parked here, on this thread, and never reaches the stash (ctl_burst.inc.c, BULK RX);
      * b[2] is the DataLength byte, the body follows */
     if (ctlb_bulk_route(&g_bulk_rx, b[1], n > 3 ? b + 3 : b, n > 3 ? (unsigned)(n - 3) : 0u, k_ticks)) { rxo_count(RXO_T_BULK); return; }
+    /* a data preamble names the message after it (#172): noted, never parked — the header still opens a message. Under
+     * the IRQ guard, as the pump's read (ctlb_pre_of) is */
+    if ((b[1] & 0x0Fu) == CTLB_FP_CSBK && n > 3) {
+        const uint32_t pm = mon_irq_save();
+        ctlb_pre_note(b + 3, (unsigned)(n - 3), k_ticks);   /* R-C3: CTLBRX_MUTS 9 */
+        mon_irq_restore(pm);
+    }
     if (ctlb_classify(b[1], 0) == CTLB_C_OTHER) return;
 #ifdef CTLB_FAULT_BULK_UNSTAMPED
     ctlb_route_stamp();
@@ -403,7 +412,12 @@ static unsigned ctlb_rx_pump(ctlb_rx *r)
             /* v2 (#146): a block is kept only where its CRC checks against the identity held (the SCT's bit 6 is no
              * verdict); the k-th distinct row completes the message, rebuilt from parity rows where data rows were lost */
             if (blen == CTLB_BLK_LEN && len >= CTLB_BLK_LEN) {
-                if (ctlb_v2_rx_block(r, body, g_cbstash_pop_tk) && ctlb_rx_complete(r)) {
+                const uint16_t open0 = (uint16_t)(r->n_nohdr + r->n_again + r->n_pre);
+                const int full = ctlb_v2_rx_block(r, body, g_cbstash_pop_tk);
+                /* #165: a message this row opened with no header arrived with this row: its ACK's budget runs from here,
+                 * not from the last header heard (ctlb_resp_decide), which may be another message's, long gone */
+                if ((uint16_t)(r->n_nohdr + r->n_again + r->n_pre) != open0) g_ctlb_rx_hdr_tk = g_cbstash_pop_tk;
+                if (full && ctlb_rx_complete(r)) {
                     done++; g_ctlb_rx_msgs++;
                     g_ctlb_rx_msg_0d = g_cbstash_pop_0d;     /* the end-of-call baseline of this message */
                     if (r->resp && !r->group) {              /* an ACK may be owed — once authenticated */

@@ -1,6 +1,6 @@
-"""check_bandplan — the band-plan constants ARE the PA calibration's, and a hop cannot cross bands blind.
+"""check_bandplan — the band plan matches the PA calibration, no hop crosses bands blind, the hop set changes under g_bus.
 
-TWO PARTS.
+THREE PARTS.
 
 PART 1 — THE CONSTANTS. Five numbers in bandplan.inc.c (BP_VHF_LO/HI, BP_UHF_LO/HI, BP_BAND_SPLIT) mirror cal_apc()'s
 constants in rf.inc.c, and this gate holds them together: a comment claiming they are checked, with no gate behind it,
@@ -21,6 +21,21 @@ So two invariants, and neither is visible by reading:
       The order is the whole point: dac0_apc() clamps against rf_apc_turbo_cap(g_cur_khz), so re-applying before the
       assignment would put the new band's value under the OLD band's ceiling -- a subtler version of the same bug.
 And the caller must honour the refusal, or the display reports a channel the radio is not on.
+
+PART 3 — THE HOP SET CHANGES ONLY UNDER g_bus (#179).
+The hop set is g_bp, g_hop_mode, g_fh_enabled, g_hopset_n and g_hopset[]. The dwell tick (fh_hop_tick) reads it under
+g_bus in two steps — N, the schedule's HMAC, then the channel — so a write between them gives it N from one set and the
+channel from the other: past the end of the new set, 0 kHz, and E-0303 (the master after Send to Net, 2 of 6 plan runs,
+2026-12-12). The writers ran on the console's idle loop, off the bus. Lexically, per function, it holds:
+  (a) every write (=, op=, ++/--) to a hop-set name is inside a k_mutex_lock(&g_bus) .. k_mutex_unlock(&g_bus) span —
+      or inside a BUS_HELD helper, every call of which is inside a span; a file-scope initialiser is not a write;
+  (b) every `&g_bp` (the plan or a member) is a READ — an argument to a CONST_READERS function (whose parameter this gate
+      checks is const), a `const T *x =` initialiser, or the return of a const-returning function — or it is inside a span;
+  (c) a function with a span opens and closes it in balance, never returns (or jumps) from inside it;
+  (d) the reader refuses what a missed writer would give it: fh_hop_tick names a 0 kHz channel (E-0A01) and returns
+      before landing, and hop_freq_hz() reads 0, never past g_hopset[], for an index from a stale N.
+Not seen: a write through a pointer the gate cannot see taken (an alias made outside a span) — (b) refuses a non-const
+pointer to g_bp being stored at all outside one, and the reader guard (d) names whatever is left.
 """
 import os, re, sys
 import os, sys; sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); import fwsrc   # firmware files BY NAME (the layout lives there)
@@ -86,6 +101,188 @@ def body_of(code, name):
                 return code[m.end():i]
         i += 1
     return None
+
+
+# ---- PART 3: the hop set changes only under g_bus (#179) -----------------------------------------------------------------
+HOPSET = ("g_bp", "g_hop_mode", "g_fh_enabled", "g_hopset_n", "g_hopset")
+# helpers that write the hop set FOR a caller holding the bus: every call of one must be inside a span
+BUS_HELD = ("bp_set_single",)
+# functions taking the plan by CONST pointer: `&g_bp` passed to one is a read (their parameter is checked const below)
+CONST_READERS = ("bp_bands_on_of", "bp_range_in", "bp_check_of", "bp_blob_of", "bpc_put", "plan_show_ranges",
+                 "bpw_advert_of", "bpw_push_of")
+_HS = r"(?:" + "|".join(HOPSET) + r")"
+_WRITE = re.compile(r"(?<![\w.>])(" + _HS + r")\b((?:\s*(?:\.\s*\w+|\[[^\]]*\]))*)\s*(?:=(?!=)|\+=|-=|\|=|&=|\^=|<<=|>>=|\+\+|--)"
+                    r"|(?:\+\+|--)\s*(" + _HS + r")\b")
+_ADDR  = re.compile(r"&\s*g_bp\b")
+_LOCK  = re.compile(r"\bk_mutex_lock\s*\(\s*&\s*g_bus\s*\)")
+_UNLK  = re.compile(r"\bk_mutex_unlock\s*\(\s*&\s*g_bus\s*\)")
+_EXIT  = re.compile(r"\b(?:return|goto)\b")
+
+
+def _blank_strings_defines(code):
+    """String/char literal contents and #define lines blanked (length kept): neither may count as braces or code."""
+    code = re.sub(r'"(?:[^"\\\n]|\\.)*"', lambda m: '"' + " " * (len(m.group(0)) - 2) + '"', code)
+    code = re.sub(r"'(?:[^'\\\n]|\\.)*'", lambda m: "'" + " " * (len(m.group(0)) - 2) + "'", code)
+    return re.sub(r"^[ \t]*#[ \t]*define\b[^\n]*(?:\\\n[^\n]*)*", lambda m: re.sub(r"[^\n]", " ", m.group(0)), code, flags=re.M)
+
+
+def _functions(code):
+    """[(name, sig_start, body_start, body_end)] for every top-level function definition: a `{` at depth 0 whose
+    preceding token is the `)` of a parameter list."""
+    out, depth, i, n, last_top = [], 0, 0, len(code), 0
+    while i < n:
+        c = code[i]
+        if c == "{":
+            if depth == 0:
+                j = i - 1
+                while j >= 0 and code[j].isspace(): j -= 1
+                if j >= 0 and code[j] == ")":
+                    pd, k = 0, j
+                    while k >= 0:
+                        if code[k] == ")": pd += 1
+                        elif code[k] == "(":
+                            pd -= 1
+                            if pd == 0: break
+                        k -= 1
+                    # the name before the `(`, scanned BACKWARDS: a regex over code[:k] re-reads the file from its start
+                    # for every function (quadratic — 10 s a run, so the selftest's ~75 runs neared its 900 s budget)
+                    q = k - 1
+                    while q >= 0 and code[q].isspace(): q -= 1
+                    w = q
+                    while w >= 0 and (code[w].isalnum() or code[w] == "_"): w -= 1
+                    name = code[w + 1:q + 1]
+                    if name and name not in ("if", "while", "for", "switch", "sizeof", "__attribute__"):
+                        d2, e = 0, i
+                        while e < n:
+                            if code[e] == "{": d2 += 1
+                            elif code[e] == "}":
+                                d2 -= 1
+                                if d2 == 0: break
+                            e += 1
+                        out.append((name, last_top, i + 1, e))
+                        i = e + 1; last_top = i; continue
+            depth += 1
+        elif c == "}":
+            depth -= 1
+            if depth == 0: last_top = i + 1
+        elif c == ";" and depth == 0:
+            last_top = i + 1
+        i += 1
+    return out
+
+
+def _depth(body, pos):
+    """The g_bus span depth at offset pos of a body: locks before it minus unlocks before it."""
+    pre = body[:pos]
+    return len(_LOCK.findall(pre)) - len(_UNLK.findall(pre))
+
+
+def _callee(body, pos):
+    """The function whose argument list encloses offset pos, or None."""
+    pd, k = 0, pos - 1
+    while k >= 0:
+        ch = body[k]
+        if ch == ")": pd += 1
+        elif ch == "(":
+            if pd == 0:
+                m = re.search(r"(\w+)\s*$", body[:k])
+                return m.group(1) if m else None
+            pd -= 1
+        elif ch in ";{}" and pd == 0:
+            return None
+        k -= 1
+    return None
+
+
+def _stmt_prefix(body, pos):
+    k = max(body.rfind(";", 0, pos), body.rfind("{", 0, pos), body.rfind("}", 0, pos))
+    return body[k + 1:pos]
+
+
+def part3():
+    files = fwsrc.glob("*.inc.c") + [fwsrc.path("main.c")]
+    funcs, calls_held = {}, []
+    for f in files:
+        rel = os.path.basename(f)
+        code = _blank_strings_defines(strip_comments(open(f).read()))
+        fns = _functions(code)
+        spans = [(b0, b1) for (_, _, b0, b1) in fns]
+        def inside(p):
+            return any(b0 <= p < b1 for (b0, b1) in spans)
+        # (a)/(b) outside any function: a file-scope initialiser only
+        for m in list(_WRITE.finditer(code)) + list(_ADDR.finditer(code)):
+            if inside(m.start()): continue
+            line = code[code.rfind("\n", 0, m.start()) + 1: code.find("\n", m.start())]
+            if m.re is _WRITE and re.match(r"\s*static\b[^;(]*\b" + _HS + r"\s*(?:\[[^\]]*\])?\s*=", line): continue
+            if m.re is _ADDR and re.match(r"\s*static\b", line) and "(" not in line.split("&")[0]: continue
+            err.append("%s: `%s` outside any function the gate can see — PART 3 cannot place it in a g_bus span"
+                       % (rel, m.group(0).strip()))
+        for (name, s0, b0, b1) in fns:
+            body, sig = code[b0:b1], code[s0:b0]
+            funcs.setdefault(name, []).append((rel, sig))
+            items = 0
+            for m in _WRITE.finditer(body):
+                items += 1
+                if name in BUS_HELD or _depth(body, m.start()) > 0: continue
+                err.append("%s %s(): `%s` writes the hop set outside a g_bus span — the dwell tick can read N from the old set\n"
+                           "        and the channel from the new one, and land on 0 kHz (#179; rtc_hop.inc.c, the hop set's declaration)"
+                           % (rel, name, m.group(0).strip()))
+            for m in _ADDR.finditer(body):
+                callee = _callee(body, m.start())
+                pre = _stmt_prefix(body, m.start())
+                if callee in CONST_READERS: continue
+                if re.match(r"\s*const\s+\w+\s*\*\s*\w+\s*=", pre): continue
+                if re.match(r"\s*return\b", pre) and re.search(r"\bstatic\s+const\b", sig): continue
+                items += 1
+                if re.match(r"\s*(?:const\s+)?\w+\s*\*\s*\w+\s*=", pre) and not re.match(r"\s*const\b", pre):
+                    err.append("%s %s(): a non-const pointer to g_bp is stored (`%s&g_bp`) — a write through it can land outside any\n"
+                               "        g_bus span, where the gate cannot follow it; pass &g_bp to the writer inside the span" % (rel, name, pre.strip()))
+                    continue
+                if name in BUS_HELD or _depth(body, m.start()) > 0: continue
+                err.append("%s %s(): `&g_bp` reaches %s outside a g_bus span — not a CONST_READERS read, so it can write the hop set\n"
+                           "        while the dwell tick reads it (#179)" % (rel, name, (callee + "()") if callee else "a non-call use"))
+            for h in BUS_HELD:
+                for m in re.finditer(r"\b" + h + r"\s*\(", body):
+                    items += 1
+                    calls_held.append(h)
+                    if _depth(body, m.start()) <= 0:
+                        err.append("%s %s(): %s() writes the hop set for a caller holding g_bus, and is called outside a span"
+                                   % (rel, name, h))
+            # (c) span hygiene in every function that touches the hop set and takes the bus
+            if items and _LOCK.search(body):
+                d, pos = 0, 0
+                toks = sorted([(m.start(), +1) for m in _LOCK.finditer(body)] + [(m.start(), -1) for m in _UNLK.finditer(body)]
+                              + [(m.start(), 0) for m in _EXIT.finditer(body)])
+                for (p, t) in toks:
+                    if t == 0:
+                        if d > 0:
+                            err.append("%s %s(): returns (or jumps) from inside a g_bus span — the bus stays held" % (rel, name))
+                            break
+                        continue
+                    d += t
+                    if d < 0:
+                        err.append("%s %s(): k_mutex_unlock(&g_bus) without its lock" % (rel, name)); break
+                if d > 0:
+                    err.append("%s %s(): a g_bus span is opened and never closed" % (rel, name))
+    for h in BUS_HELD:
+        need(h in funcs and calls_held.count(h) >= 1,
+             "PART 3: BUS_HELD helper %s() is not defined or never called — the list is stale" % h)
+    for r in CONST_READERS:
+        sigs = funcs.get(r, [])
+        need(sigs and all(re.search(r"\bconst\s+(?:bandplan_t|bp_range_t)\s*\*", sg) for (_, sg) in sigs),
+             "PART 3: %s() is a CONST_READERS entry but its plan parameter is not `const bandplan_t *` / `const bp_range_t *`\n"
+             "        — `&g_bp` passed to it is then a write the gate waves through" % r)
+    # (d) the reader refuses what a missed writer gives it
+    tick = body_of(strip_comments(open(DMR).read()), "fh_hop_tick") or ""
+    g = re.search(r"if\(ctr == g_fh_last_ctr\) return;\s*if\(!net_khz\)\{\s*"
+                  r"if\(g_fh_nochan_ctr != ctr\)\{ g_fh_nochan_ctr = ctr; g_fh_nochan\+\+; fault_note\(E_FH_NOCHAN,[^;]*;\s*\}\s*return;\s*\}", tick)
+    land = tick.find("hop_land(")
+    need(g and re.search(r"uint32_t net_khz = fh_net_khz_at\(t, &ctr, &idx\);", tick[:g.start()]) and land > g.end(),
+         "mode_dmr.inc.c fh_hop_tick(): a 0 kHz channel from fh_net_khz_at() is not refused before the landing (E-0A01, once\n"
+         "        per dwell, then return) — a hop-set writer the rule missed lands the radio on rf_tune(0): E-0303 and a deaf dwell")
+    rth = strip_comments(open(fwsrc.path("rtc_hop.inc.c")).read())
+    need(re.search(r"\(idx < g_hopset_n && idx < 16u \? g_hopset\[idx\]\*1000u : 0u\)", body_of(rth, "hop_freq_hz") or ""),
+         "rtc_hop.inc.c hop_freq_hz(): LIST mode reads g_hopset[idx] unbounded — an index from a stale N reads past the set")
 
 
 def defines(code):
@@ -258,7 +455,7 @@ def main():
     need(re.search(r"const bandplan_t live = g_bp; const uint16_t lt = g_bp_term, ls = g_bp_seq; const int hm = g_hop_mode;\s*"
                    r"\(void\)bpc_select\(g_bpc_slot, g_bpc_khz, g_bpc_hb\);\s*"
                    r"#ifndef BPS_FAULT_RUNTIME_TERM_BACK[^\n]*\n\s*if\(boot == 0\)\{\s*const uint32_t was = \(\(uint32_t\)lt << 16\) \| ls, "
-                   r"stored = bp_version\(\);\s*if\(was > stored\)\{ g_bp = live; g_bp_term = lt; g_bp_seq = ls; g_hop_mode = hm; g_bps_kept_live\+\+; return; \}\s*"
+                   r"stored = bp_version\(\);\s*if\(was > stored\)\{ k_mutex_lock\(&g_bus\); g_bp = live; g_bp_term = lt; g_bp_seq = ls; g_hop_mode = hm; k_mutex_unlock\(&g_bus\);\s*g_bps_kept_live\+\+; return; \}\s*"
                    r"if\(was == stored\)\{[^}]*return; \}\s*\}\s*#endif\s*"
                    r"if\(have\) bps_ms_restore\(&f\);", bps)
          and re.search(r'if\(streq\(s, "load"\)\)\{\s*if\(g_pend\.pending\)\{ puts_\([^;]*;\s*return; \}', bps),
@@ -365,6 +562,8 @@ def main():
          "channels.inc.c: radio_set_channel_khz() stores a new channel under a running hop without invalidating the landing —\n"
          "        a VHF channel selected from a UHF one stays on a UHF channel until the next dwell edge (re-land)")
 
+    part3()
+
     if err:
         print("check_bandplan: %d PROBLEM(S)" % len(err))
         for e in err:
@@ -456,8 +655,8 @@ def selftest():
         ("the revert demotes like a boot", "bandplan_store.inc.c",
          "    if(boot == 1)\n#endif", "    if(boot)\n#endif"),
         ("a newer live plan takes the stored ranges", "bandplan_store.inc.c",
-         "        if(was > stored){ g_bp = live; g_bp_term = lt; g_bp_seq = ls; g_hop_mode = hm; g_bps_kept_live++; return; }",
-         "        if(was > stored){ g_bps_kept_live++; return; }"),
+         "        if(was > stored){ k_mutex_lock(&g_bus); g_bp = live; g_bp_term = lt; g_bp_seq = ls; g_hop_mode = hm; k_mutex_unlock(&g_bus);",
+         "        if(was > stored){ k_mutex_lock(&g_bus); k_mutex_unlock(&g_bus);"),
         ("an equal version re-inits mastership", "bandplan_store.inc.c",
          "        if(was == stored){ g_bps_loaded++; return; }", ""),
         ("Stage 1 the runtime reload is not the selected channel's", "bandplan_store.inc.c",
@@ -507,6 +706,67 @@ def selftest():
          "static uint32_t bp_total(void){ uint32_t t = 0, i; for(i = 0; i < g_bp.n; i++) if(g_bp.r[i].on) t += g_bp.r[i].count; return t; }"),
         ("a new channel under a running hop does not re-land", "channels.inc.c",
          "        g_fh_last_ctr = 0xFFFFFFFFu;\n#endif\n        return 1;", "#endif\n        return 1;"),
+        # --- PART 3: the hop set changes only under g_bus (#179) ---
+        ("#179 Send to Net installs the draft off the bus (the defect)", "plan_edit.inc.c",
+         ["    k_mutex_lock(&g_bus);\n    g_bp = g_bp_draft.bp; g_bp_term = term;", "    plan_reland();\n    k_mutex_unlock(&g_bus);\n    if(bandplan_save()) return PLAN_SAVE_OK;"],
+         ["    g_bp = g_bp_draft.bp; g_bp_term = term;", "    plan_reland();\n    if(bandplan_save()) return PLAN_SAVE_OK;"]),
+        ("#179 the install's span closed before the install", "plan_edit.inc.c",
+         ["    k_mutex_lock(&g_bus);\n    g_bp = g_bp_draft.bp; g_bp_term = term;", "    plan_reland();\n    k_mutex_unlock(&g_bus);\n    if(bandplan_save()) return PLAN_SAVE_OK;"],
+         ["    k_mutex_lock(&g_bus); k_mutex_unlock(&g_bus);\n    g_bp = g_bp_draft.bp; g_bp_term = term;", "    plan_reland();\n    if(bandplan_save()) return PLAN_SAVE_OK;"]),
+        ("#179 a live edit reaches &g_bp before the lock", "plan_edit.inc.c",
+         "    k_mutex_lock(&g_bus);\n    const int e = plan_ed_apply(&g_bp, op, i, r);",
+         "    const int e = plan_ed_apply(&g_bp, op, i, r);\n    k_mutex_lock(&g_bus);"),
+        ("#179 a non-const pointer to g_bp stored (inside a span too)", "plan_edit.inc.c",
+         "    k_mutex_lock(&g_bus);\n    const int e = plan_ed_apply(&g_bp, op, i, r);",
+         "    k_mutex_lock(&g_bus);\n    bandplan_t *lp = &g_bp; (void)lp;\n    const int e = plan_ed_apply(&g_bp, op, i, r);"),
+        ("#179 `plan local` off the bus", "plan_edit.inc.c",
+         ["    k_mutex_lock(&g_bus);             /* the hop set changes under g_bus (#179) */\n", "    plan_reland();\n#endif\n    k_mutex_unlock(&g_bus);\n"],
+         ["", "    plan_reland();\n#endif\n"]),
+        ("#179 an adopted plan installed off the bus", "bandplan_wire.inc.c",
+         ["        k_mutex_lock(&g_bus);\n        g_bp = cand;", "#endif\n        k_mutex_unlock(&g_bus);\n"],
+         ["        g_bp = cand;", "#endif\n"]),
+        ("#179 the pairing's undo off the bus", "bandplan_wire.inc.c",
+         ["    k_mutex_lock(&g_bus);               /* the hop set changes under g_bus (#179): the undo runs off it (pair_decide) */\n",
+          "    g_hop_mode = g_bpw_pair_snap.hop_mode;\n    k_mutex_unlock(&g_bus);\n"],
+         ["", "    g_hop_mode = g_bpw_pair_snap.hop_mode;\n"]),
+        ("#179 a channel select installs off the bus", "bandplan_chan.inc.c",
+         ["    k_mutex_lock(&g_bus);\n    g_bp = c;", "    k_mutex_unlock(&g_bus);\n    return rc;"],
+         ["    g_bp = c;", "    return rc;"]),
+        ("#179 the menu's Freq Hop toggle off the bus", "rtc_hop.inc.c",
+         ["    k_mutex_lock(&g_bus);            /* the hop set changes under g_bus (#179): the menu's toggle runs off it (settings_drain) */\n",
+          "g_hop_mode = 1; g_hop_ctr = 0; }\n    k_mutex_unlock(&g_bus);\n"],
+         ["", "g_hop_mode = 1; g_hop_ctr = 0; }\n"]),
+        ("#179 a return from inside a span (the bus stays held)", "rtc_hop.inc.c",
+         "    g_fh_enabled = on ? 1u : 0u;\n", "    g_fh_enabled = on ? 1u : 0u;\n    if(on > 1u) return;\n"),
+        ("#179 an unlock without its lock", "rtc_hop.inc.c",
+         "    k_mutex_lock(&g_bus);            /* the hop set changes under g_bus (#179): the menu's toggle runs off it (settings_drain) */\n", ""),
+        ("#179 `hop range` calls bp_set_single outside the span", "rtc_hop.inc.c",
+         "        k_mutex_lock(&g_bus);                                            /* the hop set changes under g_bus (#179) */\n        int e = bp_set_single(b, st, n);",
+         "        int e = bp_set_single(b, st, n);\n        k_mutex_lock(&g_bus);"),
+        ("#179 the boot's Freq Hop off the bus", "channels.inc.c",
+         ["    k_mutex_lock(&g_bus);                            /* the hop set changes under g_bus (#179); a no-op before the kernel */\n",
+          "    g_fh_enabled = (uint8_t)cs_fh_of(&r);            /* the channel's Freq Hop */\n    k_mutex_unlock(&g_bus);\n"],
+         ["", "    g_fh_enabled = (uint8_t)cs_fh_of(&r);            /* the channel's Freq Hop */\n"]),
+        ("#179 a runtime reload's keep-live restore off the bus", "bandplan_store.inc.c",
+         "        if(was > stored){ k_mutex_lock(&g_bus); g_bp = live; g_bp_term = lt; g_bp_seq = ls; g_hop_mode = hm; k_mutex_unlock(&g_bus);",
+         "        if(was > stored){ g_bp = live; g_bp_term = lt; g_bp_seq = ls; g_hop_mode = hm;"),
+        ("#179 a CONST_READERS entry loses its const (a write waved through)", "bandplan.inc.c",
+         "static int bp_check_of(const bandplan_t *p, uint32_t *which)", "static int bp_check_of(bandplan_t *p, uint32_t *which)"),
+        ("#179 the dwell tick lands on 0 kHz (the reader guard removed)", "mode_dmr.inc.c",
+         "    if(!net_khz){\n        if(g_fh_nochan_ctr != ctr){", "    if(0){\n        if(g_fh_nochan_ctr != ctr){"),
+        ("#179 the reader guard after the landing decision (state already moved)", "mode_dmr.inc.c",
+         ["    if(!net_khz){\n        if(g_fh_nochan_ctr != ctr){ g_fh_nochan_ctr = ctr; g_fh_nochan++; fault_note(E_FH_NOCHAN, (uint8_t)(idx >> 8), (uint8_t)idx, 0); }\n        return;\n    }\n",
+          "    uint32_t khz = net_khz;\n"],
+         ["", "    uint32_t khz = net_khz;\n    if(!net_khz){\n        if(g_fh_nochan_ctr != ctr){ g_fh_nochan_ctr = ctr; g_fh_nochan++; fault_note(E_FH_NOCHAN, (uint8_t)(idx >> 8), (uint8_t)idx, 0); }\n        return;\n    }\n"]),
+        ("#179 hop_freq_hz reads g_hopset[] past N", "rtc_hop.inc.c",
+         "(idx < g_hopset_n && idx < 16u ? g_hopset[idx]*1000u : 0u)", "(g_hopset[idx]*1000u)"),
+        ("#179 a new hop-set writer with no span", "plan_edit.inc.c",
+         "static int plan_draft_local(void)\n{", "static void plan_mode_off(void){ g_hop_mode = 0; }\nstatic int plan_draft_local(void)\n{"),
+        # POSITIVE CONTROLS: a const read of the plan outside any span, and a write inside one, must pass.
+        ("#179 a const read of g_bp outside a span (must still PASS)", "plan_edit.inc.c",
+         "static int plan_draft_local(void)\n{", "static uint8_t plan_n_now(void){ const bandplan_t *q = &g_bp; return q->n; }\nstatic int plan_draft_local(void)\n{", False),
+        ("#179 a new writer inside its own span (must still PASS)", "plan_edit.inc.c",
+         "static int plan_draft_local(void)\n{", "static void plan_mode_off(void){ k_mutex_lock(&g_bus); g_hop_mode = 0; k_mutex_unlock(&g_bus); }\nstatic int plan_draft_local(void)\n{", False),
         # POSITIVE CONTROL: the gate must not simply notice edits.
         ("a comment reworded (must still PASS)", "rf.inc.c",
          "/* g_slotgate_armed + g_slotgate_last: declared beside g_slotgate_apc; rf_hop_fast reads them. */",

@@ -5,11 +5,16 @@
  * page itself. Stubbed: the NAND save, the over-the-air push, the clock, "a call is up", "a pairing is undecided".
  *
  * What it proves: only the plan master edits (a slave's rows read MASTER ONLY and an edit changes nothing); a refused edit
- * is said and the rows go back to the plan; the rows show the selected range and follow add / delete; a run of edits is
- * saved once, after it has been quiet 2 s, never under a call, retried while the store is busy; Send to Net saves first;
- * and the page never writes the menu through menu_set (that would queue its own resync back into itself, for ever).
+ * is said and the rows go back to the plan; the rows show the selected range and follow add / delete; a lone master's run
+ * of edits is saved once, after it has been quiet 2 s, never under a call, retried while the store is busy; and the page
+ * never writes the menu through menu_set (that would queue its own resync back into itself, for ever).
+ * #111: a master in a net (a seed) edits a DRAFT — the radio hops on, nothing is saved, the Send to Net row reads "Not
+ * sent"; Send to Net requests the send without saving; the airing's install (plan_draft_issue/_install, what bpw_service
+ * calls) switches, re-lands and saves under the issued version; a draft whose plan was replaced, or whose channel is left,
+ * is dropped and said.
  * Mutant-proven (Makefile): PLANM_FAULT_SLAVE_EDITS, PLANM_FAULT_EDIT_UNSAVED, PLANM_FAULT_RESYNC_QUEUES,
- * PLANM_FAULT_LEAVE_NO_SAVE. */
+ * PLANM_FAULT_LEAVE_NO_SAVE, PLANE_FAULT_NO_DRAFT, PLANE_FAULT_DRAFT_OUTLIVES_PLAN, PLANM_FAULT_LEAVE_KEEPS_DRAFT,
+ * PLANM_FAULT_STALE_SILENT. */
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -51,6 +56,17 @@ static uint32_t g_bps_savefail;
 static unsigned g_saves; static int g_save_ok = 1;
 static bandplan_t g_stored;                                   /* what the last save wrote */
 static int bandplan_save(void) { g_saves++; if (!g_save_ok) { g_bps_savefail++; return 0; } g_stored = g_bp; return 1; }
+/* #111: who drafts — the plan master (mastership.inc.c), with a net to send to (a seed: ctl_msg.inc.c), on a channel */
+static int g_master = 1; static int bp_is_master(void) { return g_master; }
+static int g_seed = 0;   /* 0 = a lone master (edits land live); bpw_net_request refuses with no seed too */
+static int ctlm_seed_present(void) { return g_seed; }
+static int16_t g_bpc_slot = 3;   /* the channel whose plan g_bp is (bandplan_chan.inc.c) */
+/* #179: the hop set changes under g_bus (re-entrant on the radio): a depth and a count of takes here, so a test can see
+ * the span was taken — and closed (depth back to 0) — around a hop-set change */
+typedef struct { int n; unsigned takes; } k_mutex;
+static k_mutex g_bus;
+static void k_mutex_lock(k_mutex *m)   { m->n++; m->takes++; }
+static void k_mutex_unlock(k_mutex *m) { m->n--; }
 #include "plan_edit.inc.c"
 
 /* ── plan_menu.inc.c's world ────────────────────────────────────────────────────────────────────────────────────── */
@@ -63,15 +79,14 @@ static uint32_t g_now;   static int g_busy, g_refused;
 #else
 #define PLAN_MENU_SHADOW(id, v) ((void)menu_set((id), (v)))
 #endif
-static int g_master = 1; static int bp_is_master(void) { return g_master; }
-/* the page requests the send (bpw_service keys it, in the bracket); a direct bpw_push() from the page would run from
- * settings_drain without the bus — counted so t_push can refuse it */
+/* the page requests the send (bpw_service keys it, in the bracket); a page that keyed the push itself (bpw_push_of in
+ * the firmware) would run from settings_drain without the bus — this fake keyer counts it so t_push can refuse it */
 static unsigned g_pushes; static unsigned g_net_req; static uint16_t g_req_seq;
-static __attribute__((unused)) int bpw_push(void) { g_pushes++; return 1; }
-static int g_seed = 1;   /* bpw_net_request refuses with no seed (it would key unannounced at the next pairing) */
+static __attribute__((unused)) int page_keys_push(void) { g_pushes++; return 1; }
+/* bpw_net_request refuses with no seed (it would key unannounced at the next pairing) */
 static int bpw_net_request(void) { if (!g_seed) return 0; g_net_req++; g_req_seq = g_bp_seq; return 1; }
 #ifdef PLANM_FAULT_PUSH_DIRECT      /* R-C3: the page keys the push itself -> t_push FAILS */
-#define PLAN_MENU_NET_SEND() bpw_push()
+#define PLAN_MENU_NET_SEND() page_keys_push()
 #endif
 enum { UI_INFO = 0, UI_WARN, UI_ERR };   /* ui.inc.c's levels */
 static char g_note[48]; static unsigned g_notes;
@@ -92,8 +107,8 @@ static void reset(unsigned n)
     g_pm_sel = 0; g_pm_dirty = 0; g_pm_dirty_ms = 0;
     g_hop_mode = 0; g_hop_ctr = 1234u; g_fh_last_ctr = 7u; g_pend.pending = 0; g_rid_busy = 0; g_ms.term = 3u; g_bp_term = 3u; g_bp_seq = 10u;
     g_bps_savefail = 0; g_saves = 0; g_save_ok = 1; g_now = 1000u; g_busy = g_refused = 0;
-    g_master = 1; g_pushes = 0; g_net_req = 0; g_req_seq = 0; g_seed = 1; g_notes = 0; g_note[0] = 0; g_chan_khz = 0u; g_cur_khz = 145500u;
-    g_menu_set_n = 0;
+    g_master = 1; g_pushes = 0; g_net_req = 0; g_req_seq = 0; g_seed = 0; g_notes = 0; g_note[0] = 0; g_chan_khz = 0u; g_cur_khz = 145500u;
+    g_menu_set_n = 0; memset(&g_bp_draft, 0, sizeof g_bp_draft); g_bp_drafts_sent = 0u; g_bpc_slot = 3;
 }
 static int noted(const char *s) { return g_notes && !strcmp(g_note, s); }
 
@@ -184,7 +199,9 @@ static void t_step(void)
 static void t_on_delete(void)
 {
     reset(3);
+    const unsigned tk0 = g_bus.takes;
     CK(plan_menu_apply(SET_PLAN_ON, 0u) == 1 && g_bp.r[0].on == 0u && g_bp.n == 3u, "★ In Use off keeps the range, unhopped");
+    CK(g_bus.n == 0 && g_bus.takes > tk0, "★ #179 a live edit took g_bus and let it go (depth %d, takes +%u)", g_bus.n, g_bus.takes - tk0);
     (void)plan_menu_apply(SET_PLAN_SEL, 3u);
     CK(plan_menu_apply(ACT_PLAN_DEL, 0u) == 1 && g_bp.n == 2u && g_bp.r[1].base_kHz == 440000u, "★ Delete removes the range shown");
     CK(g_val[SET_PLAN_SEL] == 2u && g_val[SET_PLAN_BASE] == 440000u, "★ and the rows move to the range now last");
@@ -282,20 +299,106 @@ static void t_edit_term(void)
     CK(g_bp_term == 3u && g_bp_seq == 10u && g_ms.term == 5u, "★ a refused save undoes the term move too: v%u.%u ms %u", g_bp_term, g_bp_seq, g_ms.term);
 }
 
-/* Send to Net: saves an unsaved edit first (the version a peer gets is the version stored); not mid-call */
+/* Send to Net: requests the send and never keys; a master in a net sends its DRAFT and nothing is saved before the airing
+ * (t_draft); a lone master's unsaved edit is saved first, and one that cannot be saved is not sent; not mid-call */
 static void t_push(void)
 {
-    reset(1); (void)plan_menu_apply(SET_PLAN_COUNT, 60u);
+    reset(1); g_seed = 1;
     CK(plan_menu_apply(ACT_PLAN_PUSH, 0u) == 1 && g_net_req == 1u, "★ Send to Net asks the plan service to send (requests %u)", g_net_req);
     CK(g_pushes == 0u, "★ and never keys itself — it runs from settings_drain: no bus, no bracket (%u direct pushes)", g_pushes);
-    CK(g_saves == 1u && g_req_seq == 11u && !g_pm_dirty, "★ after saving the edit first (saves %u, seq at the request %u)", g_saves, g_req_seq);
+    CK(g_saves == 0u && g_req_seq == 10u, "with no edit, nothing is saved first (saves %u, seq at the request %u)", g_saves, g_req_seq);
     CK(noted("PLAN: SENDING"), "and says so");
+    reset(1); (void)plan_menu_apply(SET_PLAN_COUNT, 60u); g_seed = 1;   /* a lone master's edit, then a seed (paired since) */
+    CK(plan_menu_apply(ACT_PLAN_PUSH, 0u) == 1 && g_saves == 1u && g_req_seq == 11u && !g_pm_dirty,
+       "★ a pending live edit is saved before the request (saves %u, seq at the request %u)", g_saves, g_req_seq);
     reset(1); g_busy = 1;
     CK(plan_menu_apply(ACT_PLAN_PUSH, 0u) == 0 && g_net_req == 0u && noted("PLAN: AFTER THE CALL"), "★ not during a call");
     reset(1); (void)plan_menu_apply(SET_PLAN_COUNT, 60u); g_save_ok = 0;
     CK(plan_menu_apply(ACT_PLAN_PUSH, 0u) == 0 && g_net_req == 0u, "★ an edit that cannot be saved is not sent");
     reset(1); g_seed = 0;
     CK(plan_menu_apply(ACT_PLAN_PUSH, 0u) == 0 && g_net_req == 0u && noted("PLAN: NOT PAIRED"), "★ refused, and said, with no seed");
+}
+
+/* #111 — a master in a net edits a DRAFT: the radio keeps hopping the plan its slaves have, nothing is saved, the page
+ * shows the draft and Send to Net reads "Not sent"; Send to Net requests the send without saving; the airing's install
+ * (what bpw_service calls after a successful airing: plan_draft_issue, then plan_draft_install) switches, re-lands and saves
+ * under the version the advert carried. Mutant: PLANE_FAULT_NO_DRAFT (the edit hops at once). */
+static void t_draft(void)
+{
+    reset(2); g_seed = 1;
+    CK(plan_menu_apply(SET_PLAN_COUNT, 60u) == 1, "a net master's edit is accepted");
+    CK(g_bp.r[0].count == 80u, "★ the LIVE plan is unchanged: the radio hops on with its slaves (count %u)", g_bp.r[0].count);
+    CK(plan_shown()->r[0].count == 60u && plan_menu_unsent(), "★ the edit is held as a draft, and Send to Net reads Not sent");
+    CK(g_hop_ctr == 1234u && g_fh_last_ctr == 7u, "★ no re-land: the hopset did not change (ctr %u land %u)", g_hop_ctr, g_fh_last_ctr);
+    uint32_t v = 0u; CK(plan_menu_read(SET_PLAN_COUNT, &v) && v == 60u, "★ the row shows the draft (%u)", v);
+    g_now += 5000u; plan_menu_service();
+    CK(g_saves == 0u && !g_pm_dirty && g_bp_seq == 10u, "★ nothing is saved while it waits (saves %u seq %u)", g_saves, g_bp_seq);
+    CK(plan_menu_apply(ACT_PLAN_ADD, 0u) == 1 && plan_shown()->n == 3u && g_bp.n == 2u && g_pm_sel == 2u,
+       "★ an add grows the draft, not the live plan (draft %u live %u sel %u)", plan_shown()->n, g_bp.n, g_pm_sel);
+    CK(plan_menu_count() == 3u, "the Range row counts the draft's ranges (%u)", plan_menu_count());
+    CK(plan_menu_apply(ACT_PLAN_PUSH, 0u) == 1 && g_net_req == 1u && g_saves == 0u && g_bp_seq == 10u,
+       "★ Send to Net requests the send and saves NOTHING before the airing (req %u saves %u seq %u)", g_net_req, g_saves, g_bp_seq);
+
+    /* bpw_service: the version is asked before the air, the install comes after it */
+    uint16_t t = 0u, sq = 0u, ms = 0u;
+    g_pend.pending = 1;
+    CK(plan_draft_issue(&t, &sq, &ms) == PLAN_SAVE_PENDING, "★ not while a pairing awaits its answer (the send stays due)");
+    g_pend.pending = 0;
+    CK(plan_draft_issue(&t, &sq, &ms) == PLAN_SAVE_OK && t == 3u && sq == 11u, "★ the draft is issued as v%u.%u (want 3.11)", t, sq);
+    CK(g_bp_seq == 10u && plan_menu_unsent(), "asking the version changes nothing");
+    const unsigned tk0 = g_bus.takes;
+    CK(plan_draft_install(t, sq, ms) == PLAN_SAVE_OK, "the install after the airing succeeds");
+    CK(g_bus.n == 0 && g_bus.takes > tk0, "★ #179 the install took g_bus and let it go (depth %d, takes +%u)", g_bus.n, g_bus.takes - tk0);
+    CK(g_bp.r[0].count == 60u && g_bp.n == 3u && g_bp_term == 3u && g_bp_seq == 11u,
+       "★ the master switches to the draft under the sent version (count %u n %u v%u.%u)", g_bp.r[0].count, g_bp.n, g_bp_term, g_bp_seq);
+    CK(g_saves == 1u && g_stored.r[0].count == 60u && g_stored.n == 3u, "★ and stores it (saves %u)", g_saves);
+    CK(g_hop_ctr == 0u && g_fh_last_ctr == 0xFFFFFFFFu, "★ and re-lands on the new set (ctr %u land %x)", g_hop_ctr, g_fh_last_ctr);
+    CK(!plan_menu_unsent() && plan_shown() == &g_bp && g_bp_drafts_sent == 1u, "★ the draft is gone: Send to Net is plain again");
+    CK(plan_draft_install(t, sq, ms) == PLAN_SAVE_INVALID && g_saves == 1u, "★ a second install has nothing to install");
+
+    reset(1); g_seed = 1; (void)plan_menu_apply(SET_PLAN_COUNT, 60u); g_save_ok = 0;
+    CK(plan_draft_issue(&t, &sq, &ms) == PLAN_SAVE_OK && plan_draft_install(t, sq, ms) == PLAN_SAVE_FAIL,
+       "a save that fails after the airing is reported");
+    CK(g_bp.r[0].count == 60u && g_bp_seq == 11u,
+       "★ ...but never rolled back: the slaves have it, so the master hops it too (count %u seq %u)", g_bp.r[0].count, g_bp_seq);
+
+    reset(1);   /* a lone master (no seed): no net to send to, so the edit lands live as before */
+    CK(plan_menu_apply(SET_PLAN_COUNT, 60u) == 1 && g_bp.r[0].count == 60u && !plan_menu_unsent() && g_pm_dirty,
+       "★ a lone master's edit lands live and is saved on settling");
+    reset(1); g_seed = 1; g_master = 0;
+    CK(plan_menu_apply(SET_PLAN_COUNT, 60u) == 0 && g_bp_draft.on == 0u, "★ a slave holds no draft either");
+}
+
+/* a draft whose plan was replaced under it — an adopted plan, mastership lost, another channel — is dropped, said, and the
+ * page shows the plan in use again. Mutants: PLANE_FAULT_DRAFT_OUTLIVES_PLAN, PLANM_FAULT_STALE_SILENT. */
+static void t_draft_stale(void)
+{
+    reset(2); g_seed = 1; (void)plan_menu_apply(SET_PLAN_COUNT, 60u);
+    g_bp_seq = 12u;                                                     /* a newer plan arrived and was adopted */
+    CK(!plan_menu_unsent() && plan_shown() == &g_bp, "★ a draft of a replaced plan is no longer held");
+    uint16_t t, sq, ms;
+    CK(plan_draft_issue(&t, &sq, &ms) == PLAN_SAVE_INVALID, "★ and cannot be sent");
+    g_notes = 0; plan_menu_service();
+    CK(noted("PLAN NOT SENT: DROPPED") && g_bp_draft.on == 0u, "★ the page drops it and says so (%s)", g_note);
+    CK(g_val[SET_PLAN_COUNT] == 80u, "★ the rows show the plan in use again (%u)", g_val[SET_PLAN_COUNT]);
+    g_notes = 0; plan_menu_service();
+    CK(g_notes == 0u, "said once");
+
+    reset(2); g_seed = 1; (void)plan_menu_apply(SET_PLAN_COUNT, 60u); g_master = 0;   /* stepped down */
+    CK(!plan_menu_unsent(), "★ a radio that is no longer master holds no draft");
+    reset(2); g_seed = 1; (void)plan_menu_apply(SET_PLAN_COUNT, 60u); g_bpc_slot = 5;   /* another channel's plan is live */
+    CK(!plan_menu_unsent(), "★ a draft is of ITS channel's plan only");
+}
+
+/* the channel is left with a draft unsent: it goes with the channel, said; nothing is saved into the plan being left.
+ * Mutant: PLANM_FAULT_LEAVE_KEEPS_DRAFT. */
+static void t_draft_leave(void)
+{
+    reset(2); g_seed = 1; (void)plan_menu_apply(SET_PLAN_COUNT, 60u);
+    plan_menu_leave();
+    CK(noted("PLAN NOT SENT: DROPPED") && g_bp_draft.on == 0u, "★ leaving the channel drops the unsent draft, and says so (%s)", g_note);
+    CK(g_saves == 0u && g_bp.r[0].count == 80u && g_bp_seq == 10u, "★ nothing is saved into the plan being left (saves %u)", g_saves);
+    CK(!plan_menu_unsent(), "★ and it does not come back with the channel");
 }
 
 /* the page never writes the menu through menu_set: that queues an apply which would come back to the page, for ever */
@@ -322,10 +425,31 @@ static void t_tree(void)
     CK(n == 9u, "nine rows that edit — ★ #43 S1b Band Change is the plan's (got %u)", n);
 }
 
+/* `plan local` (the console's, for the bench): the held draft goes live HERE — unsaved, unsent, the version unchanged, the
+ * hopper re-landed; with no draft it does nothing. Mutant PLANE_FAULT_LOCAL_NO_RELAND. */
+static void t_draft_local(void)
+{
+    reset(2); g_seed = 1;
+    CK(plan_draft_local() == 0 && g_bp.r[0].count == 80u, "no draft: `plan local` changes nothing");
+    (void)plan_menu_apply(SET_PLAN_COUNT, 60u);
+    CK(plan_menu_unsent(), "the edit is a draft");
+    const unsigned tk0 = g_bus.takes;
+    CK(plan_draft_local() == 1, "`plan local` takes the draft");
+    CK(g_bus.n == 0 && g_bus.takes > tk0, "★ #179 `plan local` took g_bus and let it go (depth %d, takes +%u)", g_bus.n, g_bus.takes - tk0);
+    CK(g_bp.r[0].count == 60u && !plan_menu_unsent() && plan_shown() == &g_bp, "★ the draft is live on this radio (count %u)", g_bp.r[0].count);
+    CK(g_bp_term == 3u && g_bp_seq == 10u && g_saves == 0u && g_net_req == 0u && g_bp_drafts_sent == 0u,
+       "★ unsaved, unsent, the version unchanged (v%u.%u saves %u req %u)", g_bp_term, g_bp_seq, g_saves, g_net_req);
+    CK(g_hop_ctr == 0u && g_fh_last_ctr == 0xFFFFFFFFu && g_hop_mode == 1, "★ re-landed on the new set (ctr %u land %x)", g_hop_ctr, g_fh_last_ctr);
+    reset(2); g_seed = 1; (void)plan_edit(PLAN_ED_CLEAR, 0u, 0); g_hop_mode = 1;
+    CK(plan_draft_local() == 1 && g_bp.n == 0u && g_hop_mode == 0, "★ a cleared draft goes live as LIST mode (mode %d)", g_hop_mode);
+}
+
 int main(void)
 {
     t_tree(); t_slave(); t_pairing(); t_empty_add(); t_select(); t_refused(); t_step(); t_on_delete(); t_saved(); t_edit_term(); t_push(); t_leave(); t_band();
+    t_draft(); t_draft_stale(); t_draft_leave(); t_draft_local();
     t_no_loop();
+    CK(g_bus.n == 0, "★ #179 every g_bus span closed (depth %d)", g_bus.n);
     if (fails) { printf("planmenuhost: %d FAILED\n", fails); return 1; }
     printf("planmenuhost: all checks passed\n");
     return 0;

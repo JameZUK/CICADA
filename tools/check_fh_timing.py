@@ -66,13 +66,15 @@ WHAT IT CHECKS
       terminator (measured: 19 of 24 echoes late that way; 12 of 12 on time with the fall-through). So the stray branch
       has no `return`, and what an accepted edge does sits in its `else`. (The retune one slot EARLIER, 60-62 ms late in
       the same overs, is the terminator send's blocking wait — check_burst_route rule 6e — not a stray's.)
-  15. The burst-FH RECEIVER parks on the call's TERMINATOR: bfh_rx_freewheel's first test after "live and not keyed" is
-      `if(radio_call_ended()){ g_bfh_term_ended++; bfh_park(); return; }` (counted) — before the free-wheel hops the
-      finished call's schedule for BFH_FREEWHEEL_MS, the window a quick re-key's header airs in on the rendezvous (burst
-      re-key 0/24 without it). It also parks on the SCT's CARRIER LOST while live (`if(g_bfh_cl &&
-      bfh_flag_of(g_bfh_clpark, g_bfh_clpark_ovr)){ ... bfh_park(); return; }` — switchable: the setting + `hop burst
-      clpark`), set at the 0x0d event only while live, cleared by every delivery and by the park — a missed terminator's
-      call end.
+  15. The burst-FH RECEIVER parks on the call's TERMINATOR: bfh_rx_freewheel's first act after "live and not keyed" is
+      the follow decision, `switch(bfh_rx_follow(radio_call_ended(), el))` (the pure function's precedence — the
+      terminator, then the follow's end — is proven by bfhtxclkhost), and `case BFH_FW_TERM:` parks (counted) before any
+      free-wheel hop: hopping the finished call's schedule is the window a quick re-key's header airs in on the
+      rendezvous (burst re-key 0/24 without it). The SCT's CARRIER LOST / LOST SYNC while live parks NOTHING (#70: the
+      call is followed through a fade; Hopping > Carrier Park, which parked on it, was retired 2026-12-14) — so the
+      free-wheel's only parks are the terminator's and the follow's end. The evidence (g_bfh_cl: set at the 0x0d / 0x08
+      event only while live, cleared by every delivery and by the park) decides whether the follow's end prints the
+      kept call's end.
   16. The MID-CALL crossing (fh_xband_midcall's receive branch) writes the LANDING frequency's whole receive map
       (digital_rx_at1846_fork_at(1, khz): its DSP block on the 300 MHz split, its 0x49 squelch) BEFORE rf_tune — whose
       0x30 latch is the receiver's rx_on edge — and nothing after it: the stock receive entry runs the map and only then
@@ -97,7 +99,13 @@ WHAT IT CHECKS
       fh_dwell_waits, before it is consumed) through the local header + first visit, a received onset and its first
       visit — burst and slow FH, encrypted calls — and the home is latched at the key, the onset and that call's first
       delivery. Without it a dwell edge inside a call's onset moves both radios mid-header on their own clocks (no PI,
-      340 ms muted; 5 of 60 burst-FH test calls lost an over, 0 of 60 with it).
+      340 ms muted; 5 of 60 burst-FH test calls lost an over, 0 of 60 with it). #200: an onset that is the kept call
+      coming back after its follow expired (bfh_rx_kept_back -> bfh_rx_kept_visit) is a LATER visit, whose channel moves
+      with the schedule: its home never governs (g_bfh_home_rx = 2) and, once it delivers, it holds no deferred edge
+      (fh_call_up); the kept clock is dropped on a heard terminator and on our key. Held like a new call, it kept the
+      receiver on the old channel while the sender moved at the edge (s_p200a: 3/3 lost to the next visit). Its ONSET
+      still waits, as any onset: until a header / PI or a voice delivery says which call it is, it may be a new over keyed
+      just before the edge (s_f200a, an onset that did not wait: 2 new overs' headers of 3 lost).
   20. A BURST-FH CALL RE-LATCHES ITS RECEIVER BEFORE EVERY BURST THAT DOES NOT HOP (measured: the first voice frame of a
       burst is lost 5.9 % of the time fresh from a latch and 66 % on the 1st-6th burst after the receiver stopped
       retuning; re-latching the same frequency took sustained overs 9.3 -> 4.1 % and 11.5 -> 6.0 %, Burst 6 47-53 -> 1-5
@@ -591,28 +599,34 @@ def check(src):
                        "unsigned lag wraps to ~4295 s (`hop burst` lag max, lag_n)")
         # rule 15: the receiver parks on the terminator, before any free-wheel hop
         fw = _body("bfh_rx_freewheel")
-        pk = fw.find("if(radio_call_ended()){ g_bfh_term_ended++; bfh_park(); return; }")
+        pk = fw.find("case BFH_FW_TERM:   g_bfh_term_ended++; bfh_park(); return;")
+        if "switch(bfh_rx_follow(radio_call_ended(), el)){" not in fw:
+            pk = -1     # the decision's inputs: the terminator and the time since the last delivery
         # EVERY ANCHOR MUST EXIST, then the order is tested: `pk < fw.find(guard)` would read a deleted guard's -1 as a
         # position before everything and PASS (a find() of -1 compared as a place — the gate fails open).
         gd, rt = fw.find("if(!g_bfh_live || g_tx_active) return;"), fw.find("bfh_retune(k, 'F'")
         if min(pk, gd, rt) < 0 or not (gd < pk < rt):
             bad.append("bfh_rx_freewheel does not park on the call's terminator before free-wheeling — the receiver hops the "
                        "finished call for 1 s and misses a quick re-key's header on the rendezvous (burst re-key 0/24)")
-        # ...and on the SCT's CARRIER LOST while live (the sender un-keyed): set at the 0x0d event only while live,
-        # cleared by every delivery and by the park, and tested before the free-wheel's timeout and its hops
-        cl = fw.find("if(g_bfh_cl && bfh_flag_of(g_bfh_clpark, g_bfh_clpark_ovr)){ if(g_bfh_cl == 2u) g_bfh_ls_ended++; "
-                     "else g_bfh_cl_ended++; bfh_park(); return; }")
-        if cl < 0 or cl < pk or cl > fw.find("bfh_retune(k, 'F'") or cl > fw.find("if(el > BFH_FREEWHEEL_MS)") \
-                or "if(g_bfh_live){ g_bfh_rehunts++; g_bfh_cl = 1u; }" not in _md \
+        # ...and NOTHING else parks: a loss is followed (#70). Every bfh_park() in the free-wheel is the terminator's or
+        # the follow's end; a third is a park on the loss come back (a 300 ms fade cost 168 sub-frames, s_f70a).
+        ex = fw.find("case BFH_FW_EXPIRED:")
+        if fw.count("bfh_park()") != 2 or ex < 0 or not (pk < ex < fw.find("bfh_retune(k, 'F'")):
+            bad.append("bfh_rx_freewheel parks somewhere other than the terminator and the follow's end — a park on the SCT's "
+                       "carrier lost / lost sync is back, and a 300 ms fade costs the call until the next rendezvous visit "
+                       "(168 sub-frames, s_f70a; 6 with the follow)")
+        # the loss evidence: set at the 0x0d / 0x08 event only while live, cleared by every delivery and by the park — a
+        # stale one would print a kept call's end for a call that never lost anything
+        if "if(g_bfh_live){ g_bfh_rehunts++; g_bfh_cl = 1u; }" not in _md \
                 or "g_bfh_fw_done = 0; g_bfh_cl = 0u;" not in _body("bfh_rx_on_delivery") \
                 or "g_bfh_cl = 0u;" not in _body("bfh_park"):
-            bad.append("the burst-FH free-wheel no longer parks on the SCT's carrier lost (0x0d while live, cleared by a "
-                       "delivery and the park) — a missed terminator costs a quick re-key its start again (1 s on the finished call)")
-        # ...and on LOST SYNC while live (g_bfh_cl = 2, never over a carrier lost): the re-key case a carrier lost
-        # misses
+            bad.append("the burst-FH loss evidence (g_bfh_cl) is no longer set at a live 0x0d and cleared by a delivery and "
+                       "the park — the follow's end prints a kept call's end that never happened, or misses one")
+        # ...and on LOST SYNC while live (g_bfh_cl = 2, never over a carrier lost): a call that faded into lost sync
+        # alone is still a kept call whose end the follow's expiry must print
         if "if(ev == 0x08u && g_bfh_live && !g_bfh_cl) g_bfh_cl = 2u;" not in _md:
-            bad.append("the burst-FH free-wheel no longer parks on LOST SYNC while live (0x08 -> g_bfh_cl = 2) — a call that "
-                       "ends in lost sync costs a quick re-key its start (1 s on the finished call: B2 re-key d2c 8/10)")
+            bad.append("the burst-FH loss evidence ignores LOST SYNC while live (0x08 -> g_bfh_cl = 2) — a call kept through "
+                       "a lost sync alone ends with no call-end line")
         if "g_bfh_tx_anch = 0; g_bfh_tx_wheel = 0;" not in _body("bfh_tx_reset"):
             bad.append("bfh_tx_reset leaves the last over's clock anchor: the next over's first edges are judged against it")
         for nm, want in (("BFH_TX_CADENCE_TOL_MS", "8"), ("BFH_TX_WHEEL_LATE_MS", "24"), ("BFH_SLOT_MS", "60"), ("BFH_TX_HOP_US", "12000")):
@@ -655,7 +669,7 @@ def check(src):
         # a received call delivering); with no call up and nothing holding it, it is released (counted) and taken — all
         # between the edge test and the wait, in this order
         _o = [ht19.find(x) for x in ("const int _fw = fh_dwell_waits(",
-                                     "const int _up = g_tx_active || radio_rx_call_active();",
+                                     "const int _up = fh_call_up(g_tx_active, radio_rx_call_active(), g_bfh_home_rx == 2u && g_bfh_kept.on);",
                                      "if(g_enc_on && g_fh_edge_deferred == ctr && !fh_edge_waits(1, _up, _fw)){",
                                      "g_fh_edge_deferred = 0xFFFFFFFFu; g_fh_edge_early++;",
                                      "if(g_enc_on && fh_edge_waits(g_fh_edge_deferred == ctr, _up, _fw)){")]
@@ -668,12 +682,50 @@ def check(src):
         _stamp = "if(g_bfh_home_rx && !g_bfh_home_dlv_ms && radio_rx_call_active()) g_bfh_home_dlv_ms = k_ticks ? k_ticks : 1u;"
         _s_at, _live_at = ht19.find(_stamp), ht19.find("if(g_bfh_live) return;")
         if "g_bfh_home = g_cur_khz; g_bfh_home_rx = 0;" not in _b19("bfh_tx_reset") \
-                or not re.search(r"g_dmr_rxtrans = 1; g_rx_promo1\+\+;\s*if\(hop_N\(\) && g_enc_on && !g_tx_active\)\{ g_bfh_home = g_cur_khz; "
-                                 r"g_bfh_home_rx = 1; g_bfh_home_dlv_ms = 0; \}", _pp.live_code(_md)) \
+                or not re.search(r"g_dmr_rxtrans = 1; g_rx_promo1\+\+;\s*if\(hop_N\(\) && g_enc_on && !g_tx_active && !g_bfh_live\)\{ const int back = bfh_rx_kept_back\(\);\s*"
+                                 r"g_bfh_home = g_cur_khz; g_bfh_home_rx = back \? 2u : 1u; g_bfh_home_dlv_ms = 0; g_bfh_kept.backs \+= \(uint8_t\)back; \}", _pp.live_code(_md)) \
                 or _s_at < 0 or _live_at < 0 or _s_at > _live_at:
             bad.append("the call's home is not latched where it must be: our key (bfh_tx_reset), a received onset (the RX "
                        "FSM's state-1 promotion, any FH, encrypted) and the first-visit clock when that call goes active (fh_hop_tick, "
                        "ahead of its early returns)")
+        # #200: the kept call's return is asked of the kept clock's prediction, and the clock ends with any call on the channel
+        if "return el <= MP_PA_INTERLOCK_S * 1000u && bfh_rx_kept_visit(g_bfh_kept.iv, g_bfh_kept.sub, el);" not in _b19("bfh_rx_kept_back") \
+                or "g_bfh_kept.on = 0u;" not in _b19("radio_call_end_note") or "g_bfh_kept.on = 0u;" not in _b19("bfh_tx_reset"):
+            bad.append("#200: the onset's kept-call test is not bfh_rx_kept_visit on the kept clock (bfh_rx_kept_back), or the kept "
+                       "clock outlives a heard terminator (radio_call_end_note) / our key (bfh_tx_reset) — a new call's onset "
+                       "would then lose its first-visit hold for up to MP_PA_INTERLOCK_S after a call that faded out")
+        # #200: a presumed return's home never governs; a voice header / PI on our slot makes it a new call's after all
+        _lc = _pp.live_code(next((v for k, v in src.items() if k.endswith("sct.inc.c")), ""))
+        _slot_at, _cs_at = _lc.find("g_lc_call_slot = slot; }"), _lc.find(
+            "if(aesfh_lc_is_call_start(b, n)) bfh_rx_call_start_lc();")
+        if "if(g_bfh_home_rx != 1u || !radio_rx_busy()) return 0u;" not in _b19("bfh_home_now") \
+                or "if(g_bfh_home_rx == 2u){ g_bfh_home_rx = 1u; g_bfh_kept.on = 0u; g_bfh_kept.hdrs++; }" not in _b19("bfh_rx_call_start_lc") \
+                or _slot_at < 0 or _cs_at < 0 or _cs_at < _slot_at:
+            bad.append("#200: a presumed return's recorded home governs (bfh_home_now must take only g_bfh_home_rx == 1), or a "
+                       "voice header / PI on our slot (lc77_note, after the slot filter, through aesfh_lc_is_call_start — never "
+                       "the voice-header predicate, which also takes the returning call's own embedded LC 0x11) no longer "
+                       "makes it, and only it, a new call's "
+                       "(bfh_rx_call_start_lc: 2 -> 1, the kept clock dropped) — a new call taken for a return would lose its "
+                       "first-visit hold when a dwell edge falls in it")
+        # #203: a key in a dwell's last FH_KEY_EDGE_GUARD_MS waits for the edge (bfh_rv.h), on encrypted FH overs not parked
+        # for pairing, BEFORE the key mark and the over's channel derivation — so the over keys on the next dwell's channel
+        ov19 = _b19("dmr_over")
+        _w = [ov19.find(x) for x in ("if(c->enc && hop_N() && !pair_hop_parked()){",
+                                     "const uint32_t kw = fh_key_edge_wait_ms(ks * 1000u + kms, (kdw.t0 + kdw.len) * 1000u);",
+                                     "if(kw){ ctl_add('W', (uint8_t)kw); rf_msdelay(kw + 2u); }",
+                                     "fh_hop_tick(1);",
+                                     "ctl_add('K', 0);",
+                                     "const uint32_t nk = net_active_khz(c->khz);")]
+        if min(_w) < 0 or _w != sorted(_w):
+            bad.append("#203: dmr_over keys at once in a dwell's last FH_KEY_EDGE_GUARD_MS, or waits after deriving its channel, "
+                       "or does not land the dwell its key falls in before it keys (fh_key_edge_wait_ms + rf_msdelay, then "
+                       "fh_hop_tick(1), gated on an encrypted FH over not parked, ahead of ctl_add('K') and net_active_khz) — a "
+                       "key 36 ms before the edge aired its whole first visit on the channel the receiver had just left "
+                       "(s_f202c), and a key across a VHF/UHF edge keyed the old band (net_active_khz is taken only within the "
+                       "tuned band): 6 of 6 unheard in s_f203a")
+        if "ctl_add('H', at_key ? 4u : hk);" not in _b19("fh_hop_tick"):
+            bad.append("#203: fh_hop_tick does not mark a landing made by the key as H4 — the bench reads the press from it "
+                       "(vbert press_after_hop) and would take the key's own landing for the service's idle hop")
     if not re.search(r"if\(g_pttp_khz\)\{ const uint32_t from = g_cur_khz; rf_tune\(g_pttp_khz\); dmr_rx_band_landed\(from\);",
                      _pp.live_code(src.get("main.c", ""))):
         bad.append("`ptt arm`'s frequency override retunes without the destination band's receive map (dmr_rx_band_landed)")
@@ -754,6 +806,13 @@ def selftest():
     src = sources()
     from gateproof import code_mutant
 
+    def _movek(t):
+        """(t, t with dmr_over's #203 key-edge wait moved after its key mark): the block runs from its comment to the mark."""
+        k = "    ctl_add('K', 0);                          /* timeline */\n"
+        a = t.find("    /* #203: a key in a dwell's last FH_KEY_EDGE_GUARD_MS")
+        b = t.find(k, a)
+        assert a >= 0 and b > a, "SELFTEST BROKEN: dmr_over's #203 wait or its key mark not found"
+        return t, t[:a] + k + t[a:b] + t[b + len(k):]
     def _cm(f, rx, repl, **kw):
         """(whole text of f, its code-anchored mutant): fits every (frm, to) loop below, comments never anchor."""
         return src[f], code_mutant(src[f], rx, repl, **kw)
@@ -1010,25 +1069,73 @@ def selftest():
                               ("the dwell edge never waits",
                                "    const int _fw = fh_dwell_waits(g_tx_active, g_rl_sent, radio_rx_busy(), radio_rx_call_active(), !g_tx_active && bfh_home_now() != 0u);",
                                "    const int _fw = 0;"),
+                              ("#200 a presumed return's onset does not wait (s_f200a: a new over's header lost to the edge)",
+                               "radio_rx_call_active(), !g_tx_active && bfh_home_now() != 0u);",
+                               "radio_rx_call_active(), !g_tx_active && bfh_home_now() != 0u) && !(g_bfh_home_rx == 2u && g_bfh_kept.on);"),
+                              ("#200 the kept call's return holds a deferred edge (the receiver held through its sender's edge)",
+                               "radio_rx_call_active(), g_bfh_home_rx == 2u && g_bfh_kept.on);",
+                               "radio_rx_call_active(), 0);"),
+                              ("#200 a stale return (the kept clock dropped) holds no deferred edge for the next call",
+                               "radio_rx_call_active(), g_bfh_home_rx == 2u && g_bfh_kept.on);",
+                               "radio_rx_call_active(), g_bfh_home_rx == 2u);"),
+                              ("#200 a presumed return's home governs (the receiver held through its sender's edge)",
+                               "    if(g_bfh_home_rx != 1u || !radio_rx_busy()) return 0u;",
+                               "    if(!g_bfh_home_rx || !radio_rx_busy()) return 0u;"),
+                              ("#200 a header no longer makes a presumed return a new call",
+                               "    if(g_bfh_home_rx == 2u){ g_bfh_home_rx = 1u; g_bfh_kept.on = 0u; g_bfh_kept.hdrs++; }",
+                               "    (void)0;"),
+                              ("#200 the header's say leaves the kept clock on",
+                               "    if(g_bfh_home_rx == 2u){ g_bfh_home_rx = 1u; g_bfh_kept.on = 0u; g_bfh_kept.hdrs++; }",
+                               "    if(g_bfh_home_rx == 2u){ g_bfh_home_rx = 1u; g_bfh_kept.hdrs++; }"),
+                              ("#200 lc77_note never asks (the call-start note removed)",
+                               "        if(aesfh_lc_is_call_start(b, n)) bfh_rx_call_start_lc();   /* #200: a call's start on our slot, never its embedded LC */\n",
+                               ""),
+                              ("#200 the returning call's own embedded LC 0x11 makes it a new call (the voice-header predicate)",
+                               "        if(aesfh_lc_is_call_start(b, n)) bfh_rx_call_start_lc();",
+                               "        if(aesfh_lc_is_voice_header(b, n) || (b[1] & 0x4Fu) == 0x00u) bfh_rx_call_start_lc();"),
+                              ("#200 the kept clock outlives a heard terminator",
+                               "    g_bfh_kept.on = 0u;                  /* #200: a call ended on this channel: the kept one is not coming back */\n",
+                               ""),
+                              ("#200 the kept clock outlives our key",
+                               "                                g_bfh_kept.on = 0u;   /* #200: we keyed: no received call is still coming back */\n",
+                               ""),
+                              ("#200 the kept-call test ignores where the kept call is now",
+                               "    return el <= MP_PA_INTERLOCK_S * 1000u && bfh_rx_kept_visit(g_bfh_kept.iv, g_bfh_kept.sub, el);",
+                               "    return el <= MP_PA_INTERLOCK_S * 1000u;"),
                               ("the deferral waits out the instant whatever became of its call (the shipped behaviour)",
                                "    if(g_enc_on && fh_edge_waits(g_fh_edge_deferred == ctr, _up, _fw)){",
                                "    if(g_enc_on && (g_fh_edge_deferred == ctr || _fw)){"),
                               ("a call is never up (the call-up instant lost: each radio releases when its own hold ends)",
-                               "    const int _up = g_tx_active || radio_rx_call_active();                /* a call in progress: our over, or a received call delivering */",
+                               "    const int _up = fh_call_up(g_tx_active, radio_rx_call_active(), g_bfh_home_rx == 2u && g_bfh_kept.on);   /* our over, or a received call delivering: not the kept call's return (#200) */",
                                "    const int _up = 0;"),
                               ("our own over is not a call up (the sender leaves its deferral mid-over)",
-                               "    const int _up = g_tx_active || radio_rx_call_active();                /* a call in progress: our over, or a received call delivering */",
+                               "    const int _up = fh_call_up(g_tx_active, radio_rx_call_active(), g_bfh_home_rx == 2u && g_bfh_kept.on);   /* our over, or a received call delivering: not the kept call's return (#200) */",
                                "    const int _up = radio_rx_call_active();"),
                               ("the release leaves the edge marked deferred",
                                *_cm("mode_dmr.inc.c", r"(?P<x>g_fh_edge_deferred = 0xFFFFFFFFu; )g_fh_edge_early\+\+;", "")),
                               ("a deferred edge is released when this radio's own hold ends (misaligned), not at edge + D",
                                "        g_fh_edge_deferred = ctr;\n", ""),
+                              ("#203 a key just before the edge keys at once (the wait removed)",
+                               "            if(kw){ ctl_add('W', (uint8_t)kw); rf_msdelay(kw + 2u); }",
+                               "            (void)kw;"),
+                              ("#203 the key-edge wait never runs (its gate always false)",
+                               "    if(c->enc && hop_N() && !pair_hop_parked()){",
+                               "    if(0){"),
+                              ("#203 the key mark taken before the wait (K no longer marks the key: the bench reads the press there)",
+                               *_movek(src["mode_dmr.inc.c"])),
+                              ("#203 the key lands no dwell (a VHF/UHF edge keys the old band: s_f203a, 6 of 6 unheard)",
+                               "        fh_hop_tick(1);\n", ""),
+                              ("#203 the key's landing marked as the service's (the bench takes it for the idle hop)",
+                               "    ctl_add('H', at_key ? 4u : hk);", "    ctl_add('H', hk);"),
                               ("our key latches no home",
                                "                                g_bfh_home = g_cur_khz; g_bfh_home_rx = 0; g_bfh_home_dlv_ms = 0;",
                                "                                g_bfh_home_dlv_ms = 0;"),
                               ("a received onset latches no home",
-                               "if(hop_N() && g_enc_on && !g_tx_active){ g_bfh_home = g_cur_khz; g_bfh_home_rx = 1; g_bfh_home_dlv_ms = 0; }",
-                               "if(0){ }"),
+                               "g_bfh_home = g_cur_khz; g_bfh_home_rx = back ? 2u : 1u; g_bfh_home_dlv_ms = 0; g_bfh_kept.backs += (uint8_t)back; }",
+                               "}"),
+                              ("#70 a kept call re-acquired mid-hop re-latches its home on the hop channel",
+                               "if(hop_N() && g_enc_on && !g_tx_active && !g_bfh_live){ const int back",
+                               "if(hop_N() && g_enc_on && !g_tx_active){ const int back"),
                               ("the first-visit clock never starts (the window never closes: the receiver holds the whole call)",
                                "    if(g_bfh_home_rx && !g_bfh_home_dlv_ms && radio_rx_call_active()) g_bfh_home_dlv_ms = k_ticks ? k_ticks : 1u;\n",
                                "")):
@@ -1142,14 +1249,14 @@ def selftest():
                               ("the free-wheel's live/keyed guard deleted (a find() of -1 passed rule 15)",
                                "    if(!g_bfh_live || g_tx_active) return;\n", "\n"),
                               ("the receiver free-wheels past the terminator again",
-                               "    if(radio_call_ended()){ g_bfh_term_ended++; bfh_park(); return; }", ""),
-                              ("the terminator park comes after the free-wheel's timeout test only",
-                               "    if(radio_call_ended()){ g_bfh_term_ended++; bfh_park(); return; }",
-                               "    if(0 && radio_call_ended()){ g_bfh_term_ended++; bfh_park(); return; }"),
-                              ("the free-wheel rides the carrier lost again (no park)",
-                               "    if(g_bfh_cl && bfh_flag_of(g_bfh_clpark, g_bfh_clpark_ovr)){", "    if(0 && bfh_flag_of(g_bfh_clpark, g_bfh_clpark_ovr)){"),
-                              ("the carrier-lost park ignores its on/off switch",
-                               "    if(g_bfh_cl && bfh_flag_of(g_bfh_clpark, g_bfh_clpark_ovr)){", "    if(g_bfh_cl){"),
+                               "    case BFH_FW_TERM:   g_bfh_term_ended++; bfh_park(); return;\n", ""),
+                              ("the terminator never reaches the follow decision",
+                               "switch(bfh_rx_follow(radio_call_ended(), el)){", "switch(bfh_rx_follow(0, el)){"),
+                              ("#70 a loss parks at once again (Carrier Park, retired)",
+                               "    switch(bfh_rx_follow(radio_call_ended(), el)){",
+                               "    if(g_bfh_cl){ bfh_park(); return; }\n    switch(bfh_rx_follow(radio_call_ended(), el)){"),
+                              ("#70 the follow's end no longer parks",
+                               "        g_bfh_fw_expired++; bfh_park();", "        g_bfh_fw_expired++;"),
                               ("a delivery does not clear the carrier-lost evidence (a stale one parks a live call)",
                                "g_bfh_fw_done = 0; g_bfh_cl = 0u;", "g_bfh_fw_done = 0;"),
                               ("lost sync no longer parks (ridden for 1 s again)",

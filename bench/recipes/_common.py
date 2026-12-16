@@ -190,6 +190,28 @@ def tx_ranges_khz(sid):
     return [(int(m.group(1)),) * 2] if m else None
 
 
+# #111: on a paired plan master a console plan edit is a DRAFT — the radio hops on with the net's plan until `plan push`
+# airs it. A bench test plan is set by hand on every radio and never sent, so after its edits each radio is told
+# `plan local` (the held draft goes live there, unsaved, unsent; a radio holding no draft says so and changes nothing).
+PLAN_EDIT_CMD = re.compile(r"^\s*(?:plan\s+(?:add|clear|del|on|off)|hop\s+band\s+(?:live|overs))\b")
+PLAN_DRAFT_HELD = re.compile(r"DRAFT NOT SENT: draft-n=(\d+)")
+
+
+def plan_local(ctx, sid, cmds):
+    """The ONE way a recipe makes a hand-set test plan live on a radio that may be the net's master (#111). `cmds` are
+    the console commands the recipe just ran there; if any edits the plan, `plan local` follows. Returns False when a
+    draft is still held afterwards — the radio would hop a different plan from its peer, so the run is VOID."""
+    if not any(PLAN_EDIT_CMD.match(c or "") for c in cmds):
+        return True
+    r = " ".join((B.mon(sid, "plan local", read_secs=10) or "").split())
+    ctx.log("  %s plan local -> %s" % (sid, r[:90] or "(no reply)"))
+    if PLAN_DRAFT_HELD.search(r) or not r:
+        ctx.log("  ⛔ VOID: %s still holds its edit as an unsent draft (or did not answer) — it would hop a different"
+                " plan from its peer (#111)" % sid)
+        return False
+    return True
+
+
 def link_check(ctx, sid=None):
     """Call AFTER a recipe changes what a radio transmits on (hop on / plan load / hop clear / rf freq) while a
     `txapc=link` cap is in force: the cap was looked up for the frequencies the radio held THEN. -> True when no link cap is
@@ -365,6 +387,25 @@ def tape_dump_paged(sid, total, page=512):
         if not re.search(r"^\s*\d+\s+\d+\s+[OI]\s+[0-9a-f]{2}", pg, re.M):
             break
     return "\n".join(out), len(out)
+
+
+# `sct tape rxbad`'s own answer (sct.inc.c), at a line start: not the echoed command, not another trigger's ARMED-ON-…
+RX_TAPE_ARMED = re.compile(r"(?m)^\s*tape ARMED-ON-BAD-RECEIVE \(")
+
+
+def rx_tape_armed(text):
+    """Pure (checked by pairota's selftest): did `sct tape rxbad` arm? True only for the firmware's ARMED-ON-BAD-RECEIVE line."""
+    return bool(RX_TAPE_ARMED.search(text or ""))
+
+
+def arm_rx_tape(ctx, sid, label):
+    """Arm `sct tape rxbad` on radio `sid` (frozen just after its first over with bursts but no header, or a damaged
+    pairing frame) and log whether it took. ONE implementation for joinota and pairota tape=1 (#145, #165); save it
+    with save_rx_tape whatever the run's outcome. Returns True when armed."""
+    t = B.mon(sid, "sct tape rxbad", read_secs=6) or ""
+    ok = rx_tape_armed(t)
+    ctx.log("  %s `sct tape rxbad`: %s" % (label, "ARMED" if ok else "⛔ not armed: " + " ".join(t.split())[:80]))
+    return ok
 
 
 def save_rx_tape(ctx, name, label="", sid=None):
@@ -689,9 +730,10 @@ def hop_clear_verify(run, want=440000):
 
 
 # THE ONE PARSE of a `dmr2 stat` call-timeline token (sct.inc.c ctl_print): kind (letter, lowercase too: e = an SCT event
-# outside a call), value (hex, LC type / event code / arm site / hop kind), +ms since the previous event. rearmrx
-# (mid-call arms) and vbert (tl_onsets) both read through it.
-TL_TOK = re.compile(r"\b([A-Za-z])([0-9a-f]{0,2})\+(\d+)")
+# outside a call), value (LC type / event code in hex; arm site, hop kind, events discarded and the key's wait for the
+# dwell edge, W, in decimal — W up to 150, so three digits), +ms since the previous event. rearmrx (mid-call arms) and
+# vbert (tl_onsets) both read through it.
+TL_TOK = re.compile(r"\b([A-Za-z])([0-9a-f]{0,3})\+(\d+)")
 
 CALL_PREKEY_S = 5.0   # clean_call: the receiver arms this long before the sender keys (enter()/arm before the carrier)
 CALL_TAIL_S = 1.0     # ...and listens at least this long past the over's nominal end (the un-key, the call end)

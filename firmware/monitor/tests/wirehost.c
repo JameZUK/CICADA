@@ -146,6 +146,10 @@ static void     radio_rx_sync_note(void) { g_wh_sync_n++; }
  * hooks: a header driven into lc77_note must reach it, or the payment is unwired. */
 static unsigned g_wh_owed_n;
 static void     radio_rx_owed_arm_lc(void) { g_wh_owed_n++; }
+/* mode_dmr.inc.c's call-start hook for burst FH (#200: a voice header / PI on our slot makes a presumed return a new
+ * call). Counting, as the owed-arm hook. */
+static unsigned g_wh_cstart_n;
+static void     bfh_rx_call_start_lc(void) { g_wh_cstart_n++; }
 /* the one NEW_EVENT route (voice.inc.c, not in this harness). Counted; schedhost.c asserts the route itself. */
 static unsigned g_wh_ev_n;
 static void cd_new_event(uint8_t code){ (void)code; g_wh_ev_n++; }

@@ -49,6 +49,12 @@ watchdog. That recovery mode is the way back if the threaded firmware ever misbe
 - **Counters are since boot.** To measure something, read the counters before and after and report the difference.
 - **`knobs`** lists every piece of operator state changed since boot. Run it before an experiment, so a forgotten
   setting from an earlier test does not change the result.
+- **Input sent during an over waits for the prompt.** An over started from the prompt (the PTT button, `ptt sim`,
+  an echo answer) reads nothing from the console except a stop key (ESC, `q`, `Q`, Ctrl-C or Ctrl-D), which ends it.
+  Everything else is kept and runs when the over ends. A `q` anywhere in what is waiting counts as a stop key, so do
+  not send a command containing one while such an over runs. Inside a running command, that command's own loop reads
+  the console as before. `usb` counts the overs that found input waiting (`console-held`) and any byte read outside
+  the prompt and its command (`console-stray`, which stays 0).
 - **`proto on`** switches to framed replies for machine clients.
 - A bad memory access is caught and reported (`<recovered from fault>`) instead of hanging the radio.
 

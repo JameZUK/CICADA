@@ -99,6 +99,15 @@ CASES = [
   "bandplan_store.inc.c", 'puts_("  ranges="); putdec(g_bp.n);'),
  # the ARQ ramp phase reads the sender's/receiver's ARQ counters and the data-key history (one code/APC/type token per
  # over); a stale history pattern made every ARQ arm read "a radio did not answer" while both radios answered
+ # #111: the plan phase proves a paired master's edit is held as a DRAFT until `plan push`, and counts it sent after
+ ("ctlqual.py", "PLAN_DRAFT", "  DRAFT NOT SENT: draft-n=1 draft-N=6 band=live — this radio hops the plan above until\n",
+  ("1", "6"),
+  "bandplan_store.inc.c", 'puts_("  DRAFT NOT SENT: draft-n="); putdec(d->n); puts_(" draft-N="); putdec(on);'),
+ ("_common.py", "PLAN_DRAFT_HELD", "  DRAFT NOT SENT: draft-n=2 draft-N=2 band=live — this radio hops the plan above until\n",
+  ("2",),
+  "bandplan_store.inc.c", 'puts_("  DRAFT NOT SENT: draft-n="); putdec(d->n);'),
+ ("ctlqual.py", "PLAN_DSENT", "  store: saves=3 loaded=1 rejected=0 savefail=0  store=nand  drafts-sent=2\n", ("2",),
+  "bandplan_store.inc.c", 'puts_("  store=nand  drafts-sent="); putdec(g_bp_drafts_sent);'),
  ("ctlqual.py", "ARQ_RE", "  arq: sent=3 acked=2 resends=1 failed=0 pending=0 left=0 ho-refused=0\n", ("3", "2", "1", "0"),
   "ctl_msg.inc.c",      'puts_("\\n  arq: sent="'),
  ("ctlqual.py", "DKEY_HIST", "  history (code dec/APC dec/type hex, oldest first, of 5 since boot): 1/71/40 2/80/40\n",
@@ -142,10 +151,24 @@ CASES = [
  # numbers sit side by side, so each is asserted from the same sample (the neighbour-capture trap again).
  ("walkie.py", "CALL_END", "  [call ended: PM=82 re-hunt  rx-delivered=341 rx-reinjected=305]\n",
   ("341", "305"), "mode_dmr.inc.c", 'puts_("  [call ended: PM=82 re-hunt  rx-delivered="'),
+ # fhrejoin names the RX's call segments on the burst-FH control's line (segments_note: context, not the verdict), each
+ # with its own decrypt figures; a clear call's segment (no decrypt=) must not match, and the pattern never reaches into
+ # the next line.
+ ("fhrejoin.py", "SEG", "  [call ended: PM=82 re-hunt  rx-delivered=100 rx-reinjected=99 decrypt=300/300 synced=1]\n",
+  ("100", "300", "300", "1"), "mode_dmr.inc.c", 'puts_(" decrypt="); putdec(g_vrx.matched); putc_(\'/\'); putdec(g_vrx.sf_total);'),
+ ("fhrejoin.py", "SEG", "  [call ended: PM=82 re-hunt  rx-delivered=341 rx-reinjected=305]\n  decrypt=5/9 synced=1\n", None,
+  "mode_dmr.inc.c", 'puts_(" synced="); putdec(g_vrx.v3_locked); }'),
+ # #173: fhrejoin judges burst FH's rendezvous on the RX's later-visit bursts, read off the `hop burst` counter line ONLY
+ # (a build before #173 has no field there: None, never another line's number).
+ ("fhrejoin.py", "BFH_RVL", "  since boot: tx-hops=751 rx-hops=752 fw-hops=0 fail=3 rx-lat-max-us=812 rv-later=61\n"
+  "  free-wheel: gaps bridged, bursts lost: 1:0\n", ("61",), "mode_dmr.inc.c", 'puts_(" rv-later="); putdec(g_bfh_rv_later);'),
+ ("fhrejoin.py", "BFH_RVL", "  since boot: tx-hops=751 rx-hops=752 fail=3\n  note: rv-later=5\n", None,
+  "mode_dmr.inc.c", 'puts_("\\n  since boot: tx-hops="); putdec(g_bfh_tx_hops);'),
  ("walkie.py", "CALL_END", "  [call ended: PM=82 re-hunt]\n", None,
   # (the bare `puts_(" rx-reinjected=")` also appears in the listen's epilogue, so a rename of the
-  #  BOUNDARY line alone slipped past it on injection — anchor on the line's own closing bracket.)
-  "mode_dmr.inc.c", 'puts_(" rx-reinjected="); putdec(g_dmr_rxreinj);\n                /*'),   # the call's decrypt verdict follows, then the bracket
+  #  BOUNDARY line alone slipped past it on injection — anchor on what follows it there alone: the call's decrypt
+  #  verdict, in its one printer dmr_rx_call_end_line.)
+  "mode_dmr.inc.c", 'puts_(" rx-reinjected="); putdec(g_dmr_rxreinj);\n    if(g_arm_ctx.enc){ puts_(" decrypt=");'),
  # pin the CLOSING paren, not just the prefix: a row whose fragment is the prefix alone passes while the firmware prints
  # `ms COLD)` and the recipe's `ms\)` matches nothing.
  ("walkie.py", "REARM",    "  (re-arm 38 ms) tail/full so far 4/0\n", ("38",),
@@ -188,7 +211,38 @@ CASES = [
  ("pairota.py",    "PLAN_RE",  "plan v55.3  ch 9 own  MASTER T55  ranges=1  hopset N=2000  VALID\n",
   ("55", "3", "MASTER", "2000"), "bandplan_store.inc.c", 'puts_(g_ms.is_master ? "  MASTER T" : "  slave T");'),
  ("pairota.py",    "RANGE_RE", "  [0] ON  400000..479960 kHz  @40000 Hz  x2000  UHF\n",
-  ("ON", "400000", "479960", "40000", "2000"), "bandplan_store.inc.c", 'puts_(" Hz  x"); putdec(g_bp.r[i].count);'),
+  ("ON", "400000", "479960", "40000", "2000"), "bandplan_store.inc.c", 'puts_(" Hz  x"); putdec(p->r[i].count);'),
+ # a master's unsent DRAFT (#111) prints its ranges after the live plan's, as `draft i:` — RANGE_RE must not read one as a
+ # live range (it is unanchored, so a bracketed `draft[0]` would have matched)
+ ("pairota.py",    "RANGE_RE", "  draft 0: ON  400000..479960 kHz  @40000 Hz  x2000  UHF\n",
+  None, "bandplan_store.inc.c", 'puts_("  draft "); putdec(i); puts_(": ");'),
+ # the pairing's receive log (#145/#165), which `pair` and `ctl rxlog` print (ctl_msg.inc.c rxo_print): its head, one
+ # message with its verdict (joinota's parser, which pairota's rxlog_line reuses), and one over — closed and still open
+ # — whose header / block / key-blob counts pairota sums. The fragments pin the field ORDER the patterns depend on.
+("joinota.py",    "RXLOG_HEAD", "rx log: 5 entries, held (a pairing ended)\n",
+  ("5", "held"), "ctl_msg.inc.c", 'puts_(rxo_on() ? "recording" : "held (a pairing ended)");'),
+("joinota.py",    "RXLOG_MSG", "  -38.40 MSG type=50 len=63 src=9c rows=8 par=1 -> pair hdr+0.32s\n",
+  ("50", "63", "9c", "8", "1", "pair"), "ctl_msg.inc.c",
+  'puts_("MSG type="); puthex(v[0], 2); puts_(" len="); putdec(v[1]); puts_(" src="); puthex(v[2], 2);'),
+("pairota.py",    "RXLOG_OVER", "  -40.12 OVER 15.80s lc=2 slot=3 hdr=1 blk=12 bulk=230 flag=0 drop=0 cc=0 cl=0\n",
+  ("1", "12", "230"), "ctl_msg.inc.c", '{ "lc", "slot", "hdr", "blk", "bulk", "flag", "drop", "cc", "cl" };'),
+("pairota.py",    "RXLOG_OVER", "  -1.20 (open) OVER 0.64s lc=1 slot=1 hdr=1 blk=4 bulk=0 flag=0 drop=0 cc=0 cl=0\n",
+  ("1", "4", "0"), "ctl_msg.inc.c", 'puts_(" (open) ");'),
+("pairota.py",    "RXLOG_OVER", "bulk rx: armed=2 hdr=3 hdrflag=0 hdrbad=0 parked=197 dup=489 crcbad=8\n",
+  None, "ctl_bulk.inc.c", 'puts_(" hdr="); putdec(b->hdr);'),
+# ctlqual plannet's per-send window on the same log (#176): an entry's age, (open), kind and the rest of its line. The age
+# prints as whole.two-digit centiseconds (rxo_put_s) — the window filter reads it as a number, so its shape is pinned.
+("ctlqual.py",    "RXO_ENTRY", "  -7.50 MSG type=12 len=64 src=9c rows=11 par=1 -> ok hdr+0.32s pre\n",
+  ("7", "50", "MSG", "type=12 len=64 src=9c rows=11 par=1 -> ok hdr+0.32s pre"), "ctl_msg.inc.c",
+  "uint32_t c = ms % 1000u / 10u; if (c < 10u) putc_('0');"),
+("ctlqual.py",    "RXO_ENTRY", "  -0.50 (open) OVER 0.06s lc=0 slot=0 hdr=0 blk=0 bulk=0 flag=0 drop=0 cc=1 cl=0\n",
+  ("0", "50", "(open) ", "OVER", "0.06s lc=0 slot=0 hdr=0 blk=0 bulk=0 flag=0 drop=0 cc=1 cl=0"), "ctl_msg.inc.c",
+  'puts_(" (open) ");'),
+("ctlqual.py",    "RXO_ENTRY", "  -12.00 TX 1.34s type=10 bursts=15/15 key=160ms unkey=224ms rearm=40ms\n",
+  ("12", "00", "TX", "1.34s type=10 bursts=15/15 key=160ms unkey=224ms rearm=40ms"), "ctl_msg.inc.c",
+  'puts_("TX "); rxo_put_s('),
+# a line that opens with a kind word but carries no age is not an entry: the window filter needs the age (rf.inc.c's `rf`)
+("ctlqual.py",    "RXO_ENTRY", "  TX keyed with NO CARRIER = 0\n", None, "rf.inc.c", 'puts_("\\n  TX keyed with NO CARRIER = ");'),
  # joinota's readers: the registry (`plan net`), the identity (`cfg show` NET, a granted one and a pair's), the invite's code
  ("joinota.py",    "NET_HEAD", "net: members=3 next=18 kcv=0x0A1B2C3D invite: ready\n",
   ("3", "18", "0A1B2C3D", "ready"), "net_reg.inc.c", 'puts_(" invite: "); puts_(nreg_why_text(nreg_invite_why()));'),
@@ -377,8 +431,8 @@ def selftest():
          fworig.replace('puts_("pb roster ")', 'puts_("pb book ")')),
         # the fragment of a MUST-NOT-MATCH row (the negative-row `continue` trap).
         ("a negative row's firmware fragment renamed", fwp2, fworig2,
-         fworig2.replace('puts_(" rx-reinjected="); putdec(g_dmr_rxreinj);\n                /*',
-                         'puts_(" reinj="); putdec(g_dmr_rxreinj);\n                /*', 1)),
+         fworig2.replace('puts_(" rx-reinjected="); putdec(g_dmr_rxreinj);\n    if(g_arm_ctx.enc){ puts_(" decrypt=");',
+                         'puts_(" reinj="); putdec(g_dmr_rxreinj);\n    if(g_arm_ctx.enc){ puts_(" decrypt=");', 1)),
         # the `dmr2 rx` epilogue: the producer renames the line ~20 recipes scrape ...
         ("walkie re-arm line loses its closing paren (the `ms COLD)` regression)", fwp2, fworig2,
          fworig2.replace('puts_(" ms) tail/full so far ")', 'puts_(" ms COLD) tail/full so far ")', 1)),

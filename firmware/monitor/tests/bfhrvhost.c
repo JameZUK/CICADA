@@ -144,6 +144,23 @@ static int walk_ctl(int edge_ms, int reply_ms, int *land_ms){
     return differ;
 }
 
+/* #203: a key just before the dwell edge (the sender's clock; t = 0 at the edge). The key is asked for at -lead_ms (a
+ * negative lead = after the edge); under the rule it waits fh_key_edge_wait_ms (+2, as dmr_over does) and keys on the
+ * channel the schedule gives then: A before the edge, B from it. Its carrier reaches the receiver lat_ms after the key
+ * (measured -13 .. +76 ms, n=58: each radio read from its own landing, so the clocks' skew is in it), and the receiver takes
+ * its own edge at skew_ms: it stays on A only with carrier evidence on A by then (fh_dwell_waits: an onset waits), else it
+ * moves to B. Returns the ms of the call's start the receiver is not on the sender's channel for: 0 = none, WALK_KEY_LOST =
+ * the whole first visit (the call keyed on A, the receiver gone to B — on hardware, the whole over unheard). */
+#define WALK_KEY_LOST 100000
+static int walk_key(int lead_ms, int lat_ms, int skew_ms, int rule){
+    int key = -lead_ms;
+    if (rule) { const uint32_t w = fh_key_edge_wait_ms((uint32_t)key, 0u); if (w) key += (int)w + 2; }
+    const int on_b = key >= 0, carrier = key + lat_ms;
+    const int stays_a = !on_b && carrier <= skew_ms && fh_dwell_waits(0, 0u, 1, 0, 0);
+    if (!on_b) return stays_a ? 0 : WALK_KEY_LOST;
+    return carrier < skew_ms ? skew_ms - carrier : 0;     /* keyed on B while the receiver was still on A: its start, missed */
+}
+
 int main(void){
     /* (1) the first visit stays on home; later visits and no-home follow the schedule */
     CHECK(bfh_rv_khz(0u, 440000u, 441275u) == 440000u, "burst 0 of the call airs on its home");
@@ -152,6 +169,18 @@ int main(void){
     CHECK(bfh_rv_khz(16u * AESFH_BFH_BURSTS_PER_SF, 440000u, 441275u) == 441275u, "the second visit (superframe 16): the schedule");
     CHECK(bfh_rv_khz(0u, 0u, 441275u) == 441275u, "no home latched: the schedule (the pre-rule behaviour)");
     CHECK(BFH_RV_FIRST_BURSTS == 24u && BFH_RV_FIRST_MS == 1440u, "the first visit = 4 superframes = 24 bursts = 1.44 s");
+    /* (1b) #173: the later visits' bursts — what only a receiver on the shared clock hears */
+    CHECK(!bfh_rv_later(0u) && !bfh_rv_later(BFH_RV_FIRST_BURSTS - 1u), "#173 the first visit (the call's home) is not counted");
+    CHECK(!bfh_rv_later(BFH_RV_FIRST_BURSTS) && !bfh_rv_later(16u * AESFH_BFH_BURSTS_PER_SF - 1u),
+          "#173 bursts between visits are keyed on the call, not counted");
+    CHECK(bfh_rv_later(16u * AESFH_BFH_BURSTS_PER_SF) && bfh_rv_later(20u * AESFH_BFH_BURSTS_PER_SF - 1u),
+          "#173 the second visit (superframes 16-19) is counted, first to last burst");
+    CHECK(!bfh_rv_later(20u * AESFH_BFH_BURSTS_PER_SF) && bfh_rv_later(32u * AESFH_BFH_BURSTS_PER_SF),
+          "#173 after the second visit: not; the third (superframe 32): counted");
+    {   uint32_t n = 0u;
+        for (uint32_t b = 0u; b < 300u; b++) n += (uint32_t)bfh_rv_later(b);   /* an 18 s over: 300 bursts */
+        CHECK(n == 24u + 24u + 12u, "#173 an 18 s over holds 60 later-visit bursts (visits 2 and 3 whole, 12 of visit 4)");
+    }
     /* (2) the receiver's window: open through the onset, closes RV_LEN superframes after the first delivery (and wraps) */
     CHECK(bfh_rv_rx_window(0u, 123456u), "no delivery yet (the onset): the home governs");
     CHECK(bfh_rv_rx_window(1000u, 1000u + BFH_RV_FIRST_MS - 1u), "inside the first visit after the first delivery");
@@ -166,6 +195,26 @@ int main(void){
     CHECK(fh_dwell_waits(0, 0u, 1, 1, 1), "a received call in its first visit (burst FH): wait");
     CHECK(!fh_dwell_waits(0, 0u, 1, 1, 0), "a received call after its first visit: hop");
     CHECK(!fh_dwell_waits(0, 0u, 0, 0, 0), "idle: hop (the schedule)");
+    /* (3d) #200: the kept call picked up again after its follow expired is in a LATER visit, whose channel moves with the
+     *      schedule at the edge (bfh_rv_khz): its sender does not wait. Its home never governs (bfh_home_now: rx_home 0),
+     *      and it does not hold a deferred edge (fh_call_up) — s_p200a, held like a new call: 3/3 lost to the next visit.
+     *      Its ONSET still waits: until a decoded burst says which call it is, it may be a new over keyed just before the
+     *      edge — s_f200a, an onset that did not wait: a new over's header lost 2 times of 3. */
+    CHECK(fh_dwell_waits(0, 0u, 1, 0, 0), "#200 a presumed return's onset (busy, no delivery yet) waits like any onset");
+    CHECK(!fh_dwell_waits(0, 0u, 1, 1, 0), "#200 a presumed return delivering, no home: the edge does not wait now");
+    CHECK(fh_call_up(1, 0, 0) && fh_call_up(1, 1, 1), "#200 our own over is a call up, whatever we heard before it");
+    CHECK(fh_call_up(0, 1, 0), "#200 a received new call delivering is a call up: its deferral holds to the instant");
+    CHECK(!fh_call_up(0, 1, 1), "#200 the kept call's return delivering is NOT a call up: its sender did not defer");
+    CHECK(!fh_call_up(0, 0, 0) && !fh_call_up(0, 0, 1), "#200 nothing delivering, nothing keyed: no call up");
+    /* the two together, as fh_hop_tick asks them: an edge deferred in a presumed return's onset */
+    CHECK(fh_edge_waits(0, fh_call_up(0, 0, 1), fh_dwell_waits(0, 0u, 1, 0, 0)),
+          "#200 an edge inside a presumed return's onset waits (it may be a new over's header)");
+    CHECK(!fh_edge_waits(1, fh_call_up(0, 1, 1), fh_dwell_waits(0, 0u, 1, 1, 0)),
+          "#200 ...and is let go at the return's first delivery, not held to edge + FH_EDGE_DEFER_MS");
+    CHECK(fh_edge_waits(1, fh_call_up(0, 1, 0), fh_dwell_waits(0, 0u, 1, 1, 1)),
+          "#200 ...while a new call's (the header made it one) keeps its first-visit hold");
+    CHECK(fh_edge_waits(1, fh_call_up(0, 1, 0), fh_dwell_waits(0, 0u, 1, 1, 0)),
+          "#200 ...and its deferral, after the first visit, holds to the instant like any call up");
     /* (3a) the free-wheel gap histogram's buckets: 1..6 one each, 7-8, 9-11, 12-16, >16 */
     CHECK(bfh_gap_bucket(1u) == 0u && bfh_gap_bucket(6u) == 5u, "#30 one bucket per lost burst up to 6");
     CHECK(bfh_gap_bucket(7u) == 6u && bfh_gap_bucket(8u) == 6u, "#30 7-8 lost share a bucket");
@@ -220,6 +269,33 @@ int main(void){
     CHECK(worst <= (int)BFH_SLOT_MS, "#26 both radios take the deferred edge at the same instant (within one 10 ms step + a slot)");
     CHECK(sbad == 0, "#26 slow FH under the rule: the receiver never retunes before its first delivery, never off the sender's channel");
     CHECK(sprov > 0, "#26 slow FH under the pre-rule code: a retune inside the onset (the scenario provokes the defect)");
+    /* (6) #203: a key just before the edge waits for it, and keys where the receiver will be */
+    CHECK(fh_key_edge_wait_ms(1000u, 1000u) == 0u, "#203 a key AT the edge: no wait (the schedule already gives the next dwell)");
+    CHECK(fh_key_edge_wait_ms(999u, 1000u) == 1u && fh_key_edge_wait_ms(1000u - FH_KEY_EDGE_GUARD_MS, 1000u) == FH_KEY_EDGE_GUARD_MS,
+          "#203 1 ms before, and the guard's full width before: wait to the edge");
+    CHECK(fh_key_edge_wait_ms(1000u - FH_KEY_EDGE_GUARD_MS - 1u, 1000u) == 0u, "#203 farther than the guard: key now");
+    CHECK(fh_key_edge_wait_ms(1010u, 1000u) == 0u && fh_key_edge_wait_ms(1000u + FH_KEY_EDGE_GUARD_MS, 1000u) == 0u,
+          "#203 a key after the edge never waits (the next edge is a dwell away)");
+    CHECK(fh_key_edge_wait_ms(0xFFFFFFF0u, 0x00000010u) == 0x20u && fh_key_edge_wait_ms(0x00000010u, 0xFFFFFFF0u) == 0u,
+          "#203 the wrapping ms clock: 32 ms before an edge across the wrap waits 32; 32 ms after it, none");
+    {   int rbad = 0, rworst = 0, prov = 0;
+        static const int lat[] = { -13, 0, 30, 76 }, skew[] = { -50, 0, 50 };
+        for (int li = 0; li < 4; li++) for (int si = 0; si < 3; si++) {
+            const int at_edge = walk_key(0, lat[li], skew[si], 1);           /* a key AT the edge: what the rule maps to */
+            for (int lead = -300; lead <= 400; lead++) {
+                const int r = walk_key(lead, lat[li], skew[si], 1);
+                if (r == WALK_KEY_LOST || r > at_edge) rbad++;
+                if (r > rworst) rworst = r;
+                if (walk_key(lead, lat[li], skew[si], 0) == WALK_KEY_LOST) prov++;
+            }
+        }
+        CHECK(rbad == 0, "#203 the rule: no key in -300 .. +400 ms of the edge loses its call, nor more of its start than a key at the edge");
+        CHECK(rworst <= 63, "#203 ...at most the clocks' skew less the shortest latency (50 + 13 ms, a key at the edge today)");
+        CHECK(prov > 0, "#203 without the rule a key just before the edge loses the whole call (the scenario provokes the defect)");
+        CHECK(walk_key(36, 71, 0, 0) == WALK_KEY_LOST && walk_key(36, 71, 0, 1) == 0,
+              "#203 the hardware case (s_f202c: key 36 ms before the edge, the receiver's landing 35 ms after the key): lost, then whole");
+        CHECK(walk_key(2000, 76, 50, 0) == 0 && walk_key(2000, 76, 50, 1) == 0, "#203 a key far from the edge: whole either way (the control)");
+    }
     printf("bfhrvhost: %s\n", fails ? "FAIL" : "PASS");
     return fails ? 1 : 0;
 }

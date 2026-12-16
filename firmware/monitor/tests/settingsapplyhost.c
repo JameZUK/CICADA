@@ -135,7 +135,6 @@ static uint8_t  g_rx_nibguard = 1u, g_rx_nibguard_ovr = 0xFFu;   /* mode_dmr.inc
 static uint8_t  g_ptt_busy = 1u, g_ptt_busy_ovr = 0xFFu;         /* panel.inc.c stubs: Busy Hold + its bench override */
 static uint8_t  g_talk_permit = 1u, g_talk_permit_ovr = 0xFFu;   /* panel.inc.c stubs: Talk Permit + its bench override */
 static uint8_t  g_tx_leadin = 1u, g_tx_leadin_ovr = 0xFFu;       /* rtc_hop.inc.c stubs: TX Lead-in (default Full) + its bench override */
-static uint8_t  g_bfh_clpark = 1u, g_bfh_clpark_ovr = 0xFFu;     /* rtc_hop.inc.c stubs: Carrier Park + its bench override */
 static uint32_t g_fh_last_ctr;                          /* mode_dmr.inc.c stub: the slow-FH dwell latch (0xFFFFFFFF = re-land) */
 static unsigned g_sa_live_calls;                        /* rf_subaudio_live stub: counts the live RCDT applies */
 static void     rf_subaudio_live(void) { g_sa_live_calls++; }

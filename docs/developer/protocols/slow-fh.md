@@ -77,12 +77,26 @@ the channel net and the ranges under the channel key. A channel with no plan of 
   `FH PLAN MISMATCH` and leaves it to the operator.
 - Automatic advertising is off by default, because an advert is a transmission, and with it off a master does not
   answer a peer's older advert either. The master's **Send to Net** (Hopping page), or `plan push` on the console,
-  sends the plan on demand: the advert, then the chunks. A peer takes chunks only for the version an advert announced,
-  so chunks on their own are dropped. Pairing hands the initiator's plan for the channel in use to the joiner.
-- A group send is not acknowledged. A member that missed it gets the plan from the master's next send, or from the
+  sends the plan on demand: the advert, then the chunks. A peer takes chunks only for a plan an advert announced. A
+  Send to Net is not acknowledged and nothing re-sends a lost advert, so its first chunk also carries what the advert
+  announced (digest, master, channel net, term; 16 bytes out of that chunk's 48), and a peer that missed the advert's
+  over runs the advert's own handling from the chunk: on the bench, half the members that missed a first send had lost
+  only the advert and held the chunk whole. An individual push (an answer to an older advert, the pairing handover) is
+  acknowledged and sends the advert first until it is taken, so its chunks carry plan data only, and its chunks on their
+  own are dropped. `plan` counts the chunks that stood in for a missed advert (`named=`). Pairing hands the initiator's
+  plan for the channel in use to the joiner.
+- A group send is not acknowledged, so a Send to Net airs each chunk twice: the second airing carries fresh parity
+  rows of the same message, and a member that lost part of the first completes the chunk from both
+  ([control messages](control-messages.md)). A member that missed both gets the plan from the master's next send, or from the
   master's answer to its own advert when automatic advertising is on. On the console, a member that already holds the
   plan can send it too (`plan push`), so a radio with a poor link to the master can take it from a neighbour.
 - A plan reaches a peer only where the two can hear each other: on a fixed channel, or on a plan both still hop.
+  So a paired master's edit is a **draft** (`plan_edit.inc.c`): the master keeps hopping the plan its net has, Send to
+  Net airs the draft there under the version its save will carry, and only after that airing does the master install,
+  re-land on and save it. Installed first, the master left the net's channels and aired its push where no member was
+  listening. The draft is RAM; a channel change, `plan load` or any change to the plan it was taken from drops it.
+  A radio with no net (no key) edits its live plan at once. On the console, `plan local` makes a held draft live on
+  that radio only, unsaved and unsent, for a bench that sets the same test plan on every radio by hand.
 
 ## Timing
 
@@ -127,6 +141,6 @@ On the bench, two radios into attenuators:
 | Where | Test |
 |---|---|
 | crypto-core | `test_interop` (same channel identical, another channel or colour code independent; a hop index that ignores the channel is injected and must fail), `test_hop_skew` |
-| host | `hopschedhost` (the dwell schedule over a full day, and across the clock's wrap), `bandplanhost`, `bandplanwirehost`, `bpwrxhost` (adverts and chunks through the real receiver, including another net), `planmenuhost`, `settingsstorehost` (per-channel plans) |
+| host | `hopschedhost` (the dwell schedule over a full day, and across the clock's wrap), `bandplanhost`, `bandplanwirehost`, `bpwrxhost` (adverts and chunks through the real receiver, including another net, and a Send to Net whose advert was lost), `planmenuhost`, `settingsstorehost` (per-channel plans) |
 | gates | `check_hop_slot` (one derivation, the slot from the dwell), `check_bandplan` (plan limits are the calibration's; no blind band crossing), `check_bandplan_wire` |
 | bench | `fhrejoin` (a cold receiver follows), `fhreboot` (it rejoins across a reboot), `retuneband`, `vbert` with hopping on — see [../../bench/recipes.md](../../bench/recipes.md) |

@@ -27,7 +27,6 @@ These change how burst-hopping and encrypted calls are received and sent. All of
 
 | Row | Values | Default | What it does |
 |---|---|---|---|
-| Carrier Park | Off, On | On | Burst hopping: let a call go as soon as its carrier is lost. Off: the receiver carries on following the call for 1 second. |
 | Hop Conceal | Off, On | Off | Burst hopping, encrypted calls: a voice frame damaged by a hop is replaced by the one before it. Repeating a frame tends to click, which is why it is off. Receive side only: the other radio need not match. |
 | Garble Mute | Off, On | On | Mutes an encrypted call whose decryption has lost its place, instead of playing it as noise. |
 | Clear RX | Always relay, Stock | Always relay | How a clear call is received on a channel whose encryption is **off**. **Always relay** passes it through CICADA's own path, which is also what lets this radio record it for a range test. **Stock** lets the baseband play it directly, as a stock radio does. With encryption on, both values relay. |

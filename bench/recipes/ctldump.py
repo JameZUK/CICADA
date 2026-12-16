@@ -17,8 +17,10 @@ RX_REQUIRED = False
 
 
 def _read(sid, cmd):
+    """The whole reply on one line. Never cut: the `ctl` line outgrew a 400-character cut and the counters after it
+    (shelf, nohdr, again, pre) went missing from the log while the wire log still had them (2026-12-11, #172)."""
     out = B.mon(sid, cmd, read_secs=8) or ""
-    return " ".join(out.split())[:400]
+    return " ".join(out.split())
 
 
 def run(ctx, args):

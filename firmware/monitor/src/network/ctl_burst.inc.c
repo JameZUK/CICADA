@@ -101,9 +101,10 @@ static void ctlb_preamble_build(uint8_t p[CTLB_CSBK_LEN], uint32_t dst, uint32_t
     p[7] = (uint8_t)(src >> 16); p[8] = (uint8_t)(src >> 8); p[9] = (uint8_t)src;
 }
 
-/* Returns 1 for a preamble CSBK this radio would have built (the RX side counts these; it never acts on
- * one — the header is what starts a message). The opcode test is stock's `burst[2] & 0x3f == 0x3d`. */
-__attribute__((unused))  /* host-tested API (ctlbursttxhost.c), unused in the image (RX counts preambles, never acts) but the unit test exercises it. Not dead. */ static int ctlb_preamble_parse(const uint8_t p[CTLB_CSBK_LEN], uint32_t *dst, uint32_t *src,
+/* Returns 1 for a preamble CSBK this radio would have built. The opcode test is stock's `burst[2] & 0x3f == 0x3d`.
+ * The RX side names a message by its preambles when the header is lost (#172, ctlb_pre_note); the header is still
+ * what opens a message whenever it arrives. */
+static int ctlb_preamble_parse(const uint8_t p[CTLB_CSBK_LEN], uint32_t *dst, uint32_t *src,
                                uint8_t *to_follow, uint8_t *group)
 {
     if ((p[0] & 0x3Fu) != CTLB_CSBKO_PREAMBLE) return 0;
@@ -683,6 +684,7 @@ static unsigned ctlb_v2_blocks(uint8_t out[][CTLB_BLK_LEN], const uint8_t *msg, 
 typedef struct {
     uint32_t src, dst, t0;               /* the identity's sender and addressee; its first header's time (ms) */
     uint8_t  ns, k, active, group, resp, held, sap, len, par;   /* sap: the header's (the Response echoes it); len: delivered; par: it needed a parity row */
+    uint8_t  how;                        /* how it opened: by its header, by an expectation (CTLB_V2_NOHDR), or _AGAIN */
     uint8_t  pos[CTLB_V2_MAXK];          /* the codeword position of each row held */
     union {                              /* the rows held — and, once decoded, the message itself (len bytes) */
         uint8_t row[CTLB_V2_MAXK][CTLB_BULK_UNIT];
@@ -691,7 +693,11 @@ typedef struct {
     uint16_t n_hdr, n_retry, n_row, n_bad, n_dup, n_stray, n_tail, n_done, n_rebuilt, n_fail, n_oldver, n_lost;
     uint16_t n_late;                     /* rows of the message just delivered (its parity, its tail): not strays */
     uint16_t n_shelf, n_swap, n_shelved; /* rows placed on the shelf; messages brought back from it; messages put on it */
+    uint16_t n_nohdr, n_again;           /* messages opened with no header: by the expected peer's row; a retry of the one delivered */
+    uint16_t n_pre;                      /* ... and by the sender its over's preambles named (#172) */
 } ctlb_v2_rx;
+/* NOHDR: an expectation's identity, no header of it heard; AGAIN: a retry of the one delivered; PRE: named by its preambles */
+enum { CTLB_V2_BY_HDR = 0, CTLB_V2_NOHDR, CTLB_V2_AGAIN, CTLB_V2_PRE };
 #define CTLB_V2_PART __builtin_offsetof(ctlb_v2_rx, n_hdr)   /* a message's part of a slot: what a swap moves */
 static ctlb_v2_rx g_ctlb_v2_shelf;       /* the second slot: only its message part is used */
 static void ctlb_v2_swap(ctlb_v2_rx *s)
@@ -714,6 +720,8 @@ static int ctlb_v2_young(const ctlb_v2_rx *h, uint32_t now_ms) { return h->activ
  * shelf (whatever the shelf held is counted `lost` if it had rows), or is itself counted `lost` when the shelf holds a
  * young pairing frame and it is not one. Returns 2 a retry, 1 a new message, 0 not a v2 header (a v1 control header is
  * counted `oldver`). */
+static void ctlb_v2_rx_open(ctlb_v2_rx *s, uint32_t dst, uint32_t src, unsigned k, uint8_t ns, uint8_t grp, uint8_t resp,
+                            uint8_t sap, uint32_t now_ms);
 static int ctlb_v2_rx_header(ctlb_v2_rx *s, const uint8_t h[CTLB_HDR_LEN], uint32_t now_ms)
 {
     uint32_t dst, src; unsigned k; uint8_t ns, grp, resp;
@@ -724,16 +732,24 @@ static int ctlb_v2_rx_header(ctlb_v2_rx *s, const uint8_t h[CTLB_HDR_LEN], uint3
     s->n_hdr++;
     /* a retry — of the message in the slot, or of the shelved one, which comes back — refreshes the identity's age: a
      * pairing frame's re-airs come ~15-40 s apart for as long as the exchange runs */
-    if (ctlb_v2_is(s, src, ns, k, now_ms)) { s->t0 = now_ms; s->n_retry++; return 2; }
+    if (ctlb_v2_is(s, src, ns, k, now_ms)) { s->t0 = now_ms; s->n_retry++; s->how = CTLB_V2_BY_HDR; return 2; }
 #ifndef CTLB_FAULT_V2_NO_SHELF           /* R-C3: a shelved message is never brought back -> ctlbursthost t_v2_shelf FAILS */
     if (ctlb_v2_is(&g_ctlb_v2_shelf, src, ns, k, now_ms)) {
-        ctlb_v2_swap(s); s->t0 = now_ms; s->n_retry++; s->n_swap++; return 2; }
+        ctlb_v2_swap(s); s->t0 = now_ms; s->n_retry++; s->n_swap++; s->how = CTLB_V2_BY_HDR; return 2; }
 #endif
 #ifdef CTLB_FAULT_V2_KEEPS_ROWS          /* R-C3: a new message keeps the old one's rows -> ctlbursthost t_v2_stale FAILS */
     if (s->active) { s->src = src; s->dst = dst; s->ns = ns; s->k = (uint8_t)k; s->group = grp; s->resp = resp; return 1; }
 #endif
-    /* a new message. A part-built one in the slot is shelved rather than lost — unless the shelf holds a young pairing
-     * frame and this one is not (the CONFIRM is what a join loses; a control message has the ARQ's fresh airings) */
+    ctlb_v2_rx_open(s, dst, src, k, ns, grp, resp, (uint8_t)(h[1] >> 4), now_ms);
+    return 1;
+}
+/* A new message in the slot: its identity, no rows yet. A part-built one there is shelved rather than lost — unless the
+ * shelf holds a young pairing frame and this one is not (the CONFIRM is what a join loses; a control message has the ARQ's
+ * fresh airings). A header opens one (ctlb_v2_rx_header), and so does a row of the expected peer whose header was lost
+ * (ctlb_v2_rx_block). */
+static void ctlb_v2_rx_open(ctlb_v2_rx *s, uint32_t dst, uint32_t src, unsigned k, uint8_t ns, uint8_t grp, uint8_t resp,
+                            uint8_t sap, uint32_t now_ms)
+{
     if (s->active && s->held) {
         const ctlb_v2_rx *sh = &g_ctlb_v2_shelf;
 #ifndef CTLB_FAULT_V2_NO_RANK            /* R-C3: a control message evicts a pairing frame from the shelf -> ctlbursthost t_v2_rank FAILS */
@@ -746,9 +762,8 @@ static int ctlb_v2_rx_header(ctlb_v2_rx *s, const uint8_t h[CTLB_HDR_LEN], uint3
         }
     }
     s->src = src; s->dst = dst; s->ns = ns; s->k = (uint8_t)k; s->group = grp; s->resp = resp;
-    s->sap = (uint8_t)(h[1] >> 4); s->len = 0u;
+    s->sap = sap; s->len = 0u; s->how = CTLB_V2_BY_HDR;
     s->held = 0u; s->active = 1u; s->t0 = now_ms;
-    return 1;
 }
 /* A row's CRC against the identity slot `h` names (held or not): 1 when it is that message's row */
 static int ctlb_v2_row_ok(const ctlb_v2_rx *h, const uint8_t blk[CTLB_BLK_LEN], unsigned r)
@@ -769,9 +784,110 @@ static int ctlb_v2_keep(ctlb_v2_rx *h, ctlb_v2_rx *cnt, const uint8_t blk[CTLB_B
     h->held++; cnt->n_row++;
     return h->held == h->k ? 2 : 1;
 }
+/* #165: the PEER a pairing's joiner waits on. Its peer's plan handover comes to it alone, under the ARQ, from a sender
+ * it knows (the initiator) — but it cannot know each message's N(S) or length. A row that checks against nothing held
+ * is tried against that sender's control identities (8 N(S) x the lengths its position allows); where one checks, the
+ * row opens that message as its header would have (to this radio, a Response owed), so an airing whose header was lost
+ * still lands. HW 2026-12-09 (1a5eaef9, init=rx re-keys): two handover tries arrived with every row and no header and
+ * the pairing failed PLAN/LOST; the first try of the runs that passed was lost the same way. A false match (~80
+ * candidates x 2^-16 per stray row) opens a message that never completes; the CMAC judges any message that does.
+ * Refreshed every service pass while the joiner waits (pair_wire.inc.c); it ages out CTLB_V2_HOLD_MS after the last. */
+static uint32_t g_ctlb_peer_src, g_ctlb_peer_dst, g_ctlb_peer_t0;
+static void ctlb_rx_expect_peer(uint32_t src, uint32_t dst, uint32_t now_ms)
+{ g_ctlb_peer_src = src; g_ctlb_peer_dst = dst; g_ctlb_peer_t0 = now_ms; }
+static int ctlb_v2_peer_young(uint32_t now_ms)
+{
+#ifdef CTLB_FAULT_V2_PEER_NEVER_AGES     /* R-C3: an expectation never ages out -> ctlbursthost t_v2_peer FAILS */
+    (void)now_ms; return g_ctlb_peer_src != 0u;
+#endif
+    return g_ctlb_peer_src && (uint32_t)(now_ms - g_ctlb_peer_t0) < CTLB_V2_HOLD_MS;
+}
+/* #172: the PREAMBLES name the message that follows them. Each of a data over's 5 preamble CSBKs (stock's) carries its
+ * sender, its addressee, group or individual, and how many bursts still follow — so a message whose header was lost is
+ * still named, up to five times over. The sender gives the row CRC's identity; the count bounds the length (preamble i
+ * says (CTLB_PREAMBLES - i) + CTLB_V2_BLOCKS(k) bursts follow, i unknown to the receiver); N(S) is tried over its 8
+ * values, as for the expected peer. HW 2026-12-10/11 (d2b9128d, s_p111g / c171L): rx lost the header of one of each Send
+ * to Net advert + chunk pair from tx at Low while that over's preambles and rows arrived — every row counted stray, and
+ * the plan waited for the next send.
+ * Two overs are kept, so a pump running behind (an advert and its chunk are back-to-back overs) still finds the over a
+ * row came in: an over's preambles all arrive after the last over's rows, so a row's over is the newest whose last
+ * preamble came before it. Written on the RX service thread (ctlb_rx_route77) and read on the console's (ctlb_pre_of),
+ * each under the IRQ guard, so neither sees half a record. One copy and no first-preamble tick: RAM sits at the stack
+ * floor (gd32f303_app.ld _min_msp_headroom; a second copy for the pump overran it by 24 B on 2026-12-11). */
+#define CTLB_PRE_GAP_MS   500u    /* one over's preambles come ~60 ms apart: a longer gap is another over */
+#define CTLB_PRE_SPAN_MS 1500u    /* last preamble -> last row: the header and k + 4 blocks at ~60 ms (<= 0.9 s), and slack */
+typedef struct { uint32_t src, dst, t1; uint8_t tf_lo, tf_hi, group, pad; } ctlb_pre_ent;   /* t1: its last preamble */
+typedef struct { ctlb_pre_ent e[2]; } ctlb_pre_rec;      /* e[0] the newest over's */
+static ctlb_pre_rec g_ctlb_pre;
+static void ctlb_pre_note(const uint8_t *c, unsigned len, uint32_t tk)
+{
+    ctlb_pre_ent *n = &g_ctlb_pre.e[0]; uint32_t dst, src; uint8_t tf, grp;
+    if (len < CTLB_CSBK_LEN || !ctlb_preamble_parse(c, &dst, &src, &tf, &grp) || !(c[2] & 0x80u) || !src) return;  /* a DATA preamble */
+#ifndef CTLB_FAULT_V2_PRE_NO_MERGE       /* R-C3: each preamble its own over -> the over a row came in is lost -> ctlbursthost t_v2_preamble FAILS */
+    if (n->src == src && n->dst == dst && n->group == grp && tf < n->tf_lo && (uint32_t)(tk - n->t1) < CTLB_PRE_GAP_MS) {
+        n->tf_lo = tf; n->t1 = tk; return; }   /* the same over's next preamble: one burst fewer to follow */
+#endif
+    g_ctlb_pre.e[1] = g_ctlb_pre.e[0];
+    n->src = src; n->dst = dst; n->group = grp; n->tf_lo = n->tf_hi = tf; n->t1 = tk;
+}
+/* The over a row that arrived at `tb` came in, copied to *o: the newest whose last preamble came by then, if that was at
+ * most CTLB_PRE_SPAN_MS before. 0 = none (no preamble heard, or a stale one). */
+static int ctlb_pre_of(uint32_t tb, ctlb_pre_ent *o)
+{
+    int found = 0; unsigned i;
+    const uint32_t pm = mon_irq_save();           /* the writer (ctlb_rx_route77) runs on the RX service thread */
+    for (i = 0; i < 2u; i++) {
+        const ctlb_pre_ent *e = &g_ctlb_pre.e[i];
+        if (!e->src) continue;
+#ifndef CTLB_FAULT_V2_PRE_NEWEST         /* R-C3: a later over's preambles name an earlier row -> ctlbursthost t_v2_preamble FAILS */
+        if ((int32_t)(tb - e->t1) < 0) continue;               /* an over after this row */
+#endif
+#ifdef CTLB_FAULT_V2_PRE_ANY_AGE         /* R-C3: a stale over's preambles still name rows -> ctlbursthost t_v2_preamble FAILS */
+        found = 1;
+#else
+        found = (uint32_t)(tb - e->t1) <= CTLB_PRE_SPAN_MS;
+#endif
+        if (found) *o = *e;
+        break;
+    }
+    mon_irq_restore(pm);
+    return found;
+}
+/* 1 when a k-row message fits what its over's preambles said is still to follow */
+static int ctlb_pre_k_ok(const ctlb_pre_ent *e, unsigned k)
+{
+#ifdef CTLB_FAULT_V2_PRE_ANY_K           /* R-C3: the count is not used -> ctlbursthost t_v2_preamble FAILS */
+    (void)e; (void)k; return 1;
+#endif
+    return CTLB_V2_BLOCKS(k) + 1u <= e->tf_lo && CTLB_V2_BLOCKS(k) + CTLB_PREAMBLES >= e->tf_hi;
+}
+/* 1 when row r checks as one of src's control messages: its N(S) and k returned. The ONE sender search — for the peer a
+ * joiner waits on (pre = 0: any length its position allows) and for the sender an over's preambles named (pre: only the
+ * lengths they allow). */
+static int ctlb_v2_src_find(const uint8_t blk[CTLB_BLK_LEN], unsigned r, uint32_t src, const ctlb_pre_ent *pre,
+                            uint8_t *ns, unsigned *k)
+{
+    const uint16_t c = (uint16_t)(((uint16_t)blk[2 + CTLB_BULK_UNIT] << 8) | blk[3 + CTLB_BULK_UNIT]);
+    uint8_t p5[5]; unsigned kk, n;
+    for (kk = 1u; kk <= CTLB_V2_MAXK; kk++) {
+        if (r >= kk + CTLB_V2_NSYM(kk)) continue;            /* a position this length never airs */
+        if (pre && !ctlb_pre_k_ok(pre, kk)) continue;        /* a length the preambles did not announce */
+        for (n = 0u; n < 8u; n++)
+            if (ctlb_row_crc(p5, ctlb_v2_pre(p5, src, (uint8_t)n, kk, r), blk + 2) == c) {
+                *ns = (uint8_t)n; *k = kk; return 1; }
+    }
+    return 0;
+}
+/* the airing a row position belongs to: airing a carries positions a(k+3) .. a(k+3)+k+2 (ctlb_v2_row) */
+static unsigned ctlb_v2_air_of(unsigned k, unsigned r) { return r / CTLB_V2_ROWS(k); }
+
 /* One block: kept where its CRC checks — against the message in the slot, else the shelved (or expected) one, which
  * comes back into the slot when its row completes it — and its position is new. Returns 1 when the slot now holds k
- * rows (decode now). A damaged row, one of another message, a duplicate: counted, dropped. */
+ * rows (decode now). A row of the message just delivered from a LATER airing than any it was built from is a retry whose
+ * header was lost (its sender missed the ACK): it opens that message again, so it is delivered again and answered. A row
+ * matching nothing held, while a joiner waits on its peer, may open one of the peer's messages; else one of the sender
+ * its over's preambles named (#172) — both by ctlb_v2_src_find. A damaged row, one of another message, a duplicate:
+ * counted, dropped. */
 static int ctlb_v2_rx_block(ctlb_v2_rx *s, const uint8_t blk[CTLB_BLK_LEN], uint32_t now_ms)
 {
     const unsigned r = (blk[0] >> 1) & 0x7Fu;
@@ -787,8 +903,51 @@ static int ctlb_v2_rx_block(ctlb_v2_rx *s, const uint8_t blk[CTLB_BLK_LEN], uint
         return 0;
     }
 #endif
+    if (!s->active && ctlb_v2_row_ok(s, blk, r)) {           /* the message just delivered */
+        unsigned j, last = 0u;
+        for (j = 0; j < s->held; j++) if (ctlb_v2_air_of(s->k, s->pos[j]) > last) last = ctlb_v2_air_of(s->k, s->pos[j]);
+#ifndef CTLB_FAULT_V2_NO_AGAIN           /* R-C3: a header-less retry of it is only "late" -> ctlbursthost t_v2_again_nohdr FAILS */
+        if (ctlb_v2_air_of(s->k, r) > last                  /* a later airing: a retry */
+#ifdef CTLB_FAULT_V2_AGAIN_ANY_AIRING    /* R-C3: its own airing's parity rows reopen it -> ctlbursthost t_v2_again_nohdr FAILS */
+            || 1
+#endif
+           ) {
+            s->active = 1u; s->held = 0u; s->len = 0u; s->t0 = now_ms; s->how = CTLB_V2_AGAIN; s->n_again++;
+            return ctlb_v2_keep(s, s, blk, r) == 2;
+        }
+#endif
+        s->n_late++;                                        /* its parity rows, its own airing's */
+        return 0;
+    }
+#ifndef CTLB_FAULT_V2_NO_PEER            /* R-C3: no peer search -> a header-less handover is never placed -> ctlbursthost t_v2_peer FAILS */
+    if (ctlb_v2_peer_young(now_ms)) {
+        uint8_t ns; unsigned k;
+        if (ctlb_v2_src_find(blk, r, g_ctlb_peer_src, 0, &ns, &k)) {
+            /* individual, a Response owed — as the ARQ's own header says (ctlb_v2_hdr_build) */
+            ctlb_v2_rx_open(s, g_ctlb_peer_dst, g_ctlb_peer_src, k, ns, 0u, 1u, (uint8_t)(CTLB_SAP_V2 >> 4), now_ms);
+#ifdef CTLB_FAULT_V2_PEER_GROUP          /* R-C3: opened as a group message (no ACK owed) -> ctlbursthost t_v2_peer FAILS */
+            s->group = 1u;
+#endif
+            s->how = CTLB_V2_NOHDR; s->n_nohdr++;
+            return ctlb_v2_keep(s, s, blk, r) == 2;
+        }
+    }
+#endif
+#ifndef CTLB_FAULT_V2_NO_PREAMBLE        /* R-C3: no preamble search -> a header-lost broadcast is never placed -> ctlbursthost t_v2_preamble FAILS */
+    {   ctlb_pre_ent pe; uint8_t ns; unsigned k;
+        if (ctlb_pre_of(now_ms, &pe) && ctlb_v2_src_find(blk, r, pe.src, &pe, &ns, &k)) {
+            /* as its header would have opened it: the preambles' addressee and group bit (stock: preamble bit 6 == header
+             * bit 7), A set as on every v2 control header — so an ACK is owed only for an individual message, as ever */
+            ctlb_v2_rx_open(s, pe.dst, pe.src, k, ns, pe.group, 1u, (uint8_t)(CTLB_SAP_V2 >> 4), now_ms);
+#ifdef CTLB_FAULT_V2_PRE_INDIVIDUAL      /* R-C3: a broadcast opened as individual (an ACK owed) -> ctlbursthost t_v2_preamble FAILS */
+            s->group = 0u;
+#endif
+            s->how = CTLB_V2_PRE; s->n_pre++;
+            return ctlb_v2_keep(s, s, blk, r) == 2;
+        }
+    }
+#endif
     if (s->active) s->n_bad++;
-    else if (ctlb_v2_row_ok(s, blk, r)) s->n_late++;       /* the message just delivered: its parity rows */
     else s->n_stray++;
     return 0;
 }
@@ -808,10 +967,12 @@ static void ctlb_rx_expect(ctlb_v2_rx *s, uint32_t src, uint8_t ns, unsigned k, 
     sh->src = src; sh->dst = 0u; sh->ns = ns; sh->k = (uint8_t)k; sh->group = 1u; sh->resp = 0u;
     sh->sap = (uint8_t)(((ns & CTLB_NS_PAIR) ? CTLB_SAP_V2P : CTLB_SAP_V2) >> 4);
     sh->len = 0u; sh->par = 0u; sh->held = 0u; sh->active = 1u; sh->t0 = now_ms;
+    sh->how = CTLB_V2_NOHDR;                      /* opened by the expectation; its header, if heard, says BY_HDR */
 }
 /* A new pairing session: no part-built pairing frame of the last one (the slot's or the shelf's) may take its rows. */
 static void ctlb_rx_drop_pair(ctlb_v2_rx *s)
 {
+    g_ctlb_peer_src = 0u;                         /* nor may the last session's peer expectation place them */
     if (s->active && (s->ns & CTLB_NS_PAIR)) { s->active = 0u; s->held = 0u; }
     if (g_ctlb_v2_shelf.active && (g_ctlb_v2_shelf.ns & CTLB_NS_PAIR)) { g_ctlb_v2_shelf.active = 0u; g_ctlb_v2_shelf.held = 0u; }
 }

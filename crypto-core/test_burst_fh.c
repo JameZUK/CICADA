@@ -368,6 +368,62 @@ static int t_rejoin(void)
     return fail;
 }
 
+/* ---- 6: a LATE re-entry locks on the faded call's predicted IV (#189) ------------------------------------------------
+ * A follow that expired keeps the call's IV and time; a receiver back on the rendezvous more than 720 ms into the visit
+ * has one complete superframe left, which the 2-of-2 cannot use (s_r189c PL1080 on hardware: 4/4 lost to the next
+ * visit). The prediction here is the firmware's rule: the IV of the window completing now, +-1 superframe, same over. */
+typedef struct { const int *now; uint32_t iv0; int s0; int off; } rj_pred;
+static rj_pred rj_cur;          /* the trial's prediction (the hook takes no context: the firmware's reads its globals) */
+static int rj_now;              /* the sub-frame being fed, read by the hook */
+static int rj_yes;              /* the hook's 1s: the acquire asks it only when the 2-of-2 has not accepted, and locks on a 1 */
+static int rj_expect(uint32_t cand)
+{
+    const rj_pred *p = &rj_cur;
+    const uint32_t pred = p->iv0 + (uint32_t)((*p->now - p->s0) / (int)AESFH_SUBFRAMES) + (uint32_t)p->off;
+    if ((cand ^ pred) & 0xFFFFF000u) return 0;                 /* another over */
+    const int32_t d = (int32_t)(cand & 0xFFFu) - (int32_t)(pred & 0xFFFu);
+    if (d < -1 || d > 1) return 0;
+    rj_yes++;
+    return 1;
+}
+static int t_rejoin_expect(void)
+{
+    int fail = 0, fired = 0;
+    static const int LMS[2] = {1000, 1080};            /* ms into the visit: one complete superframe left */
+    for (int t = 0; t < 6; t++) {
+        rng = 0x7A11E000u + (uint32_t)t * 104729u;
+        const uint32_t iv0 = IV0 + ((uint32_t)(t + 8) << 12);
+        aesfh_voice_tx tx; aesfh_voice_tx_start_v3(&tx, SEED, SLOT, iv0, TALKER);
+        for (int i = 0; i < RJ_SUBN; i++) {
+            uint8_t f[9]; for (int j = 0; j < 9; j++) f[j] = (uint8_t)xr();
+            memcpy(rj_plain[i], f, 9); aesfh_voice_tx_subframe(&tx, f); memcpy(rj_ct[i], f, 9);
+        }
+        for (int l = 0; l < 2; l++) for (int arm = 0; arm < 3; arm++) {    /* 0 no prediction, 1 the call's, 2 a wrong one */
+            rj_now = 0;
+            const rj_pred p = { &rj_now, iv0, 0, arm == 2 ? 5 : 0 };
+            aesfh_voice_rx rx; aesfh_voice_rx_start(&rx, SEED, SLOT); aesfh_voice_rx_set_sender(&rx, TALKER);
+            rj_cur = p; rj_yes = 0;
+            if (arm) rx.iv_expect = rj_expect;
+            const int s0 = 1 * (int)AESFH_BFH_RV_EVERY * AESFH_SUBFRAMES;
+            int a = s0 + LMS[l] / 20, b = s0 + (int)AESFH_BFH_RV_LEN * AESFH_SUBFRAMES, ok = 0, wrong = 0;
+            for (int i = a; i < b; i++) {
+                uint8_t f[9]; memcpy(f, rj_ct[i], 9); rj_now = i;
+                if (aesfh_voice_rx_subframe(&rx, f) == AESFH_RX_OK) { if (eq49(f, rj_plain[i])) ok++; else wrong++; }
+            }
+            const int want = (arm == 1);                    /* only the call's own prediction locks in time */
+            if (rx.v3_locked != want || wrong || (want && (!ok || rj_yes != 1))) {
+                printf("  FAIL rejoin-expect trial %d, entry %d ms, %s: locked=%d (want %d) expect-locks=%d correct=%d wrong=%d\n",
+                       t, LMS[l], arm == 0 ? "no prediction" : arm == 1 ? "the call's prediction" : "a wrong prediction",
+                       rx.v3_locked, want, rj_yes, ok, wrong);
+                fail = 1;
+            }
+            fired += (arm == 1 && rx.v3_locked && rj_yes == 1);
+        }
+    }
+    if (!fail) printf("  ok rejoin-expect: entry 1000/1080 ms into a visit locks on the call's predicted IV %d/12, never without it or on a wrong one\n", fired);
+    return fail;
+}
+
 int main(void)
 {
     build_over();
@@ -378,6 +434,7 @@ int main(void)
     fail |= t_conceal_every1();
     fail |= t_skip();
     fail |= t_rejoin();
+    fail |= t_rejoin_expect();
     fail |= t_nib_adaptive();
     printf(fail ? "test_burst_fh: FAIL\n" : "test_burst_fh: PASS\n");
     return fail;

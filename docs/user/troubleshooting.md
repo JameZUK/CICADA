@@ -56,6 +56,7 @@ change meaning.
 | E-0701 | A clock write did not complete; the clock may not have been set. | Set the clock again ([time sync](time-sync.md)). |
 | E-0801 | A start-up step failed. | **About > Boot Errors** says which. |
 | E-0901 | The radio gave up applying a setting the hardware kept refusing. | Restart. |
+| E-0A01 | The hop schedule found no channel in its hop set, because the hop plan changed at that instant; the radio stayed on its channel for that moment. A firmware defect. | Nothing to do: the next moment hops normally. Report it. |
 
 ## Messages
 

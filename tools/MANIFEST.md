@@ -18,7 +18,7 @@ manifest then writes itself, and the gate refuses a tool that has none.
 | `check_armed_honest.py` | check_armed_honest — g_mode_armed must never outlive the SCT state it claims. |
 | `check_audio_route_order.py` | check_audio_route_order.py — SELECT THE SPEAKER'S SOURCE BEFORE UN-GATING THE AMP. |
 | `check_band_class.py` | check_band_class.py — do our AT1846S sub-band spur tables match the D878's? |
-| `check_bandplan.py` | check_bandplan — the band-plan constants ARE the PA calibration's, and a hop cannot cross bands blind. |
+| `check_bandplan.py` | check_bandplan — the band plan matches the PA calibration, no hop crosses bands blind, the hop set changes under g_bus. |
 | `check_bandplan_wire.py` | check_bandplan_wire — pin the band-plan wire constants and deserialiser against their test copy. |
 | `check_boot_order.py` | check_boot_order — nothing that can WAIT ON A DEVICE may run before USB comes up. |
 | `check_boot_screen.py` | check_boot_screen — the MENU-held boot-log escape hatch must keep working. |

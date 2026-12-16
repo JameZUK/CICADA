@@ -498,7 +498,9 @@ def t16_restore(bc):
                  ("plan add 1 2 3", True), ("plan del 0", True), ("plan grant 101", True), ("hop", False), ("hop quality", False),
                  ("plan", False), ("plan show", False), ("plan load", False), ("plan load stored", False), ("hopx clear", False), ("hop on", False),
                  ("hop burst on", True), ("hop burst every 2", True), ("hop  BURST conceal on", True), ("hop burst", False),
-                 ("hop burst chan", False), ("hop bursty on", False)):   # the burst-FH bench override is an FH write
+                 ("hop burst chan", False), ("hop bursty on", False),   # the burst-FH bench override is an FH write
+                 ("plan local", True), ("plan localx", False), ("hop band overs", True), ("hop band live", True),
+                 ("hop band", False), ("hop bandx overs", False)):   # #111: `plan local` + the plan's Band Change
         if bc.is_fh_write(c) != w:
             out.append("T16 is_fh_write(%r) = %s, want %s" % (c, not w, w))
     sent = []
@@ -695,8 +697,8 @@ def t17_diag(bc):
             got_ = bc.restore_diag(logs.append, _mon=lambda s_, c, read_secs=12, idle_gap=None, _r=rep_: _r if c == "dmr2 nibguard default" else "")
             if got_ != want_ok:
                 out.append("T17 `dmr2 nibguard default` replied %r: restore_diag=%r, want %r" % (rep_, got_, want_ok))
-        if not bc.is_fh_write("hop burst clpark on") or bc.is_fh_write("hop burst clpark"):
-            out.append("T17 `hop burst clpark on` must be an FH write (restore_fh's `hop burst chan` drops it); a bare one is not")
+        if not bc.is_fh_write("hop burst conceal on") or bc.is_fh_write("hop burst"):
+            out.append("T17 `hop burst conceal on` must be an FH write (restore_fh's `hop burst chan` drops it); a bare `hop burst` is not")
         bc._DIAG_ON[bc.TX_ID] = {"ltone"}
         if bc.restore_diag(logs.append, _mon=lambda s_, c, read_secs=12, idle_gap=None: "LOCAL_TONE off — REJECTED or no reply"):
             out.append("T17 a REJECTED off must fail the teardown")
@@ -830,10 +832,11 @@ def _iso(bc, fn):
     # it is left with FH ENABLED saved. Isolation = start each host test with all of them EMPTY, including the two
     # VALUE records _PWR0 and _CC0.
     saved = (set(bc._RTC_TOUCHED), set(bc._FH_TOUCHED), set(bc._TS_QUIET)); en0 = dict(bc._FH_EN0); path = bc.RESTORE_JOURNAL
+    fhrun = set(bc._FH_RUN)    # not journalled, but a host test's fake serials must not reach the run's own record
     pwr0, cc0 = dict(bc._PWR0), dict(bc._CC0)
     more = bc.MORE_IDS
     bc.MORE_IDS = ()           # the pair's tests run on the pair: a bench's other members are T38's (and never commanded here)
-    for live in (bc._RTC_TOUCHED, bc._FH_TOUCHED, bc._TS_QUIET, bc._FH_EN0, bc._PWR0, bc._CC0):
+    for live in (bc._RTC_TOUCHED, bc._FH_TOUCHED, bc._TS_QUIET, bc._FH_EN0, bc._PWR0, bc._CC0, bc._FH_RUN):
         live.clear()
     fd, bc.RESTORE_JOURNAL = tempfile.mkstemp(suffix=".json"); os.close(fd); os.remove(bc.RESTORE_JOURNAL)
     try:
@@ -846,6 +849,7 @@ def _iso(bc, fn):
             live.clear(); live.update(old)
         bc._FH_EN0.clear(); bc._FH_EN0.update(en0)
         bc._PWR0.clear(); bc._PWR0.update(pwr0); bc._CC0.clear(); bc._CC0.update(cc0)
+        bc._FH_RUN.clear(); bc._FH_RUN.update(fhrun)
         bc.MORE_IDS = more
 
 
@@ -1268,12 +1272,13 @@ def t19_fh_pre(bc):
     unarmed radio -> False. Injected: the old inference (N=0 after the clear) would record OFF for the armed radio."""
     out = []
     class M:
-        def __init__(self, n): self.n = n; self.sent = []
+        def __init__(self, n, lock=True): self.n = n; self.sent = []; self.lock = lock
         def cmd(self, c, read_secs=10):
             self.sent.append(c)
             if c == "hop": return "hop RANGE N=%d slot=0 ctr=0" % self.n
             if c == "hop clear": self.n = 0; return "hop cleared"
-            if c.startswith("rf freq"): return "rf freq 440000 kHz LOCKED"
+            if c.startswith("rf freq"):
+                return "tuned 440000 kHz (band05=0x0000) -> PLL " + ("LOCKED" if self.lock else "unlock (run `rf init` first)")
             return "ok"
     saved = dict(bc.FH_PRE_ARMED); touched = set(bc._FH_TOUCHED)
     try:
@@ -1284,6 +1289,23 @@ def t19_fh_pre(bc):
         m = M(0); bc.fh_clear_home(m, lambda s: None, "t19", "T19B")
         if bc.FH_PRE_ARMED.get("T19B") is not False or "hop clear" in m.sent:
             out.append("T19 an OFF radio must be remembered as OFF and not cleared (got %r)" % bc.FH_PRE_ARMED.get("T19B"))
+        # #170: off is not "on the bench channel" — an off radio is retuned, and one that will not lock VOIDs the run
+        if ("rf freq %d" % bc.BENCH_KHZ) not in m.sent:
+            out.append("T19 an OFF radio must be retuned to %d kHz (sent %r)" % (bc.BENCH_KHZ, m.sent))
+        if bc.fh_clear_home(M(0, lock=False), lambda s: None, "t19", "T19C") is not False:
+            out.append("T19 an OFF radio whose bench channel does not lock must VOID (got True)")
+        # #170: who cleared it — this run (cleared above, then read off) vs an interrupted run (only in the journal)
+        logs = []; bc.fh_clear_home(M(0), logs.append, "t19", "T19A")
+        if any("INTERRUPTED" in l for l in logs) or not any("earlier in this run" in l for l in logs):
+            out.append("T19 a radio THIS run cleared must not read 'CLEARED BY AN INTERRUPTED RUN' (got %r)" % logs)
+        bc._FH_TOUCHED.add("T19D")                       # what journal_load leaves for a radio an interrupted run cleared
+        logs = []; bc.fh_clear_home(M(0), logs.append, "t19", "T19D")
+        if not any("INTERRUPTED" in l for l in logs):
+            out.append("T19 a radio only the journal names must read 'CLEARED BY AN INTERRUPTED RUN' (got %r)" % logs)
+        bc._FH_RUN.clear(); bc._FH_TOUCHED.discard("T19E")
+        logs = []; bc._note_cmd("T19E", "hop clear"); bc.fh_clear_home(M(0), logs.append, "t19", "T19E")
+        if any("INTERRUPTED" in l for l in logs):
+            out.append("T19 a recipe's own `hop clear` this run must not read as an interrupted run (got %r)" % logs)
     finally:
         bc.FH_PRE_ARMED.clear(); bc.FH_PRE_ARMED.update(saved)
         bc._FH_TOUCHED.clear(); bc._FH_TOUCHED.update(touched)
@@ -1602,6 +1624,37 @@ def t20_ts_quiet(bc):
         bc._TS_QUIET.add("T20A")
         if bc.restore_ts(lambda s: None, _mon=lambda s_, c, read_secs=8: "? unknown") or "T20A" not in bc._TS_QUIET:
             out.append("T20 an UNCONFIRMED resume must fail and keep the mark")
+        # #127: the resume's reply is lost to a hub-port drop; the radio's own status decides
+        def lost(status, resume=""):                     # resume: its reply ("" lost), or an exception to raise
+            def f(s_, c, read_secs=8):
+                got.append(c)
+                if c == "rtc sync resume":
+                    if isinstance(resume, Exception): raise resume
+                    return resume
+                return status if c == "rtc sync" else ""
+            return f
+        NOTP, STILLP = "time: SYNC R1\ntime sync: on  stratum=2", "time sync: on" + PAUSED + "  stratum=2"
+        for name, status, resume, want in (("reply lost, landed", NOTP, "", True),
+                                           ("port raised, landed", NOTP, OSError("port gone"), True),
+                                           ("reply lost, setting off and not paused", "time sync: off  stratum=0", "", True),
+                                           ("reply lost, still PAUSED", STILLP, "", False),
+                                           ("reply lost, status unreadable", "", "", False)):
+            bc._TS_QUIET.clear(); bc._TS_QUIET.add("T20A"); del got[:]; lg = []
+            res = bc.restore_ts(lg.append, _mon=lost(status, resume))
+            if res is not want or (("T20A" in bc._TS_QUIET) == want) or got != ["rtc sync resume", "rtc sync"]:
+                out.append("T20 #127 %s: restore_ts=%r (want %r), marked=%r, sent %r, log %r"
+                           % (name, res, want, "T20A" in bc._TS_QUIET, got, lg))
+        # R-C3: the reply-only judge (no status read back) must FAIL the landed case above
+        import inspect as _insp
+        a = '            t = " ".join((_mon(sid, "rtc sync", read_secs=10) or "").split())'
+        src_ = _insp.getsource(bc.restore_ts)
+        if a not in src_:
+            out.append("T20 SELFTEST BROKEN: the status re-read anchor is absent from restore_ts")
+        else:
+            ns = dict(vars(bc)); exec(compile(src_.replace(a, '            t = ""', 1), "<t20 mutant>", "exec"), ns)
+            bc._TS_QUIET.clear(); bc._TS_QUIET.add("T20A")
+            if ns["restore_ts"](lambda s: None, _mon=lost(NOTP)):
+                out.append("T20 MISSED the mutant: a lost reply judged without reading the status back")
     except Exception as e:
         out.append("T20 raised %r" % (e,))
     finally:
@@ -2124,6 +2177,7 @@ def _t38_preflight(bc):
                         "dmrid": "DMR call identity:\n  src ID  %d\n" % ids.get(self.sid, bl.member_dmr_id(self.sid) or 0),
                         "sct send 0x23 0x32": "" if self.sid in silent else ver,
                         "hop": "hop RANGE N=0 slot=0 ctr=0  fh=off", "plan": "plan v1.0 MASTER digest=0123456789abcdef",
+                        "rf freq %d" % bc.BENCH_KHZ: "tuned %d kHz (band05=0x0000) -> PLL LOCKED" % bc.BENCH_KHZ,   # #170
                         "rtc sync": "time sync: on", "rtc sync pause": "time sync PAUSED (RAM only, never saved)"}.get(c, "")
         d = tempfile.mkdtemp(prefix="t38_")
         keep = {k: getattr(bc, k) for k in ("resolve", "_await_reenumeration", "mon", "HOME", "TX_ID", "RX_ID", "MORE_IDS",

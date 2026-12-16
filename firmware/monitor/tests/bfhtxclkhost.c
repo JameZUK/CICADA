@@ -244,10 +244,78 @@ int main(void)
       { int own = 1; for (int i = 0; i < ne; i++) if (tuned_at(r, nr, e[i].t) != i + 100 - 2) own = 0;
         ok("#30 blocking send: with no block every burst is tuned for its own edge (tx-late 0)", own && g_late == 0); } }
 
+    /* 11. The receiver's follow (#70, bfh_rx_follow). Measured before the change (s_f70a, 2026-12-13): a 300 ms or 1.5 s
+     *     mid-call fade cost 168 sub-frames (3.4 s) or 447 (8.9 s) — the wait for the sender's next rendezvous visit,
+     *     whatever the fade's length. A fade must be followed past the old 1 s free-wheel; a heard terminator still parks
+     *     at once; the follow ends. (Hopping > Carrier Park, which parked on the loss at once, was retired 2026-12-14.) */
+    ok("#70 a terminator parks at once", bfh_rx_follow(1, 0) == BFH_FW_TERM);
+    ok("#70 a terminator parks at once, whatever the time", bfh_rx_follow(1, 5000) == BFH_FW_TERM);
+    ok("#70 a fresh loss is followed (no park on the carrier lost)", bfh_rx_follow(0, 10) == BFH_FW_FOLLOW);
+    ok("#70 the measured 300 ms fade is followed", bfh_rx_follow(0, 300 + 120) == BFH_FW_FOLLOW);
+    ok("#70 the measured 1.5 s fade is followed (the old 1 s free-wheel parked it)", bfh_rx_follow(0, 1500 + 120) == BFH_FW_FOLLOW);
+    ok("#70 the follow runs to its window", bfh_rx_follow(0, BFH_RX_FOLLOW_MS) == BFH_FW_FOLLOW);
+    ok("#70 the follow ends past its window", bfh_rx_follow(0, BFH_RX_FOLLOW_MS + 1u) == BFH_FW_EXPIRED);
+    ok("#70 the follow ends long after (the deliveries just stopped)", bfh_rx_follow(0, 10000) == BFH_FW_EXPIRED);
+    ok("#70 the window parks in time for a re-key's first visit (header + 1.44 s from a re-key <= 1 s after the un-key)",
+       BFH_RX_FOLLOW_MS <= 1000u + 1440u);
+
+    /* 12. The kept clock (#189, bfh_rx_kept_iv). A follow that expired keeps (IV, sub owed next, last delivery); a clean
+     *     window completing el ms later is that call's if its IV is the predicted superframe +-1, in the same over.
+     *     Measured case (s_r189c PL1080, 2026-12-15): the fade began at burst 51 of the over, so the last delivery was
+     *     burst 50 (superframe 8, its sub-frames 6-8: sub 9 owed next); the receiver re-entered the rendezvous visit at
+     *     burst 111, and the visit's one complete superframe (bursts 114-119, superframe 19) completed with burst 119's
+     *     delivery, (119 - 50) x 60 = 4140 ms later. With the 2-of-2 alone the call was lost to the next visit 4/4. */
+    {   const uint32_t ov = 0x00013000u;                                   /* role 0, over 0x13, superframe 0 */
+        ok("#189 the measured PL1080 re-entry: superframe 19 is the kept call's", bfh_rx_kept_iv(ov + 8u, 9u, 4140u, ov + 19u));
+        ok("#189 ...and superframe 21 is not (two away)", !bfh_rx_kept_iv(ov + 8u, 9u, 4140u, ov + 21u));
+        ok("#189 the superframe in flight, completing on time (sub 6 owed, 12 sub-frames later)", bfh_rx_kept_iv(ov + 5u, 6u, 240u, ov + 5u));
+        ok("#189 ...completing 1 ms early by the clock is still that superframe", bfh_rx_kept_iv(ov + 5u, 6u, 239u, ov + 5u));
+        /* superframe s (kept: superframe 5, sub 6 owed) completes 240 + 360 (s - 5) ms after the last delivery */
+        ok("#189 a completion seen 400 ms early (a late last delivery) is still its superframe", bfh_rx_kept_iv(ov + 5u, 6u, 960u - 400u, ov + 7u));
+        ok("#189 a completion seen 400 ms late is still its superframe", bfh_rx_kept_iv(ov + 5u, 6u, 600u + 400u, ov + 6u));
+        ok("#189 a completion seen 600 ms late is refused (outside +-540 ms)", !bfh_rx_kept_iv(ov + 5u, 6u, 240u + 600u, ov + 5u));
+        ok("#189 a completion seen 600 ms early is refused", !bfh_rx_kept_iv(ov + 5u, 6u, 960u - 600u, ov + 7u));
+        ok("#189 one superframe either side is accepted (jitter, the boundary)", bfh_rx_kept_iv(ov + 5u, 6u, 600u, ov + 5u)
+           && bfh_rx_kept_iv(ov + 5u, 6u, 600u, ov + 6u) && bfh_rx_kept_iv(ov + 5u, 6u, 600u, ov + 7u));
+        ok("#189 two superframes either side are refused", !bfh_rx_kept_iv(ov + 5u, 6u, 600u, ov + 4u) && !bfh_rx_kept_iv(ov + 5u, 6u, 600u, ov + 8u));
+        ok("#189 a 4 s fade (11 superframes on): superframe 16", bfh_rx_kept_iv(ov + 5u, 6u, 240u + 11u * 360u, ov + 16u)
+           && !bfh_rx_kept_iv(ov + 5u, 6u, 240u + 11u * 360u, ov + 14u));
+        ok("#189 another over with the predicted superframe count is refused", !bfh_rx_kept_iv(ov + 8u, 9u, 4140u, 0x00014000u + 19u));
+        ok("#189 the other role's over is refused", !bfh_rx_kept_iv(ov + 8u, 9u, 4140u, 0x80000000u | (ov + 19u)));
+        ok("#189 a prediction past the 12-bit count names nothing (no wrap back onto a low superframe)",
+           !bfh_rx_kept_iv(ov + 5u, 6u, 240u + 4096u * 360u, ov + 5u) && !bfh_rx_kept_iv(ov + 5u, 6u, 240u + 4097u * 360u, ov + 6u)); }
+
+    /* 13. #200: could an onset heard now be the kept call coming back (bfh_rx_kept_visit)? Only on one of its rendezvous
+     *     visits (+-1 superframe). Same kept call as above: last delivery burst 50 (superframe 8, sub 9 owed); an onset is
+     *     heard ~2 slots before its burst's delivery, so burst b's onset comes el = (b - 50) x 60 - 120 ms after the last
+     *     delivery. Measured case (s_p200a 2026-12-15): the fade ended at burst 114 (superframe 19), inside the visit of
+     *     superframes 16-19 (bursts 96-119); held as a new call, the receiver lost it to the next visit 3/3. */
+    {   const uint32_t ov = 0x00013000u;
+#define ONSET_EL(b) ((uint32_t)(((b) - 50) * 60 - 120))
+        ok("#200 the measured return: an onset at burst 114 could be the kept call", bfh_rx_kept_visit(ov + 8u, 9u, ONSET_EL(114)));
+        int all = 1, jit = 1, next = 1, none = 1;
+        for (int b = 96; b <= 119; b++) {
+            all &= bfh_rx_kept_visit(ov + 8u, 9u, ONSET_EL(b));
+            jit &= bfh_rx_kept_visit(ov + 8u, 9u, ONSET_EL(b) + 200u) && bfh_rx_kept_visit(ov + 8u, 9u, ONSET_EL(b) - 200u);
+        }
+        for (int b = 192; b <= 215; b++) next &= bfh_rx_kept_visit(ov + 8u, 9u, ONSET_EL(b));
+        for (int b = 126; b <= 185; b++) none &= !bfh_rx_kept_visit(ov + 8u, 9u, ONSET_EL(b));
+        ok("#200 every burst of the visit the fade ends in (96-119)", all);
+        ok("#200 ...with 200 ms of onset jitter either way", jit);
+        ok("#200 ...and of the visit after that (192-215)", next);
+        ok("#200 two superframes off a visit (bursts 126-185) the kept call airs on its own channels: a new call", none);
+        ok("#200 two superframes before the visit (burst 84) is a new call's", !bfh_rx_kept_visit(ov + 8u, 9u, ONSET_EL(84)));
+        ok("#200 a prediction past the 12-bit count names nothing (superframe 4096 would be a visit mod 16)",
+           !bfh_rx_kept_visit(ov + 4090u, 0u, 2400u) && bfh_rx_kept_visit(ov + 4078u, 0u, 2400u));
+#undef ONSET_EL
+    }
+
     printf(fails ? "bfhtxclkhost: FAIL\n" : "bfhtxclkhost: PASS — measured mid-call cadence, extra + late terminator edges "
            "(both FAIL the old rule), stalled loop, horizon, first edge, #467 band change on the measured pass cadence "
            "(the pre-#467 rule FAILS the bad over), #30 a stray edge on the retune's own pass and a late edge on the "
            "record-paced loop (both FAIL the pre-#30 rule), #30 the terminator send's 58 ms block (the burst after it is "
-           "tuned for the one before; none with no block)\n");
+           "tuned for the one before; none with no block), #70 the receiver's follow (a fade past the old 1 s is followed, a "
+           "terminator still parks at once, the follow ends), #189 the kept clock (the measured PL1080 re-entry, +-1 superframe, "
+           "centred, another over refused), #200 the kept call's return (its visits +-1 superframe, a new call off them, no wrap)\n");
     return fails != 0;
 }

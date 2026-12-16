@@ -66,15 +66,24 @@ Only one radio, the **plan master**, may edit plans. On any other radio the Hop 
 
 3. **Add Range** makes a one-channel range on the channel you are on. Then edit it: **Start**, **Step**, **Channels**,
    **In Use**. **Range** picks which range the rows show (`2 of 3`). **Delete Range** removes the one shown.
-4. Edits save themselves two seconds after the last one (never during a call).
+4. **On a radio that is not yet paired**, edits save themselves two seconds after the last one (never during a call),
+   and the radio hops the edited plan straight away.
+5. **On a paired master, an edit waits for Send to Net.** The radio keeps hopping the plan the other radios have, so it
+   can still reach them, and **Send to Net** reads `Not sent` while an edit is waiting. Make every change you want,
+   then press **Send to Net**: the radio transmits the new plan on the channels the net is using now, and only then
+   switches to it and saves it. Leaving the Hop Plan page, changing channel, or a plan arriving from another radio
+   throws the waiting edit away, and the radio says `PLAN NOT SENT: DROPPED`.
 
 The [Channel menu page](menus/channels.md#hop-plan) lists every row of the Hop Plan page.
 
 ### Sharing a plan
 
 - **Pairing** hands the starting radio's plan to the joining radio ([pairing](pairing.md)).
-- **Send to Net** (on the Hop Plan page) transmits the plan of the channel in use to the paired radio. It asks you to
-  press OK again. Use it after any edit, and for each hopping channel other than the one you paired on.
+- **Send to Net** (on the Hop Plan page) transmits the plan of the channel in use to the radios of the net. It asks you
+  to press OK again. On a paired master it sends the waiting edit and then switches this radio to it (see step 5
+  above); with no edit waiting it sends the plan in use. Use it for each hopping channel other than the one you paired
+  on, too. A radio that was off or out of range when you sent it gets the plan when it next hears this one's Plan
+  Advert, or by joining again.
 - **Hopping > Plan Advert**, when On, transmits a short announcement of the plan's version every 2 minutes; a radio
   holding an older plan is then sent the master's. It is **Off** by default, and the radio tells you each time it
   transmits one.
@@ -121,12 +130,22 @@ Between calls, both radios listen on a **meeting channel** taken from the channe
 5.76 s) the call goes back to the meeting channel, so a radio that joined late or missed the start can find it. Over a
 whole call, Burst 1 therefore averages about 13 hops a second.
 
-Four settings under **Hopping > Advanced** change how hopping calls are sent and received; the
+If a call fades part-way through (a handheld at the edge of range), the receiving radio keeps following the call's hops
+for 2 seconds after it last heard it, and picks the call up again as soon as the signal comes back. A call that has
+really ended goes back to the meeting channel at once when its end is heard, or after those 2 seconds if the end was
+lost too. A fade longer than 2 seconds is picked up again at the call's next visit to the meeting channel. The radio
+remembers where the faded call had got to, so it needs one clean superframe (360 ms) of that visit to lock back on
+where it used to need two.
+
+One case costs more than before. If the end of a call was lost and someone keys again within those 2 seconds, the
+receiving radio is still following the old call when the new one starts, and can miss the start of the new over, or
+all of a short one.
+
+Three settings under **Hopping > Advanced** change how hopping calls are sent and received; the
 [Hopping menu page](menus/hopping.md) has them all:
 
 - **TX Lead-in** (Full by default): on a hopping channel the transmitter keeps its carrier on between bursts, which stops
   the other radio losing the first voice frame of each burst. It roughly doubles the transmitter's on-time while keyed.
-- **Carrier Park** (On by default): a burst-hopping receiver lets a call go as soon as the carrier is lost.
 - **Hop Conceal** (Off by default): replaces a frame a hop damaged with the one before it. It makes more clicks than it
   hides, which is why it is off.
 - **Garble Mute** (On by default): mutes an encrypted call whose decryption has lost its place, rather than playing noise.

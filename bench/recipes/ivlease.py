@@ -10,7 +10,8 @@ WHAT ONE CYCLE DOES (TX radio only; the RX is not needed):
   1. read `dmr2 role` (v3 is the only codec)
      -> role, over, lease-hi, lease-fail;
   2. key ONE short encrypted v3 over (`dmr2 tx d<secs>`) — the TX chokepoint draws the IV_0;
-  3. read again: `over` must have advanced by exactly one (one draw per key-down, none from the RX arm);
+  3. read again: `over` must have advanced by one or two (the slot-parity skip, below; none from the RX arm), and the
+     IV_0 the key-down used (`last-draw=`) must carry the radio's role and the LAST index taken;
   4. soft-reset (_common.reboot) and read again: the radio must resume AT the persisted lease-hi —
      ABOVE every over index it has used — with the role unchanged.
 PASS = every over index used across all cycles is distinct, every reboot resumed above all of them, the role survived,
@@ -25,7 +26,12 @@ draw is recorded as (sender, over), where the sender is the DMR ID the radio's o
 voice key is kept apart by the sender's DMR ID in the KDF (design D, "AESFH/keys/v2"‖sender). So the property proven is:
 every (sender, IV_0) distinct across members x overs x reboots — per sender every over distinct and every reboot resumed
 above them, the sender equal to the radio's DMR ID (`dmrid`), and no two members sharing a DMR ID. A key-down that draws
-two IVs (#110) is recorded as two draws and noted; who=tx keeps the strict one-draw check.
+THE SLOT-PARITY SKIP IS BY DESIGN (#110, retracted as a defect 2026-12-10). v3_next_iv0 (voice.inc.c) wants the over's LSB
+(IV bit 12) equal to the key slot's LSB, so a late joiner can resolve a straddled 30 s slot (v3slot.h); when the first index
+taken has the wrong parity it takes the next and the first is never used — about half of all key-downs take two
+(V3LEASE_PER_OVER = 2 reserved, gated by check_nonce_freshness rule 5). So every key-down must move `over` by +1 or +2, and
+`last-draw=` must name the LAST index taken (after-1) with the radio's role — the skipped one is never on the air. Both
+indices count as taken in the distinctness check (conservative). who=tx additionally REQUIRES the last-draw readout.
 
 Args: who=tx|all (default tx)  n=3 (reboot cycles per radio)  secs=3 (TX hold per over)
 """
@@ -41,6 +47,8 @@ RX_REQUIRED = False
 ALL_MEMBERS = lambda args: args.get("who", "tx") == "all"   # the matrix drives every member: all must be prepared + proven safe
 
 ROLE = re.compile(r"dmr2 role = (\d).*?over=(\d+) lease-hi=(\d+) lease-fail=(\d+)", re.S)
+LAST_DRAW = re.compile(r"last-draw=0x([0-9a-fA-F]{8})")  # `dmr2 role`: the IV_0 the last TX key-down drew (mode_dmr.inc.c)
+PER_OVER = 2                                             # V3LEASE_PER_OVER (v3lease_store.inc.c): the parity skip at most
 SENDER = re.compile(r"voice-key: tx-sender=(\d+)")     # `dmr2 stat`: the DMR ID the TX key derivation used
 SRC_ID = re.compile(r"src ID\s+(\d+)")                   # `dmrid`: the radio's DMR ID (benchctl.DMRID_RE's shape)
 
@@ -56,8 +64,11 @@ def _role(B, sid, ctx, tag):
     if not m:
         raise B.BenchError("%s: `dmr2 role` did not report over/lease-hi (an older build?):\n%s"
                            % (tag, out[-400:]))
-    r = dict(role=int(m.group(1)), over=int(m.group(2)), hi=int(m.group(3)), fail=int(m.group(4)))
-    ctx.log("    %-22s role=%d over=%d lease-hi=%d lease-fail=%d" % (tag, r["role"], r["over"], r["hi"], r["fail"]))
+    d = LAST_DRAW.search(out)
+    r = dict(role=int(m.group(1)), over=int(m.group(2)), hi=int(m.group(3)), fail=int(m.group(4)),
+             draw=int(d.group(1), 16) if d else None)
+    ctx.log("    %-22s role=%d over=%d lease-hi=%d lease-fail=%d last-draw=%s" % (tag, r["role"], r["over"], r["hi"], r["fail"],
+            "0x%08x" % r["draw"] if r["draw"] is not None else "?"))
     return r
 
 
@@ -78,13 +89,26 @@ def _dmrid(B, sid):
 
 def cycle_verdict(c, strict):
     """One key-down + reboot cycle -> [problem]. c: before/after/resumed (dmr2 role reads), sender (tx-sender after the
-    key-down), dmrid (the radio's own). strict: exactly one draw per key-down (who=tx); else >= 1 (the matrix, #110)."""
+    key-down), dmrid (the radio's own). Every key-down takes 1 or PER_OVER indices (the slot-parity skip) and its used IV_0
+    (last-draw) is the LAST one taken, with the radio's role. strict (who=tx): the last-draw readout must be present."""
     bad, a, b, r = [], c["before"], c["after"], c["resumed"]
     drawn = b["over"] - a["over"]
     if drawn < 1:
         bad.append("%s cycle %d: the key-down drew no IV (over %d -> %d)" % (c["tag"], c["i"], a["over"], b["over"]))
-    elif strict and drawn != 1:
-        bad.append("%s cycle %d: one key-down moved over %d -> %d (expected exactly +1)" % (c["tag"], c["i"], a["over"], b["over"]))
+    elif drawn > PER_OVER:
+        bad.append("%s cycle %d: one key-down moved over %d -> %d — more than the slot-parity skip's %d"
+                   % (c["tag"], c["i"], a["over"], b["over"], PER_OVER))
+    if drawn >= 1 and b.get("draw") is not None:
+        used, role_bit = (b["draw"] >> 12) & 0x7FFFF, (b["draw"] >> 31) & 1
+        if used != b["over"] - 1:
+            bad.append("%s cycle %d: the key-down used over %d (last-draw=0x%08x), not the last index taken %d%s"
+                       % (c["tag"], c["i"], used, b["draw"], b["over"] - 1,
+                          " — the SKIPPED index went on the air" if drawn == 2 and used == b["over"] - 2 else ""))
+        if role_bit != b["role"]:
+            bad.append("%s cycle %d: last-draw=0x%08x carries role %d, the radio's role is %d"
+                       % (c["tag"], c["i"], b["draw"], role_bit, b["role"]))
+    elif drawn >= 1 and strict:
+        bad.append("%s cycle %d: `dmr2 role` gave no last-draw= (the IV the key-down used is unproven)" % (c["tag"], c["i"]))
     if r["over"] <= b["over"] - 1:
         bad.append("%s cycle %d: REBOOT RESUMED AT over=%d but over %d was already used — IV_0 REUSE"
                    % (c["tag"], c["i"], r["over"], b["over"] - 1))
@@ -101,7 +125,7 @@ def cycle_verdict(c, strict):
 
 def matrix_verdict(cycles, strict):
     """Every cycle of every radio -> (problems, draws, doubles). draws: every (sender, over) drawn; doubles: key-downs that
-    drew more than one IV (#110). The matrix property: every (sender, over) distinct, and no two radios one sender."""
+    took two indices (the slot-parity skip). The matrix property: every (sender, over) distinct, and no two radios one sender."""
     bad, draws, doubles, by_radio = [], [], 0, {}
     for c in cycles:
         bad += cycle_verdict(c, strict)
@@ -154,13 +178,15 @@ def run(ctx, args):
             cycles.append(dict(tag=tag, i=i, before=a, after=b, resumed=r, sender=snd, dmrid=dmrid))
     bad, draws, doubles = matrix_verdict(cycles, strict=(who == "tx"))
     if who == "tx":
-        ctx.log("  over indices drawn across %d reboot cycles: %s (IV_0 = role<<31 | over<<12)" % (n, [o for _, o in draws]))
+        ctx.log("  over indices taken across %d reboot cycles: %s (IV_0 = role<<31 | over<<12); %d key-down(s) took two "
+                "(the slot-parity skip — by design)" % (n, [o for _, o in draws], doubles))
     else:
         for tag, sid in radios:
             mine = [d for c in cycles if c["tag"] == tag for d in
                     [(c["sender"], o) for o in range(c["before"]["over"], c["after"]["over"])]]
             ctx.log("  %s draws (sender, over): %s" % (tag, mine))
-        ctx.log("  %d draws by %d radios; %d key-down(s) drew two IVs (#110 — distinct, noted)" % (len(draws), len(radios), doubles))
+        ctx.log("  %d indices taken by %d radios; %d key-down(s) took two (the slot-parity skip, v3slot.h — by design)"
+                % (len(draws), len(radios), doubles))
     if bad:
         for m in bad:
             ctx.log("  ✗ " + m)
@@ -169,7 +195,7 @@ def run(ctx, args):
         return 1
     if who == "tx":
         ctx.log("  VERDICT: PASS — %d key-downs, %d reboots: every IV_0 distinct, every reboot resumed above "
-                "all used indices, role kept, lease-fail 0" % (n, n))
+                "all used indices, each used IV the last index taken with the role, role kept, lease-fail 0" % (n, n))
     else:
         ctx.log("  VERDICT: PASS — %d radios x %d cycles: every (sender, IV_0) distinct (%d draws), every reboot resumed "
                 "above its radio's used overs, each radio keyed as its own DMR ID, no two radios one sender" % (len(radios), n, len(draws)))
@@ -183,16 +209,32 @@ def _selftest():
         nonlocal ok
         if not c:
             print("  FAIL %s" % what); ok = False
-    def rd(over, hi, role=1, fail=0): return dict(role=role, over=over, hi=hi, fail=fail)
-    def cyc(tag, i, o0, o1, res, sender, dmrid, hi=None, role_after=1, fail=0):
-        return dict(tag=tag, i=i, before=rd(o0, o0), after=rd(o1, o1 if hi is None else hi, fail=fail),
-                    resumed=rd(res, 0, role=role_after), sender=sender, dmrid=dmrid)
+    def rd(over, hi, role=1, fail=0, draw=None): return dict(role=role, over=over, hi=hi, fail=fail, draw=draw)
+    def iv(role, over): return (role << 31) | ((over & 0x7FFFF) << 12)
+    def cyc(tag, i, o0, o1, res, sender, dmrid, hi=None, role_after=1, fail=0, used=None, role_iv=1):
+        # used: the over the key-down's IV carried (default: the last index taken, as the firmware does)
+        return dict(tag=tag, i=i, before=rd(o0, o0), resumed=rd(res, 0, role=role_after), sender=sender, dmrid=dmrid,
+                    after=rd(o1, o1 if hi is None else hi, fail=fail, draw=iv(role_iv, o1 - 1 if used is None else used)))
     good = [cyc("tx", 1, 10, 11, 11, 501, 501), cyc("tx", 2, 11, 12, 12, 501, 501),
-            cyc("rx", 1, 10, 11, 11, 502, 502), cyc("rx", 2, 11, 13, 13, 502, 502)]   # equal IVs across radios, one #110 double
+            cyc("rx", 1, 10, 11, 11, 502, 502), cyc("rx", 2, 11, 13, 13, 502, 502)]   # equal IVs across radios, one parity skip (+2)
     bad, draws, dbl = matrix_verdict(good, strict=False)
     check(bad == [] and len(draws) == 5 and dbl == 1, "a healthy matrix passes, with equal IVs on two senders and one double (%s)" % bad)
     check(matrix_verdict(good[:2], strict=True)[0] == [], "a healthy single radio passes strict")
-    check(matrix_verdict([good[3]], strict=True)[0] != [], "★ strict: a double draw fails who=tx (its exact contract)")
+    check(matrix_verdict([good[3]], strict=True)[0] == [], "the slot-parity skip (+2, the second index used) passes strict")
+    for what, cs in (
+            ("three indices for one key-down (more than the parity skip)", [cyc("tx", 1, 10, 13, 13, 501, 501)]),
+            ("the SKIPPED index on the air (used = after-2)", [cyc("tx", 1, 11, 13, 13, 501, 501, used=11)]),
+            ("an IV for an index never taken", [cyc("tx", 1, 10, 11, 11, 501, 501, used=9)]),
+            ("an IV carrying the other radio's role", [cyc("tx", 1, 10, 11, 11, 501, 501, role_iv=0)]),
+            ("no last-draw readout under who=tx", [dict(good[0], after=dict(good[0]["after"], draw=None))])):
+        check(matrix_verdict(cs, strict=True)[0] != [], "★ R-C3 strict: the verdict catches %s" % what)
+    check(matrix_verdict([dict(good[0], after=dict(good[0]["after"], draw=None))], strict=False)[0] == [],
+          "the matrix tolerates a build without last-draw (the readout is checked when present)")
+    line = ("dmr2 role = 0 (v3 IV_0 bit31; the two radios MUST differ; persisted) assigned=yes refused=0 clock-refused=0 "
+            "over=3844 lease-hi=3857 lease-fail=0 last-draw=0x00f03000 vtx-iv0=0x00f03000")      # a real reply (12-02)
+    m, d = ROLE.search(line), LAST_DRAW.search(line)
+    check(m and d and int(m.group(2)) == 3844 and (int(d.group(1), 16) >> 12) == 3843,
+          "ROLE + LAST_DRAW parse a real `dmr2 role` (used over 3843 = over-1)")
     for what, cs in (
             # disjoint overs, so ONLY the one-sender-per-radio rule can catch it (no (sender, over) repeats yet — the IVs
             # would collide later); with equal overs the repeat rule would catch it first and hide a broken check (R-C5)

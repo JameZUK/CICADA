@@ -374,6 +374,7 @@ static uint8_t g_ctlb_pwr = CTLB_PWR_AUTO;   /* 0 = AUTO; 1..5 = FIXED level+1 (
 /* The power level (0..4 = Very Low..Turbo, txpower.h) for try number `step` (0 = first) under the current policy. */
 static int pair_low_power(void);   /* pair_wire.inc.c (later): pairing traffic (the exchange + the joiner's linger) */
 static uint8_t pair_rung_base(void);   /* pair_wire.inc.c: where this radio's pairing ladder stands (ACKs + handover continue it) */
+static void pair_heard_at(uint8_t pos); /* pair_wire.inc.c: a pairing message's try at ladder position `pos` was ACKed — hold it */
 #ifndef CTLB_FAULT_PAIR_FROM_ZERO      /* R-C3: the ACKs and the handover restart the ladder at 0 -> ctlbursttxhost FAILS */
 #define CTLB_PAIR_BASE() pair_rung_base()
 #else
@@ -411,6 +412,27 @@ static uint8_t ctlb_ack_pl1(uint32_t peer, uint8_t ns)
 }
 static int ctlb_tx_message(const uint8_t *msg, unsigned len, uint32_t dst, uint32_t src, int group)
 { return ctlb_tx_over(msg, len, dst, src, group, 0, 0u, ctlb_next_ns(), (uint8_t)(ctlb_level_oneshot() + 1u), 0, 0u); }
+/* A one-shot message aired twice (#176): the same bytes under the same N(S), the second airing carrying fresh parity rows
+ * (ctlb_v2_row, airing 1) — never a copy of the first. A group send is unacknowledged, so the sender cannot know who lost
+ * it. A receiver that held part of the first airing adds the second's rows to it, by its header's retry
+ * (ctlb_v2_rx_header) or, that header lost, by the rows' CRC against the identity it holds, and decodes from the two
+ * together. One that took the first does not act on the second (AESFH_RW_DUP when it decodes it); one that applied a
+ * new plan seldom decodes it (2 of 17, 2026-12-12: it leaves the channel). Bench (61 Send to Net sends, 2026-12-11/12):
+ * a member lost the chunk in 11 (rx 9, m2 2, m3 0); the one loss captured byte for byte held 5 of the 6 rows it needed.
+ * Same level both times (ctlb_level_oneshot). Returns the first airing's verdict: the second is extra, not a condition. */
+static int ctlb_tx_message_twice(const uint8_t *msg, unsigned len, uint32_t dst, uint32_t src, int group)
+{
+    const uint8_t ns = ctlb_next_ns(), pl1 = (uint8_t)(ctlb_level_oneshot() + 1u);
+    if (!ctlb_tx_over(msg, len, dst, src, group, 0, 0u, ns, pl1, 0, 0u)) return 0;
+#if defined(CTLB_FAULT_TWICE_NEW_NS)      /* R-C3: the second airing is a new message -> ctlbursttxhost t_twice FAILS */
+    (void)ctlb_tx_over(msg, len, dst, src, group, 0, 0u, ctlb_next_ns(), pl1, 0, 1u);
+#elif defined(CTLB_FAULT_TWICE_SAME_ROWS) /* R-C3: the second airing repeats the first's rows -> ctlbursttxhost t_twice FAILS */
+    (void)ctlb_tx_over(msg, len, dst, src, group, 0, 0u, ns, pl1, 0, 0u);
+#else
+    (void)ctlb_tx_over(msg, len, dst, src, group, 0, 0u, ns, pl1, 0, 1u);
+#endif
+    return 1;
+}
 /* A retried control exchange is a ctl_xch job: the engine applies ctlb_level_for(try) itself (XCH_PWR_POLICY). */
 /* The same over at an explicit power code (0 / level+1 / PL1_PAIR), bypassing the policy: the exchange engine's one
  * send — pairing (its ladder) and a Radio Check reply (it mirrors the level the PING says it was sent at). */
@@ -470,10 +492,18 @@ static uint8_t ctlb_arq_pl1(uint8_t upto, uint8_t step)
 typedef struct {
     uint8_t  active, left, len, ns;   /* ns: this message's N(S) — kept across its resends, like stock */
     uint8_t  upto;                    /* its power ceiling (CTLB_UPTO_POLICY = the normal ramp) */
+    uint8_t  pos;                     /* a pairing message: the ladder position its latest try keyed at (#165) */
     uint8_t  msg[CTLB_MAX_MSG];
     uint32_t dst, due_ms;
 } ctlb_arq_t;
 static ctlb_arq_t g_ctlb_arq;
+/* The over-power code for try `step` of the message under ARQ; a pairing message's try also records its ladder position,
+ * held on its ACK (#165). */
+static uint8_t ctlb_arq_try_pl1(uint8_t step)
+{
+    if (g_ctlb_arq.upto == CTLB_UPTO_PAIR) g_ctlb_arq.pos = (uint8_t)pair_try_pos(CTLB_PAIR_BASE(), step);
+    return ctlb_arq_pl1(g_ctlb_arq.upto, step);
+}
 /* One message under ARQ at a time, in order. Stock has one send slot (its SMS app sends the next
  * message only after the current one ends — ACK or give-up). A plan handover is several messages (advert,
  * then chunks) that must arrive in order — a chunk before its advert is dropped by the joiner — so the
@@ -517,6 +547,18 @@ static uint32_t g_ctlb_ptt_held;                /* presses during which a contro
 #define CTLB_RXBURST_HOLD_MAX_MS 20000u
 static uint32_t g_ctlb_burstheld, g_ctlb_burstheld_expired;   /* runs a keyer waited out / runs keyed at the bound */
 static uint32_t g_ctlb_burstheld_run, g_ctlb_burstexp_run;    /* the run (its start stamp) each was counted for */
+/* AN ACK DUE BACK (#168). Every try of a message under ARQ (its first send, each resend) is answered at the receiver's end
+ * of call, so the answer is on its way as this radio un-keys, and not yet a burst it can see: measured, a radio keys its
+ * ACK 0-0.33 s after the over it answers ends (n=104 ACKs, p99 0.32 s, 2026-12-10), and the ACK's own key-up is ~0.16 s
+ * more before its first burst reaches the router. A keyer that fell due during the try keyed on the first free tick and
+ * stepped on that ACK: a pairing CONFIRM re-air keyed 70 ms after a handover try, the joiner's ACK was lost, and a message
+ * already delivered was tried again (2 of 22 re-keys, s_f165a/c). So for CTLB_ACK_WIN_MS after a try, while its message
+ * is still unanswered, the bracket holds every keyer; the ACK ends the hold (the active flag drops), and once its bursts
+ * arrive the burst hold above covers it. Stock's confirmed data waits for its response before sending anything else
+ * (R-R6). 1 s covers the measured ~0.55 s with room for a slower end of call; the ARQ's own resend is 7.5 s away. */
+#define CTLB_ACK_WIN_MS 1000u
+static uint32_t g_ctlb_ackwin_tk;                     /* when the last try of the message under ARQ un-keyed (0 = none) */
+static uint32_t g_ctlb_ackheld, g_ctlb_ackheld_win;   /* tries whose ACK window held a keyer / the window counted last */
 static uint32_t g_ctlb_rxheld, g_ctlb_rxheld_expired;   /* holds begun by an open RX transaction / holds that reached the bound */
 static uint32_t g_ctlb_rxhold_t0;
 static uint8_t  g_ctlb_rxholding;                       /* 0 = none, 1 = holding, 2 = bound reached (keying allowed, counted once) */
@@ -576,6 +618,12 @@ static int  ctlb_key_begin(void)
           if (g_ctlb_burstexp_run != run) { g_ctlb_burstexp_run = run; g_ctlb_burstheld_expired++; }
       } }
 #endif
+#ifndef CTLB_FAULT_KEYS_OVER_ACK      /* R-C3: the ACK window gone -> ctlbursttxhost t_ack_window FAILS */
+    if (g_ctlb_arq.active && g_ctlb_ackwin_tk && (uint32_t)(k_ticks - g_ctlb_ackwin_tk) < CTLB_ACK_WIN_MS) {
+        if (g_ctlb_ackheld_win != g_ctlb_ackwin_tk) { g_ctlb_ackheld_win = g_ctlb_ackwin_tk; g_ctlb_ackheld++; }
+        k_mutex_unlock(&g_bus); return 0;
+    }
+#endif
     /* nor outside DMR: refused here, every bracketed caller keeps its work due — past this point it is spent */
 #ifndef CTLB_FAULT_BRACKET_KEYS_IN_ANALOG     /* R-C3 */
     if (g_mode != MODE_DMR) {
@@ -607,9 +655,11 @@ static int ctlb_arq_load_and_send(const uint8_t *msg, unsigned len, uint32_t dst
     g_ctlb_arq.len = (uint8_t)len; g_ctlb_arq.dst = dst; g_ctlb_arq.ns = ctlb_next_ns(); g_ctlb_arq.upto = upto;
     g_ctlb_arq.left = (uint8_t)CTLB_ARQ_ATTEMPTS; g_ctlb_arq.active = 1;
     g_ctlb_arq_sent++;
+    g_ctlb_ackwin_tk = 0;                                   /* a new message: the last one's window is not its own (#168) */
     { int ok = ctlb_tx_over(msg, len, dst, g_dmr_id, 0, 0, 0u, g_ctlb_arq.ns,
-                            ctlb_arq_pl1(upto, 0), 0, 0u);   /* first try: the first level (pairing ladder), airing 0 */
+                            ctlb_arq_try_pl1(0), 0, 0u);   /* first try: the first level (pairing ladder), airing 0 */
       g_ctlb_arq.due_ms = k_ticks + CTLB_ARQ_RETRY_MS;      /* stamped after the over, like stock's re-arm */
+      if (ok) g_ctlb_ackwin_tk = k_ticks ? k_ticks : 1u;   /* its ACK is on the way: nothing keys over it (#168) */
 #ifdef CTLB_FAULT_FIRST_FAIL_REFUSES     /* R-C3: the first over's result returned -> ctlbursttxhost FAILS */
       return ok; }
 #else
@@ -670,8 +720,17 @@ static void ctlb_arq_service(void)
         /* An ACK completes the pending message only if it echoes that message's N(S). Stock does not
          * check (one message ever in flight); the in-order queue here can have a late ACK for message k arrive
          * while k+1 is pending, and crediting it would mark k+1 delivered when it never arrived. */
-        else if (g_ctlb_arq.active && e.src == g_ctlb_arq.dst && e.cls == CTLB_RESP_ACK_CLS && e.ns == g_ctlb_arq.ns)
-             { g_ctlb_arq.active = 0; g_ctlb_arq_acked++; }
+        else if (g_ctlb_arq.active && e.src == g_ctlb_arq.dst && e.cls == CTLB_RESP_ACK_CLS && e.ns == g_ctlb_arq.ns) {
+            g_ctlb_arq.active = 0; g_ctlb_arq_acked++;
+            /* A pairing message's ACK names the rung that reached the peer: the latest try's (an ACK comes back in about a
+             * second, a resend 7.5 s after the try; a late ACK holds the louder rung, so the next message keys no quieter than
+             * what was heard). Held, so the next message — the plan's next chunk — starts there, not back at the bottom of the
+             * ladder (#165, HW 2026-12-10 s_f165c: the weaker sender's advert was ACKed at its 8/8 try after a lost 5/8 one in
+             * 15 of 18 re-keys; its chunk went through first time 12/12 held, 5/7 when sent back at 5/8). */
+#ifndef CTLB_FAULT_PAIR_ACK_NO_HOLD      /* R-C3: the next message starts back at the bottom -> ctlbursttxhost t_power FAILS */
+            if (g_ctlb_arq.upto == CTLB_UPTO_PAIR) pair_heard_at(g_ctlb_arq.pos);
+#endif
+        }
         else g_ctlb_resp_other++;               /* NACK/SACK, or nothing pending: stock's resend is timer-driven */
     }
     if (g_ctlb_resp_due.pend) {
@@ -723,13 +782,14 @@ static void ctlb_arq_service(void)
     if (g_ctlb_arq.active && (int32_t)(k_ticks - g_ctlb_arq.due_ms) >= 0) {
         if (g_ctlb_arq.left <= 1u) { g_ctlb_arq.active = 0; g_ctlb_arq_failed++; gave_up = 1; }   /* stock: budget -> 0, give up */
         else if (ctlb_key_begin()) {
-            g_ctlb_arq.left--; g_ctlb_arq_resends++;
-            (void)ctlb_tx_over(g_ctlb_arq.msg, g_ctlb_arq.len, g_ctlb_arq.dst, g_dmr_id, 0, 0, 0u,
+            g_ctlb_arq.left--; g_ctlb_arq_resends++; g_ctlb_ackwin_tk = 0;
+            if (ctlb_tx_over(g_ctlb_arq.msg, g_ctlb_arq.len, g_ctlb_arq.dst, g_dmr_id, 0, 0, 0u,
                                g_ctlb_arq.ns,            /* the SAME N(S): stock rolls its counter back */
                                /* one level up per resend (left was just decremented: 1st resend = step 1) */
-                               ctlb_arq_pl1(g_ctlb_arq.upto, (uint8_t)(CTLB_ARQ_ATTEMPTS - g_ctlb_arq.left)), 0,
+                               ctlb_arq_try_pl1((uint8_t)(CTLB_ARQ_ATTEMPTS - g_ctlb_arq.left)), 0,
                                /* its airing: resend n carries fresh parity rows (#146), the receiver adds them up */
-                               (uint8_t)(CTLB_ARQ_ATTEMPTS - g_ctlb_arq.left));
+                               (uint8_t)(CTLB_ARQ_ATTEMPTS - g_ctlb_arq.left)))
+                g_ctlb_ackwin_tk = k_ticks ? k_ticks : 1u;   /* this try's ACK is on the way (#168) */
             g_ctlb_arq.due_ms = k_ticks + CTLB_ARQ_RETRY_MS;
             ctlb_key_end();
         }

@@ -22,7 +22,7 @@
  * term. The packed (term<<16)|seq exists only where it is needed — the digest and the wire — and is always computed,
  * never stored. */
 /* fwd: bandplan_wire.inc.c, same TU, included later — the `plan advert|push` commands below drive
- * it, and it drives bp_serialise()/bp_version() from here. Functions only, per the amalgamation. */
+ * it, and it drives bp_serialise_of()/bp_version() from here. Functions only, per the amalgamation. */
 static int  bpw_advert(void);
 static int  bpw_net_request(void);           /* `plan push` = the Hop Plan page's Send to Net: one request, one sender */
 static void bpw_report(void);
@@ -35,11 +35,12 @@ static ms_state g_ms;
 static uint32_t bp_version(void){ return ms_version(g_bp_term, g_bp_seq); }   /* the selected channel's plan */
 /* The bytes two radios' digests cover: the channel's net (hop_net: frequency + colour code) and its plan. A plan can
  * therefore only be adopted — or compared — by a radio on the same channel net (bpw_deserialise checks the net first). */
-static uint32_t bp_blob(uint8_t *out, uint32_t max){
+static uint32_t bp_blob_of(const bandplan_t *p, uint8_t *out, uint32_t max){
     if(max < 4u) return 0u;
     nv_put32(out, hop_net());
-    return 4u + bp_serialise(out + 4u, max - 4u);
+    return 4u + bp_serialise_of(p, out + 4u, max - 4u);
 }
+static uint32_t bp_blob(uint8_t *out, uint32_t max){ return bp_blob_of(&g_bp, out, max); }   /* the live plan's */
 
 /* Load. Two records: the radio's (mastership; NVO_BPS) and the selected channel's plan (bpc_select: its own record, else
  * the base copy — validated, refused whole). A first boot on erased flash: no record = no plan, nobody master.
@@ -80,7 +81,8 @@ static void bandplan_load(int boot)
 #ifndef BPS_FAULT_RUNTIME_TERM_BACK     /* R-C3 */
     if(boot == 0){
         const uint32_t was = ((uint32_t)lt << 16) | ls, stored = bp_version();
-        if(was > stored){ g_bp = live; g_bp_term = lt; g_bp_seq = ls; g_hop_mode = hm; g_bps_kept_live++; return; }
+        if(was > stored){ k_mutex_lock(&g_bus); g_bp = live; g_bp_term = lt; g_bp_seq = ls; g_hop_mode = hm; k_mutex_unlock(&g_bus);
+                          g_bps_kept_live++; return; }   /* the hop set changes under g_bus (#179) */
         if(was == stored){ g_bps_loaded++; return; }
     }
 #endif
@@ -195,7 +197,25 @@ static void bp_menu_digest(char *out)                    /* "A1B2C3D4" — t_ui:
     *out = 0;
 }
 
+#include "plan_edit.inc.c"   /* plan_edit() + plan_save_bumped() + the draft (#111): the console's and the Hop Plan page's one edit and save */
+
 /* ---- `plan` — inspect and edit the band plan ------------------------------------------------- */
+/* one line per range of a plan: the live plan's as `  [i] ON ...`, a held draft's (#111) as `  draft i: ON ...` — no
+ * brackets, so no parser of the live lines (pairota RANGE_RE is unanchored) can read a draft range as a live one */
+static void plan_show_ranges(const bandplan_t *p, int draft)
+{
+    for(uint32_t i = 0; i < p->n && i < BP_MAX_RANGES; i++){
+        uint32_t top = p->r[i].base_kHz*1000u + (uint32_t)(p->r[i].count-1u)*p->r[i].step_Hz;
+        int re = bp_range_check(&p->r[i]);
+        if(draft){ puts_("  draft "); putdec(i); puts_(": "); } else { puts_("  ["); putdec(i); puts_("] "); }
+        puts_(p->r[i].on ? "ON  " : "off ");
+        putdec(p->r[i].base_kHz); puts_(".."); putdec(top/1000u); puts_(" kHz  @");
+        putdec(p->r[i].step_Hz); puts_(" Hz  x"); putdec(p->r[i].count);
+        puts_(bp_band_of(p->r[i].base_kHz) == 1 ? "  VHF" : "  UHF");
+        if(re != BP_OK){ puts_("  Warning: "); puts_(bp_why(re)); }
+        putc_('\n');
+    }
+}
 static void plan_show(void)
 {
     uint32_t which = 0; int e = bp_check(&which);
@@ -213,17 +233,7 @@ static void plan_show(void)
     puts_(g_bp.flags & BP_F_OVERS ? "  band=overs" : "  band=live");   /* the plan's Band Change (in its digest) — last, so
                                                                        * the recipes' `ranges= hopset N=` parsers read on unchanged */
     putc_('\n');
-    for(uint32_t i = 0; i < g_bp.n && i < BP_MAX_RANGES; i++){
-        uint32_t top = g_bp.r[i].base_kHz*1000u + (uint32_t)(g_bp.r[i].count-1u)*g_bp.r[i].step_Hz;
-        int re = bp_range_check(&g_bp.r[i]);
-        puts_("  ["); putdec(i); puts_("] ");
-        puts_(g_bp.r[i].on ? "ON  " : "off ");
-        putdec(g_bp.r[i].base_kHz); puts_(".."); putdec(top/1000u); puts_(" kHz  @");
-        putdec(g_bp.r[i].step_Hz); puts_(" Hz  x"); putdec(g_bp.r[i].count);
-        puts_(bp_band_of(g_bp.r[i].base_kHz) == 1 ? "  VHF" : "  UHF");
-        if(re != BP_OK){ puts_("  Warning: "); puts_(bp_why(re)); }
-        putc_('\n');
-    }
+    plan_show_ranges(&g_bp, 0);
     /* Say it at configure time, not after a call. Every range is individually legal — the straddle check only forbids
      * one range crossing the divide — so a plan spanning both bands is one the editor accepts, and the per-range
      * VHF/UHF labels above are the ingredients, not the conclusion. */
@@ -246,11 +256,19 @@ static void plan_show(void)
     puts_(" loaded="); putdec(g_bps_loaded);
     puts_(" rejected="); putdec(g_bps_rejected);
     puts_(" savefail="); putdec(g_bps_savefail);      /* a save whose read-back did not match */
-    puts_("  store=nand\n");
-    puts_("  plan show|load|add <base_kHz> <step_Hz> <count>|on <i>|off <i>|del <i>|clear|save|net [send]\n");
+    puts_("  store=nand  drafts-sent="); putdec(g_bp_drafts_sent); putc_('\n');
+    /* LAST, and in tokens of its own (no `ranges=` / `digest=` / `[i]`): every parser of the lines above reads the
+     * live plan, the one the radio hops, exactly as before (#111) */
+    if(plan_draft_held()){
+        const bandplan_t *d = &g_bp_draft.bp;
+        uint32_t on = 0u; for(uint32_t i = 0; i < d->n && i < BP_MAX_RANGES; i++) if(d->r[i].on) on += d->r[i].count;
+        puts_("  DRAFT NOT SENT: draft-n="); putdec(d->n); puts_(" draft-N="); putdec(on);
+        puts_(d->flags & BP_F_OVERS ? " band=overs" : " band=live");
+        puts_(" — this radio hops the plan above until `plan push` (Send to Net) airs the draft; then it switches\n");
+        plan_show_ranges(d, 1);
+    }
+    puts_("  plan show|load|add <base_kHz> <step_Hz> <count>|on <i>|off <i>|del <i>|clear|local|save|push|net [send]\n");
 }
-
-#include "plan_edit.inc.c"   /* plan_edit() + plan_save_bumped(): the console's and the Hop Plan page's one edit and save */
 
 static void cmd_plan(int argc, char *argv[])
 {
@@ -272,6 +290,7 @@ static void cmd_plan(int argc, char *argv[])
          * stored ranges and the pairing's confirm would then save those under the handover's version */
         if(g_pend.pending){ puts_("plan load: REFUSED — a pairing is undecided (it finishes by itself, or `pair cancel`)\n"); return; }
         uint32_t l = g_bps_loaded, r = g_bps_rejected, kl = g_bps_kept_live;
+        if(plan_draft_drop()) puts_("the unsent DRAFT is dropped\n");   /* the radio goes back to what it stored (#111) */
         bandplan_load(argc > 2 && streq(argv[2], "stored") ? 2 : 0);   /* `plan load stored` = the teardown's undo */
         puts_(g_bps_kept_live != kl ? "kept the live plan — it is NEWER than the stored one (the stored record is older)\n" :
               g_bps_loaded != l ? "plan loaded from flash\n" : g_bps_rejected != r ?
@@ -287,19 +306,27 @@ static void cmd_plan(int argc, char *argv[])
         r.base_kHz = b; r.step_Hz = st; r.count = (uint16_t)n; r.on = 1u; r._pad = 0u;
         int e = plan_edit(PLAN_ED_ADD, 0u, &r);   /* the one edit (the menu's Hop Plan page calls it too) */
         if(e != BP_OK){ puts_("REFUSED: "); puts_(bp_why(e)); putc_('\n'); return; }
-        puts_("added as slot "); putdec(g_bp.n - 1u); putc_('\n'); plan_show(); return;
+        puts_("added as slot "); putdec(plan_shown()->n - 1u); putc_('\n'); plan_show(); return;
     }
     if((streq(s,"on") || streq(s,"off") || streq(s,"del")) && argc > 2){
         uint32_t i = parse_dec(argv[2],MP_DEC_BAD);   /* a bad token is no slot, not slot 0 */
-        if(i == MP_DEC_BAD || i >= g_bp.n){ puts_("no such slot (decimal slot number)\n"); return; }
+        if(i == MP_DEC_BAD || i >= plan_shown()->n){ puts_("no such slot (decimal slot number)\n"); return; }
         (void)plan_edit(streq(s,"del") ? PLAN_ED_DEL : streq(s,"on") ? PLAN_ED_ON : PLAN_ED_OFF, i, 0);   /* the one edit */
         plan_show(); return;
     }
     if(streq(s,"clear")){
-        for(unsigned i = 0; i < BP_MAX_RANGES; i++){ g_bp.r[i].base_kHz=0; g_bp.r[i].step_Hz=0;
-                                                     g_bp.r[i].count=0; g_bp.r[i].on=0; g_bp.r[i]._pad=0; }
-        g_bp.n = 0; g_bp.flags = 0u; g_hop_ctr = 0; g_hop_mode = 0;   /* the policy goes with the ranges */
-        puts_("plan cleared (hop back to LIST mode)\n"); return;
+        /* the one edit too: on a master in a net it clears the draft, and the radio hops on (#111) */
+        (void)plan_edit(PLAN_ED_CLEAR, 0u, 0);
+        if(!plan_draft_held()){ puts_("plan cleared (hop back to LIST mode)\n"); return; }
+        puts_("plan cleared in the DRAFT — this radio hops on until `plan push`\n"); plan_show(); return;
+    }
+    /* `plan local` — the bench's: this radio hops the held draft now, unsaved and unsent (plan_draft_local); the net is
+     * not told. Not while a pairing is undecided (its confirm saves the plan the handover installed). */
+    if(streq(s,"local")){
+        if(pair_pending() || pwz_active()){ puts_("plan local: REFUSED — a pairing is undecided\n"); return; }
+        puts_(plan_draft_local() ? "the DRAFT is live on THIS radio only — unsaved, unsent; `plan load stored` undoes it\n"
+                                 : "no draft held — the plan shown is already the live one\n");
+        plan_show(); return;
     }
     /* ---- mastership: the console surface (the menu's Take Master is bp_force_master; the over-the-air grant is
      * bandplan_wire's). It also lets the bench exercise the FSM directly. */
@@ -380,6 +407,9 @@ static void cmd_plan(int argc, char *argv[])
         if(g_pend.pending){ puts_("plan NOT saved: a pairing is undecided (it finishes by itself, or `pair cancel`)\n"); return; }
         /* not mid-call: saves stay off the call path */
         if(rid_busy()){ puts_("plan NOT saved: a call is up; try after the call\n"); return; }   /* a NAND program (IRQs on) */
+        /* a held draft is saved by its Send to Net, under the version it is sent with (#111); a save of the live plan now
+         * would bump that version and leave the draft an edit of a plan the net no longer has */
+        if(plan_draft_held()){ puts_("plan NOT saved: the edits are a DRAFT for the net — `plan push` sends AND saves them\n"); return; }
         /* the bump, the save and its undo are plan_save_bumped() (above): the menu's Hop Plan page saves through it too */
         const uint32_t sf0 = g_bps_savefail;   /* a refusal vs a failed write (the previous plan stays stored) */
         const int sv = plan_save_bumped();

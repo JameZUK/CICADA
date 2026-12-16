@@ -66,6 +66,10 @@ QUIET: nothing is sent to the receiver from QUIET_S before the unkey until the t
       keyat=<ms>[,<ms>...] — each over's sender key goes out at this offset from the next key-slot edge (host UTC; the
       edge is the first 8 s dwell start past a 30 s mark: voice_key_slot's rule),
       cycling the list: with headkey=1 a late joiner whose key-down estimate straddles the boundary (the IV's slot bit case).
+      keyedge=<ms>[,<ms>...] — each over keyed so the SENDER's next FH dwell edge lands <ms> after its key (DECIMAL; read
+      from its own `hop` edge-in= straight before, anchored on the command's send time), cycling the list. For a change of
+      the slow-FH channel at a chosen point of an over: e.g. with the fade hook, inside the visit a faded call comes back in
+      (#200). Not with keyat=.
       key=button — the SENDER keys through the FRONT-PANEL path (`ptt sim <ms>`: the ONE PTT reader -> radio_over
       -> dmr_over) instead of `dmr2 tx`, so the front-panel path is scored (R-U1). txpat 6 still applies: both paths
       share dmr_relay_encrypt. ENC ARMS ONLY: the button follows the radio's own encryption setting, so a `clear` arm
@@ -81,7 +85,10 @@ QUIET: nothing is sent to the receiver from QUIET_S before the unkey until the t
       arrived short), MISSED 1/2 (it never arrived), SPLIT (an over broke into two), NONE (nothing arrived). On a burst-FH
       arm every pair also logs both radios' channel before the press and their `hop burst` retune traces after it.
       rekey_hold=<ms1>[,<ms2>] — the two presses' holds instead of secs= each: short presses are the case that must be
-      OK, and UNEQUAL holds (e.g. 1500,2500) let the receiver's capture say WHICH over arrived. With rxcap=1 the
+      OK, and UNEQUAL holds (e.g. 1500,2500) let the receiver's capture say WHICH over arrived when it delivered only one:
+      the run is an over only if it fits that over's air span (stamped x 20 ms), so a lone run that fits both is '?'
+      and the counters' verdict stands (#188; a fade that cuts the longer over must leave it longer than the shorter
+      over's span, or the run is '?'). With rxcap=1 the
       receiver's raw capture runs across the pair (rxcap_rekey_<pair>.txt): its delivery bursts (start, length, count,
       SCT event tags); keep ms1 + ms2 under ~4.5 s so both overs fit the 256-sub-frame ring.
       taps=<ms>,<gap>,<ms>[,<gap>,<ms>...][/<schedule>...] (needs key=button) — A HUMAN ON THE BUTTON (very short clicks,
@@ -130,9 +137,6 @@ QUIET: nothing is sent to the receiver from QUIET_S before the unkey until the t
       bfh=0 forces burst FH OFF (`hop burst off`): the slow-FH control on a channel whose own setting is Burst FH.
       net2=<kHz>[,<cc>] (DECIMAL) — the FH arms put the RX radio on ANOTHER channel (that frequency and/or colour
       code) after `hop on`: each channel is its own net, so nothing should be heard; put back after every FH arm.
-      clpark=<0|1> — the FH arms run with the burst-FH CARRIER-LOST PARK forced OFF/ON (the bench override
-      `hop burst clpark off|on`, RAM only, dropped with `hop burst chan` like conceal=; refused on firmware without it);
-      absent = the radios' own setting (On). Its A/B: the receiver's carrier-ended / fw-expired per re-key pair.
       Every over / pair / burst also reports `garble`: frames the receiver PLAYED (speaker open) that were not
       the sender's (undecrypted audio) and the longest unbroken run of them ("?" on firmware without it).
       conceal=<0|1> — the FH arms run with burst-FH concealment forced OFF/ON (the bench override `hop burst conceal
@@ -624,18 +628,30 @@ def _rekey_clusters(txt, split_ms=300):
     return out
 
 
-def _rekey_which(clusters, hold1_ms, hold2_ms, min_n=10):
-    """Which press each delivery cluster was: two or more real clusters -> in time order; ONE -> the hold its
-    duration is nearer to, but only when the holds differ by >= 600 ms (equal holds cannot tell them apart: '?').
-    Clusters of < min_n sub-frames are junk, not an over. -> a label per real cluster, e.g. ['1', '2'] or ['2']."""
+REKEY_RUN_SLACK_MS = 100   # a delivery run (first..last sub-frame) against the over's air span, per stamped x 20 ms:
+                           # the last 60 ms burst's three sub-frames share one stamp, plus the receiver's tick jitter
+
+
+def _rekey_which(clusters, per1, per2, min_n=10):
+    """Which press each delivery cluster was: two or more real clusters -> in time order. ONE -> the over it CAN be,
+    by what the sender could have aired: a run lasts no longer than its over's air span (per x 20 ms: the sender stamps
+    one sub-frame per 20 ms, including the ~240 ms it keeps airing after the release). No sub-frame count is checked:
+    sub-frames arrive at most three per 60 ms burst, so a run inside the span cannot carry more than its over stamped
+    (+ the last burst). Exactly one over fits -> that over; both or neither -> '?'.
+    Never the press its length is NEARER to (#188): a 2.5 s first over cut by a fade at 1.7 s delivered 1800-1920 ms,
+    nearer the 1.5 s second press, and was called over 2 in 4 of 6 lone runs (s_f70b, 2026-12-13). Those runs sit only
+    60-180 ms past over 2's 1740 ms span, so a run inside a span stays '?' rather than be guessed.
+    per1 / per2: sub-frames stamped in over 1 / 2 (unknown -> '?'). Clusters of < min_n sub-frames are junk, not an
+    over. -> a label per real cluster, e.g. ['1', '2'], ['1'] or ['?']."""
     real = [c for c in clusters if c["n"] >= min_n]
     if len(real) >= 2:
         return [str(i + 1) for i in range(len(real))]
     if len(real) == 1:
-        if abs(hold1_ms - hold2_ms) < 600:
+        c = real[0]
+        if not per1 or not per2 or per1 <= 0 or per2 <= 0:
             return ["?"]
-        d = real[0]["dur"]
-        return ["1" if abs(d - hold1_ms) < abs(d - hold2_ms) else "2"]
+        fits = [o for o, per in (("1", per1), ("2", per2)) if c["dur"] <= per * 20 + REKEY_RUN_SLACK_MS]
+        return fits if len(fits) == 1 else ["?"]
     return []
 
 
@@ -647,8 +663,6 @@ REKEY_RXCTR = (("crypto-arms", r"crypto-arms=(\d+)"), ("svc-reenter", r"svc-reen
                # a free-wheel that ran out with no delivery (a call's end MISSED) and a park a heard terminator
                # made: per pair, which call ends the receiver heard
                ("fw-expired", r"fw-expired=(\d+)"), ("term-ended", r"term-ended=(\d+)"),
-               ("carrier-ended", r"carrier-ended=(\d+)"),   # parks on the SCT's carrier lost
-               ("ls-ended", r"lostsync-ended=(\d+)"),     # parks on its lost sync
                # overs this radio KEYED off the slow-FH schedule channel (its home), read on the
                # SENDER of a pair (`hop burst` home-off-sched=, with the last cur/sched pair after it)
                ("home-off", r"home-off-sched=(\d+)"),
@@ -773,7 +787,8 @@ def _rekey_pair(ctx, snd, rcv, secs, gap_ms, tag, hold=None, rxcap_path=None, tr
         txt = "\n".join(l for l in dump.splitlines() if l.startswith("RXCAP")) + "\n"
         open(rxcap_path, "w").write(txt)
         cl = _rekey_clusters(txt)
-        which = _rekey_which(cl, h1, h2)
+        per_ = sen["txp"] if sen else 0                  # stamped in the 2nd over (the 1st from it): what each over aired
+        which = _rekey_which(cl, _rekey_per1(per_, h1, h2), per_)
         n = sum(c["n"] for c in cl)
         ctx.log("      rekey %s: receiver capture %d sub-frame(s)%s in %d delivery burst(s): %s -> over(s) %s"
                 % (tag, n, " — RING FULL, a later over may be cut (VOID for which)" if n >= 256 else "", len(cl),
@@ -1009,9 +1024,9 @@ def _duel(ctx, a, b, sa, off_ms, sb, tag):
         if sh is None or seq1 is None or st[r]["seq0"] is None or not pt1 or not st[r]["pt0"]:
             ctx.log("      duel %s: ⛔ a counter on %s did not read — VOID" % (tag, r))
             return None
-        b0, b1 = BUSYSTATS.search(st[r]["pt0"].string), BUSYSTATS.search(pt1.string)   # absent on older builds -> 0, 0
+        bh_, bk_ = busy_delta(st[r]["pt0"].string, pt1.string)   # absent on older builds -> 0, 0
         fin[r] = {"show": sh, "aired": seq1 - st[r]["seq0"], "tl": tl1,
-                  "busy": [int(b1.group(k)) - int(b0.group(k)) for k in (2, 3)] if b0 and b1 else [0, 0],
+                  "busy": [bh_, bk_] if bh_ is not None else [0, 0],
                   "ptt": [int(y) - int(x) for x, y in zip(st[r]["pt0"].groups(), pt1.groups())],
                   "rx": _rekey_delta(st[r]["rx0"], rx1)}
     ov = duel_overlap(sa, off_ms + max(0, late), sb)
@@ -1054,24 +1069,41 @@ def _tap_burst(ctx, snd, rcv, sched, tag, lead=None):
     seq0 = C.txlast_seq(snd)
     st0 = PTTSTATS.search(C.B.mon(snd, "ptt stats", read_secs=6) or "")
     edge = None
+    corr = 0
+    start_in = None
     if lead is not None:                                 # time the first press <lead> ms before the sender's dwell edge
-        t0 = time.time()
-        m = EDGEIN.search(C.B.mon(snd, "hop", read_secs=6, idle_gap=1.0) or "")
-        if not m:
-            ctx.log("      taps %s: ⛔ the sender's `hop` printed no edge-in= (FH off, or firmware before it) — VOID" % tag)
-            return None
-        edge = int(m.group(1))
+        # AIMED ON THE SENDER'S OWN HOP, CORRECTED BY MEASUREMENT, STARTED BY THE RADIO'S OWN CLOCK. The radio's console
+        # does not answer while its idle dwell hop holds the bus, so a command sent into the first ~400 ms after the hop
+        # waits that long (s_f202b CTLa 2026-12-16: every press meant for +50..+103 ms went out 409-416 ms late, 5 of 5;
+        # every other one 9-16 ms late, 7 of 7). So the press is SENT TAP_PRESEND_S ahead, while the console answers,
+        # and the radio starts it (tap_sim_cmd); the `hop` read that anchors it is redone when it landed just after an
+        # edge (its reply may have waited the same way). The run's unheld presses then measure what is left
+        # (press_after_hop, tap_aim_error) and every later press is aimed by their median.
+        corr = tap_aim_correction(_TAP_AIM)
         dwell_ms = 8000                                  # FH_DWELL_S (mode_dmr.inc.c) — only to pick the NEXT edge if this one is too near
-        wait = (edge - lead) / 1000.0 - (time.time() - t0)
-        while wait < 0.2:
-            wait += dwell_ms / 1000.0
-        time.sleep(wait)
-    out = C.B.mon(snd, "ptt sim %s" % " ".join(str(x) for x in sched), read_secs=8) or ""
-    if "held for" not in out or out.count("then held") != len(sched) // 2:
+        for _try in (1, 2):
+            t0 = time.time()
+            m = EDGEIN.search(C.B.mon(snd, "hop", read_secs=6, idle_gap=1.0) or "")
+            if not m:
+                ctx.log("      taps %s: ⛔ the sender's `hop` printed no edge-in= (FH off, or firmware before it) — VOID" % tag)
+                return None
+            edge = int(m.group(1))
+            if edge <= TAP_EDGE_SETTLED_MS:
+                break
+            time.sleep(1.0)                              # read just after an edge: read again, clear of the hop
+        target = t0 + (edge - lead - corr) / 1000.0
+        while target - time.time() < TAP_PRESEND_S + 0.2:
+            target += dwell_ms / 1000.0
+        time.sleep(target - TAP_PRESEND_S - time.time())
+        start_in = int(round((target - time.time()) * 1000))
+    out = C.B.mon(snd, tap_sim_cmd(sched, start_in), read_secs=8) or ""
+    if "held for" not in out or out.count("then held") != len(sched) // 2 + (start_in is not None):
         ctx.log("      taps %s: ⛔ the sender's `ptt sim` did not take the whole schedule (%d presses; firmware before the tap "
                 "schedule?) — VOID: %s" % (tag, len(sched) // 2 + 1, " ".join(out.split())[:160]))
         C.B.mon(snd, "ptt sim 0", read_secs=6)
         return None
+    if start_in is not None:
+        time.sleep(start_in / 1000.0)                    # the press starts on the radio's clock
     time.sleep(sum(sched) / 1000.0 + 4.0)                # every press + gap, then the last un-key and the receiver's call end
     fin = _show(rcv)
     sen = _show(snd)                                     # txp = what the sender stamped in its LAST over
@@ -1087,6 +1119,7 @@ def _tap_burst(ctx, snd, rcv, sched, tag, lead=None):
                 % (tag, fin is not None, seq0, seq1, bool(st0), bool(st1)))
         return None
     d = [int(b) - int(a) for a, b in zip(st0.groups(), st1.groups())]
+    bh, bk = busy_delta(st0.string, st1.string)          # the BUSY HOLD's own count: did the press wait? (#202)
     aired = voice_aired(seq1 - seq0, d[1])               # the VOICE overs (a control over in the burst is not a press)
     rxd = _rekey_delta(rx0, rx1)                         # deltas, the per-call counters as levels
     ho1 = HOMEOFF.search(C.B.mon(snd, "hop burst", read_secs=6) or "")
@@ -1095,16 +1128,45 @@ def _tap_burst(ctx, snd, rcv, sched, tag, lead=None):
                 % (tag, int(ho1.group(1)) - int(ho0.group(1)), ho1.group(2), ho1.group(3)))
     v = _tap_verdict(n, d, aired, tap_rx_calls(fin["overs"], fin["ok"]))
     ons, ons_h, ab_h = tl_onsets(tl1)                    # the receiver's onsets in the timeline it printed after the burst
+    after_hop = None
     if lead is not None:                                 # the sender's own timeline (K .. U, its dwell hops) — timed bursts only
         _sc, stl, _shb = _rekey_rxstate(snd)
         ctx.log("      taps %s: sender timeline %s" % (tag, " ".join(stl.split()[-14:]) or "(none)"))
+        # WHERE THE FIRST PRESS LANDED against the sender's idle hop: its key is the d[1]-th from last K. K is written
+        # after the press waited for the bus (main.c panel poll -> dmr_over), so a one-press burst takes that wait off,
+        # from the `hw txlast` read above (it describes the last over: here, the only one). A press the Busy Hold held
+        # keyed late, so its K is not the press — it is reported, and never used to correct the aim.
+        aimed = (8000 - lead) % 8000
+        k_after = press_after_hop(stl, d[1]) if d[1] > 0 else None
+        bw = BUSWAIT.search(tl) if n == 1 else None
+        if k_after is None:
+            ctx.log("      taps %s: aim — no key with an idle hop before it in the sender's timeline (aimed +%d ms after"
+                    " the hop, correction %d ms) — the press's place is unread" % (tag, aimed, corr))
+        elif bh == 0:
+            after_hop = k_after - (int(bw.group(1)) if bw else 0)
+            _TAP_AIM.append(tap_aim_error(after_hop, aimed, corr))
+            ctx.log("      taps %s: aim — pressed +%d ms after the sender's idle hop (K +%d less %s; aimed +%d, correction"
+                    " %d ms; the run's aim error now %d ms from %d unheld presses)"
+                    % (tag, after_hop, k_after, ("a bus wait of %s ms" % bw.group(1)) if bw else "no bus wait read",
+                       aimed, corr, tap_aim_correction(_TAP_AIM), len(_TAP_AIM)))
+        elif bh is None:
+            after_hop = k_after
+            ctx.log("      taps %s: aim — busy counters unread (firmware before the hold): key +%d ms after the sender's idle"
+                    " hop, aimed +%d, correction %d ms — not used for the aim" % (tag, k_after, aimed, corr))
+        else:
+            after_hop = k_after
+            ctx.log("      taps %s: aim — HELD (busy-held +%d): aimed +%d ms after the sender's idle hop (correction %d ms"
+                    " from %d unheld presses); its key came +%d ms after the hop, so its press is not read"
+                    % (tag, bh, aimed, corr, len(_TAP_AIM), k_after))
     # the LAST over's speech before the release that never matched (positions restart every over)
     relpos = int(rel.group(1)) if (rel and aired) else None
     pre = prerel_loss(relpos, fin["pexp"]) if (relpos is not None and fin.get("pexp")) else None
-    ctx.log("      taps %s [%s]: %-13s presses %d: seen +%d keyed +%d ignored (lockout +%d tx-active +%d) · aired %d, last PA-hot %s ms"
+    ctx.log("      taps %s [%s]: %-13s presses %d: seen +%d keyed +%d ignored (lockout +%d tx-active +%d) · busy-held +%s keyed-after +%s"
+            " · aired %d, last PA-hot %s ms"
             " · last over: stamped %s, released at %s, pre-release lost %s · receiver heard %d call(s) sf %d ok %d muted %d garble %s · %s"
             " · onsets %d (dwell hop inside %d, in an aborted one %d)%s · timeline %s"
-            % (tag, ",".join(str(x) for x in sched), v, n, d[0], d[1], d[2], d[3], aired, hot if hot is not None else "?",
+            % (tag, ",".join(str(x) for x in sched), v, n, d[0], d[1], d[2], d[3], "?" if bh is None else bh,
+               "?" if bk is None else bk, aired, hot if hot is not None else "?",
                (sen or {}).get("txp", "?"), relpos if relpos is not None else "?",
                ("%d (%d ms)" % (pre, 20 * pre)) if pre is not None else "?",
                tap_rx_calls(fin["overs"], fin["ok"]), fin["sf"], fin["ok"], fin["muted"], (("%d (longest %d)" % (fin["garble"], fin["garble_max"])) if fin.get("garble") is not None else "?"),
@@ -1117,7 +1179,7 @@ def _tap_burst(ctx, snd, rcv, sched, tag, lead=None):
     return {"sched": sched, "verdict": v, "presses": n, "seen": d[0], "keyed": d[1], "lockout": d[2], "txactive": d[3],
             "aired": aired, "pa_hot": hot, "relpos": relpos, "prerel": pre, "txp": (sen or {}).get("txp"), "rx_heard": tap_rx_calls(fin["overs"], fin["ok"]),
             "lead": lead, "onsets": ons, "onsets_h": ons_h, "aborted_h": ab_h, "sf": fin["sf"], "ok": fin["ok"], "muted": fin["muted"],
-            "rx": rxd}
+            "busy_held": bh, "busy_keyed": bk, "rx": rxd, "after_hop": after_hop, "aim_corr": corr}
 
 
 def _txlog_take(ctx, snd, tag):
@@ -1307,6 +1369,21 @@ PACHECK = False
 AMPCHECK = False  # ampcheck=1: the receiver's amp gate PA7 + `dmr2 clearrx` call state at every poll (see the docstring)
 KEYAT = []        # keyat=<ms>[,<ms>...]: each over's sender key lands at this offset (ms) from a 30 s key-slot boundary
 _keyat_i = [0]    # which keyat offset the next over takes (cycles)
+KEYEDGE = []      # keyedge=<ms>[,<ms>...]: each over keyed so the SENDER's next FH dwell edge lands <ms> after its key
+_keyedge_i = [0]  # which keyedge offset the next over takes (cycles)
+
+
+def _edge_key_time(t_send, edge_in_ms, after_ms, lead_s, now, dwell_s=8.0, margin_s=3.0):
+    """When to start the over (host time) so the sender's FH dwell edge lands after_ms after its key (keyedge=).
+    The edge is anchored on the `hop` command's SEND time (t_send) plus the edge-in= it printed: the radio computes
+    edge-in as it handles the command, and the REPLY's arrival is no anchor (a lab-local port's read returns at its 0.4 s
+    timeout, which is where a 0.39 s 'clock skew' between two synced radios came from, #201). Edges recur every dwell_s,
+    so the key moves on by whole dwells until it is at least margin_s away once the fixed pre-key delays (lead_s) are
+    allowed for. Returns the key instant; the caller sleeps until it minus lead_s."""
+    t_key = t_send + edge_in_ms / 1000.0 - after_ms / 1000.0
+    while t_key - lead_s - now < margin_s:
+        t_key += dwell_s
+    return t_key
 SLOT_S = 30       # = HOP_SLOT_SECONDS (rtc_hop.inc.c): the voice key's slot epoch
 DWELL_S = 8       # = FH_ACQ_S with FH_SHORT_N 0 (uniform dwells): voice_key_slot(t) = (dwell t0) / SLOT_S
 # both are a GATED mirror (R-S1): check_hop_slot.py fails the build when they drift from rtc_hop.inc.c
@@ -1348,7 +1425,6 @@ def clip_load(ctx, snd):
     if not m or int(m.group(1)) != len(CLIP):
         ctx.log("      clip: %s holds %s frames, not %d — VOID" % (snd, m.group(1) if m else "?", len(CLIP))); return False
     return True
-CLPARK = None     # clpark=<0|1>: FH arms force the carrier-lost park off/on (bench override, dropped after the arm)
 
 
 def net2_of(v):
@@ -1402,12 +1478,6 @@ def _net2_restore(ctx, freq):
     ctx.log("    net2: %s back on %d kHz / colour code %s" % (C.B.RX_ID, freq, NET2_CC0[0] if NET2[1] is not None else "(unchanged)"))
 
 
-def clpark_cmd(v):
-    """clpark=<0|1> -> the bench override for the FH arms' carrier-lost park (`hop burst clpark on|off`, RAM only:
-    `hop burst chan` and every boot drop it); None = not 0 or 1 (the run refuses it)."""
-    return {"1": "hop burst clpark on", "0": "hop burst clpark off"}.get(str(v))
-
-
 def conceal_cmd(v):
     """conceal=<0|1> -> the bench override command for the FH arms (`hop burst conceal on|off`, RAM only: `hop burst
     chan` and every boot drop it); None = not 0 or 1 (the run refuses it)."""
@@ -1423,6 +1493,75 @@ REKEY_HOLD = None  # rekey_hold=<ms1>[,<ms2>]: the two presses' holds (default s
 REKEY_TAPE_ARM_S = 1.5   # rxtape=1 with rekey=: when the receiver's call-2 tape is armed, s after the 1st press is sent
 PTTSTATS = re.compile(r"presses=(\d+) keyed=(\d+) ignored: lockout=(\d+) tx-active=(\d+)")
 BUSYSTATS = re.compile(r"\| busy: (on|off) held=(\d+) keyed-after=(\d+)")   # `ptt stats`
+
+
+def busy_delta(s0, s1):
+    """The BUSY HOLD's own counts across a run, from two `ptt stats` texts: (presses it held, held presses that keyed
+    after), as deltas (R-M1) — the ONE reading for _duel and _tap_burst. (None, None) when either line has no busy
+    counters (firmware before the hold): unread, never 0."""
+    b0, b1 = BUSYSTATS.search(s0 or ""), BUSYSTATS.search(s1 or "")
+    if not (b0 and b1):
+        return None, None
+    return int(b1.group(2)) - int(b0.group(2)), int(b1.group(3)) - int(b0.group(3))
+
+
+BUSWAIT = re.compile(r"PTT press -> RF: \d+ ms  = bus-wait (\d+)")   # `hw txlast`: the press's wait for the bus before its K
+TLTOK = re.compile(r"(?<![A-Za-z0-9])([A-Za-z])([0-9a-fA-F]*)\+(\d+)")   # a call-timeline entry: kind, value, +ms since the last
+
+
+def press_after_hop(tl, nth=1):
+    """ms from the sender's last idle dwell hop before its nth-from-last key to that key, from its call timeline (`dmr2
+    stat`: entries are +ms since the previous one). The hop is H1 — a cold landing on a NEW channel, the one the SCT
+    answers with a false 0x0c (#202); H3 (a landing on the channel it is already on) is not one. The key is K, written
+    as the over starts, so for a press the Busy Hold did not hold it is the press — unless the over did work first
+    (#203), each written before its K: W (it waited W ms for the dwell edge) and/or H4 (it landed the dwell the clock had
+    reached before the service did). The press is the first of them: W if there is one, else H4 (written after the
+    landing, so it reads a landing's few ms late). None when the timeline holds fewer keys, or no H1 before the one asked
+    for (the ring keeps 64 entries)."""
+    toks = TLTOK.findall(tl or "")
+    t, at = 0, []
+    for k, v, dt in toks:
+        t += int(dt)
+        at.append((k, v, t))
+    ks = [i for i, (k, _v, _t) in enumerate(at) if k == "K"]
+    if nth < 1 or len(ks) < nth:
+        return None
+    i = ks[-nth]
+    if i > 0 and at[i - 1][0] == "H" and at[i - 1][1] == "4":
+        i -= 1
+    if i > 0 and at[i - 1][0] == "W":
+        i -= 1
+    hs = [j for j in range(i) if at[j][0] == "H" and at[j][1] == "1"]
+    return at[i][2] - at[hs[-1]][2] if hs else None
+
+
+def tap_aim_error(after_hop, aimed_after, applied):
+    """The aim's own error for one unheld timed press, in ms: where it landed after the hop, less where it was aimed,
+    plus the correction that was already applied to it — wrapped into one dwell (-4000 .. 3999), so a press that came
+    just BEFORE its hop (after_hop ~7980) reads as early, not as 8 s late."""
+    return (after_hop - aimed_after + applied + 4000) % 8000 - 4000
+
+
+def tap_aim_correction(errs):
+    """The correction for the next timed press: the median of the run's measured aim errors (ms), 0 before any."""
+    s = sorted(errs)
+    return 0 if not s else (s[len(s) // 2] if len(s) % 2 else (s[len(s) // 2 - 1] + s[len(s) // 2]) // 2)
+
+
+TAP_PRESEND_S = 1.5       # taps_edge=: the press is sent this far ahead of its moment and started by the radio (tap_sim_cmd)
+TAP_EDGE_SETTLED_MS = 7300   # taps_edge=: an edge-in= above this was read within ~0.7 s after an edge — read again
+
+
+def tap_sim_cmd(sched, start_in_ms=None):
+    """The `ptt sim` command for a tap schedule. start_in_ms = when its first press starts, on the radio's own clock:
+    a 1 ms lead-in press and a gap carry it. The lead-in is never a press: the panel poll takes 3 consecutive pressed
+    polls (~30 ms, main.c) before it sees one, and 1 ms holds at most one. So the command can go out while the
+    console answers, ahead of a moment it could not reach in time (the first ~400 ms after the radio's own hop)."""
+    pre = [] if start_in_ms is None else [1, max(1, int(start_in_ms) - 1)]
+    return "ptt sim " + " ".join(str(x) for x in pre + list(sched))
+
+
+_TAP_AIM = []   # taps_edge=: this run's aim errors (tap_aim_error) from unheld timed presses — reset at every run's start
 TXREL = re.compile(r"release: pos=(\d+) backlog=(\d+)")   # `hw txlast`: positions delivered when the un-key began + ring backlog
 TXHOLD = re.compile(r"release: pos=\d+ backlog=\d+ hold=(\d+)ms/(\d+)")   # the release hold: ms / deliveries (stock's release -> stop is 75 ms)
 KEY = "dmr2"      # key=button: the sender keys the front-panel path (`ptt sim`), not `dmr2 tx` (see the docstring)
@@ -1709,17 +1848,10 @@ def _fh(ctx, sids, on, freq):
             for sid in sids:
                 C.B.mon(sid, conceal_cmd(CONCEAL), read_secs=6)
                 ctx.log("    %s %s" % (sid, " ".join((C.B.mon(sid, "hop burst", read_secs=6) or "").split())[:160]))
-        if CLPARK is not None:                              # the carrier-lost park forced for the arm (the override)
-            for sid in sids:
-                r = C.B.mon(sid, clpark_cmd(CLPARK), read_secs=6) or ""
-                if ("clpark " + ("on" if CLPARK == "1" else "off")) not in r:
-                    ctx.log("    ⛔ %s did not take `%s` (an older firmware?) — the arm cannot test it" % (sid, clpark_cmd(CLPARK)))
-                    return False
-                ctx.log("    %s clpark forced %s" % (sid, "on" if CLPARK == "1" else "off"))
     else:
         for sid in sids:
-            if BFH or CONCEAL is not None or CLPARK is not None:
-                C.B.mon(sid, "hop burst chan", read_secs=6)  # drop the override: the channel's own Burst FH again (+ conceal, clpark)
+            if BFH or CONCEAL is not None:
+                C.B.mon(sid, "hop burst chan", read_secs=6)  # drop the override: the channel's own Burst FH again (+ conceal)
             C.B.mon(sid, "hop clear", read_secs=8)
             C.B.mon(sid, "rf freq %d" % freq, read_secs=12)
     if NIBGUARD is not None:                                # the nibble guard forced for the arm (every arm)
@@ -2097,6 +2229,19 @@ def _over(ctx, snd, rcv, secs, poll, plain, csv_path, rxcap_path=None, rxcap_at=
         ctx.log("      keyat: sender keys %+d ms from the slot boundary at %s UTC (waiting %.1f s)"
                 % (off, time.strftime("%H:%M:%S", time.gmtime(round(t_key - off / 1000.0))), t_key - lead - now))
         time.sleep(max(0.0, t_key - lead - time.time()))
+    elif KEYEDGE:
+        # AIM THE KEY AT THE SENDER'S OWN DWELL EDGE: the edge lands <after> ms after the key. Read on the sender's clock
+        # (`hop` edge-in=, anchored on the command's send time), so it needs neither the host's UTC nor the preflight's 1 s.
+        after = KEYEDGE[_keyedge_i[0] % len(KEYEDGE)]; _keyedge_i[0] += 1
+        t_send = time.time()
+        m = EDGEIN.search(C.B.mon(snd, "hop", read_secs=6, idle_gap=1.0) or "")
+        if not m:
+            return {"void": "keyedge: the sender's `hop` printed no edge-in= (FH off, or a firmware before it); the over "
+                            "was not keyed"}, None, rows, 0
+        t_key = _edge_key_time(t_send, int(m.group(1)), after, lead, time.time())
+        ctx.log("      keyedge: sender keys so its dwell edge lands %d ms after the key (edge-in %s ms read; waiting %.1f s)"
+                % (after, m.group(1), t_key - lead - time.time()))
+        time.sleep(max(0.0, t_key - lead - time.time()))
     lt = None
     if RXFG:                                              # the foreground listen, started before the key
         lt = threading.Thread(target=lambda: C.B.mon(rcv, "dmr2 rx d%d%s" % (secs + 8, " plain" if plain else ""),
@@ -2299,6 +2444,9 @@ def _signed(v):
 
 
 def _report(ctx, tag, fin, txp, rows):
+    if fin and fin.get("void"):                       # the over was refused before it keyed, and says why
+        ctx.log("    %s: ⛔ %s" % (tag, fin["void"]))
+        return None
     if not fin:
         ctx.log("    %s: ⛔ the receiver's `dmr2 vbert show` did not answer — no result" % tag)
         return None
@@ -2440,7 +2588,7 @@ def run(ctx, args):
         if a not in ("clear-fixed", "enc-fixed", "clear-fh", "enc-fh"):
             ctx.log("unknown arm %r" % a); return 1
     sids = tuple(mem) if dmode == "matrix" else (C.B.TX_ID, C.B.RX_ID)
-    global PACHECK, AMPCHECK, RXFG, TXCAP, TXTAPE, TXTAIL, KEYAT, KEY, BFH, SCREEN, REKEY, REKEY_HOLD, CONCEAL, CLPARK, NET2, TAPS, TAPS_EDGE, DUEL, BUSY, NIBGUARD
+    global PACHECK, AMPCHECK, RXFG, TXCAP, TXTAPE, TXTAIL, KEYAT, KEYEDGE, KEY, BFH, SCREEN, REKEY, REKEY_HOLD, CONCEAL, NET2, TAPS, TAPS_EDGE, DUEL, BUSY, NIBGUARD
     if "net2" in args:
         NET2 = net2_of(args["net2"])
         if NET2 is None:
@@ -2466,9 +2614,9 @@ def run(ctx, args):
     NIBGUARD = args.get("nibguard")
     if NIBGUARD is not None and NIBGUARD not in ("0", "1"):
         ctx.log("nibguard= must be 0 or 1 (the nibble guard off / on for every arm)"); return 1
-    CLPARK = args.get("clpark")
-    if CLPARK is not None and clpark_cmd(CLPARK) is None:
-        ctx.log("clpark= must be 0 or 1 (the burst-FH carrier-lost park off / on for the FH arms)"); return 1
+    if args.get("clpark") is not None:   # retired with Hopping > Carrier Park (#70, 2026-12-14): refused, never ignored
+        ctx.log("clpark= is retired: the firmware no longer has a carrier-lost park (`hop burst clpark` is gone); "
+                "a burst-FH receiver follows a fade for 2 s"); return 1
     if BFH and BFH not in ("0", "1", "2", "3", "6"):
         ctx.log("bfh= must be 1, 2, 3 or 6 (the Burst FH Every values)"); return 1
     if BFH and not any(a == "enc-fh" for a in arms):
@@ -2482,6 +2630,7 @@ def run(ctx, args):
         ctx.log("  ⛔ rekey= drives the BUTTON path's second press — it needs key=button"); return 1
     TAPS = None
     TAPS_EDGE = [None]
+    del _TAP_AIM[:]                                      # this run's aim is measured afresh (tap_aim_correction)
     if "taps_edge" in args:                              # time each burst against the sender's dwell edge
         try:
             TAPS_EDGE = [int(x) for x in args["taps_edge"].split(",") if x.strip()]
@@ -2530,6 +2679,11 @@ def run(ctx, args):
     TXTAIL = args.get("txtape", "0") == "tail"
     TXTAPE = args.get("txtape", "0") not in ("0", "", "tail")
     KEYAT = [int(x) for x in args.get("keyat", "").split(",") if x.strip()]
+    KEYEDGE = [int(x) for x in args.get("keyedge", "").split(",") if x.strip()]
+    _keyedge_i[0] = 0
+    if KEYEDGE and (KEYAT or not all(0 <= x <= 60000 for x in KEYEDGE)):
+        ctx.log("  ⛔ keyedge=<ms>[,...] takes 0 .. 60000 ms (DECIMAL) and cannot be combined with keyat= (two aims for one key)")
+        return 1
     RXFG = args.get("rxfg", "0") not in ("0", "")
     ref = args.get("ref", "") == "hackrf"
     REF_GAIN = (args["lna"], args["vga"]) if "lna" in args and "vga" in args else None
@@ -3139,12 +3293,36 @@ def _selftest():
     check("rekey: two delivery bursts across a 16-bit stamp wrap -> 2 clusters, 66 + 116 sub-frames, 1260 + 2280 ms",
           [(c["n"], c["dur"]) for c in cl2] == [(66, 1260), (116, 2280)],
           [("no wrap handling", len(mut_nowrap(two)) == 2)])
-    check("rekey: two bursts -> overs 1,2", _rekey_which(cl2, 1500, 2500) == ["1", "2"], [])
-    one2 = _rekey_clusters(cap([(5000, 116)]))
-    check("rekey: one 2.3 s burst with holds 1500/2500 -> over 2", _rekey_which(one2, 1500, 2500) == ["2"],
-          [("labels by order only", ["1"] == ["2"])])
-    check("rekey: one burst with equal holds -> '?' (cannot tell)", _rekey_which(one2, 2500, 2500) == ["?"], [])
-    check("rekey: a junk-only burst (5 sub-frames) is not an over", _rekey_which(_rekey_clusters(cap([(0, 5)])), 1500, 2500) == [], [])
+    check("rekey: two bursts -> overs 1,2", _rekey_which(cl2, 87, 137) == ["1", "2"], [])
+    def mut_nearer(cl, h1, h2):                          # MUTANT (#188, the old rule): a lone run is the press it is nearer to
+        d = [c for c in cl if c["n"] >= 10][0]["dur"]
+        return ["1" if abs(d - h1) < abs(d - h2) else "2"]
+    one2 = _rekey_clusters(cap([(5000, 116)]))           # 2280 ms, 116 sub-frames: past over 1's 87 x 20 = 1740 ms span
+    check("rekey: one 2.3 s run, holds 1500/2500 (87 + 137 stamped) -> over 2 (over 1 aired only 1740 ms)",
+          _rekey_which(one2, 87, 137) == ["2"], [("labels by order only", ["1"] == ["2"])])
+    check("rekey: one run, equal holds -> '?' (either over could have aired it)", _rekey_which(one2, 137, 137) == ["?"], [])
+    check("rekey: a junk-only burst (5 sub-frames) is not an over", _rekey_which(_rekey_clusters(cap([(0, 5)])), 87, 137) == [], [])
+    # #188, s_f70b CTLa (2026-12-13): holds 2500/1500 (137 + 87 stamped), over 1 cut by the fade at 1.7 s
+    cut1 = _rekey_clusters(cap([(0, 96)]))               # 1860 ms, 96 sub-frames — measured 1862 ms n=96
+    check("rekey #188: over 1 cut to 1.86 s (holds 2500/1500) -> over 1, not the nearer-length over 2",
+          _rekey_which(cut1, 137, 87) == ["1"] and cut1[0]["dur"] == 1860,
+          [("the nearer-press rule (reads over 2)", mut_nearer(cut1, 2500, 1500) == ["1"])])
+    cut1b = _rekey_clusters(cap([(0, 93)]))              # 1800 ms, 93: inside over 2's 1740 + 100 ms span -> cannot tell
+    check("rekey #188: over 1 cut to 1.80 s, inside over 2's air span -> '?' (not guessed)",
+          _rekey_which(cut1b, 137, 87) == ["?"], [("the nearer-press rule (a guess)", mut_nearer(cut1b, 2500, 1500) == ["?"])])
+    whole2 = _rekey_clusters(cap([(0, 72)]))             # over 2 whole, alone: measured 1381 ms n=72 (6 of 6)
+    check("rekey #188: a lone whole over 2 (1.38 s) fits either over -> '?'",
+          _rekey_which(whole2, 137, 87) == ["?"], [("the nearer-press rule (a guess)", mut_nearer(whole2, 2500, 1500) == ["?"])])
+    def mut_noslack(cl, per1, per2):                     # MUTANT: the bare span (no allowance for the last burst / jitter)
+        c = [x for x in cl if x["n"] >= 10][0]
+        f = [o for o, p in (("1", per1), ("2", per2)) if c["dur"] <= p * 20]
+        return f if len(f) == 1 else ["?"]
+    edge = _rekey_clusters(cap([(0, 90)]))               # 1740 + 60: a whole over 2 whose last burst lands past its span
+    edge[0]["dur"] = 87 * 20 + 60
+    check("rekey #188: a run 60 ms past over 2's span still fits over 2 -> '?' (the last burst + jitter)",
+          _rekey_which(edge, 137, 87) == ["?"], [("no slack (reads over 1)", mut_noslack(edge, 137, 87) == ["?"])])
+    check("rekey #188: no stamped count -> '?' (never a guess); a run past both spans -> '?'",
+          _rekey_which(cut1, 0, 87) == ["?"] and _rekey_which(_rekey_clusters(cap([(0, 150)])), 87, 87) == ["?"], [])
     # the CAPTURE verdict, on a real run's numbers, each against the mutant that would mislabel it
     def cl_of(*ns):                                      # one delivery cluster per over, n sub-frames each, 2 s apart
         return [{"t0": i * 2000, "dur": n * 20, "n": n, "ev": {"10"}} for i, n in enumerate(ns)]
@@ -3185,11 +3363,11 @@ def _selftest():
               "  pi-bursts=7 pi-short=0\n  since boot: tx-hops=11 rx-hops=905 fw-hops=42 skipped=3 parks=19 tx-late=0\n"
               "  concealed=0 rehunts=5 slotlost-rehunts=2 rx-lat-max-us=3680\n"
               "  free-wheel: gaps bridged, bursts lost: 1:0 2:0 3:0 4:0 5:0 6:0 7-8:0 9-11:0 12-16:0 >16:0  fw-expired=3 term-ended=11"
-              " carrier-ended=4")
+              " home-off-sched=0")
     rc = _rekey_rxctr(st_txt)
     check("rekey: receiver counters parse (crypto-arms 153, rx-hops 905 not tx-hops 11, parks 19, fw-hops 42)",
           rc == {"crypto-arms": 153, "svc-reenter": 124, "pi-bursts": 7, "parks": 19, "fw-hops": 42, "rx-hops": 905,
-                 "rehunts": 5, "slotlost": 2, "fw-expired": 3, "term-ended": 11, "carrier-ended": 4},
+                 "rehunts": 5, "slotlost": 2, "fw-expired": 3, "term-ended": 11, "home-off": 0},
           [("rehunts read from slotlost-rehunts (an unanchored pattern)",
             re.search(r"rehunts=(\d+)", "slotlost-rehunts=2 rehunts=5").group(1) == "5"),
            ("the anchored pattern misses a line-leading rehunts=",
@@ -3223,14 +3401,63 @@ def _selftest():
     bs = BUSYSTATS.search("ptt front-panel: presses=3 keyed=2 ... | fm_over: overs=0 by-release=0 | busy: on held=4 keyed-after=1")
     check("the busy counters parse from `ptt stats`", bool(bs) and bs.groups() == ("on", "4", "1"),
           [("a pre-B1 line taken as held 0", BUSYSTATS.search("ptt front-panel: presses=3 keyed=2 | fm_over: overs=0 by-release=0") is not None)])
-    ls = _rekey_rxctr("  fw-expired=2 term-ended=101 carrier-ended=22 lostsync-ended=3 home-off-sched=1 440000/440100")
-    check("lost-sync parks parse apart from carrier-lost ones", ls.get("ls-ended") == 3 and ls.get("carrier-ended") == 22,
-          [("a pre-B4 line taken as 0", "ls-ended" in _rekey_rxctr("  fw-expired=2 term-ended=101 carrier-ended=22"))])
+    _b0 = "ptt front-panel: presses=3 keyed=2 | fm_over: overs=0 by-release=0 | busy: on held=4 keyed-after=1"
+    _b1 = "ptt front-panel: presses=5 keyed=4 | fm_over: overs=0 by-release=0 | busy: on held=6 keyed-after=4"
+    _bold = "ptt front-panel: presses=3 keyed=2 | fm_over: overs=0 by-release=0"
+    check("busy_delta: the hold's held / keyed-after as deltas; unread (None) when a line has no busy counters",
+          busy_delta(_b0, _b1) == (2, 3) and busy_delta(_bold, _b1) == (None, None) and busy_delta(_b0, None) == (None, None),
+          [("totals reported, not deltas", busy_delta(_b0, _b1) == (6, 4)),
+           ("held and keyed-after swapped", busy_delta(_b0, _b1) == (3, 2)),
+           ("a pre-B1 line read as 0 held", busy_delta(_bold, _b1) == (0, 0))])
+    # taps_edge= aim (#202): the press placed against the sender's own idle hop, from its timeline. The first is s_f202a
+    # CTLa #1's (2026-12-16): K 4+0+139+177+186 = 506 ms after H1 — aimed at +50, it missed the hop's false carrier.
+    _tl1 = "H1+7679 e0c+4 A2+0 e0d+139 H3+177 K+186 U+1989 H3+39 H1+5449 e0c+4 A2+0 e0d+139 H3+177"
+    _tl2 = "H1+0 e0c+4 K+100 U+1500 H1+6400 D+20 E0d+5 K+60 U+1500 H3+39"
+    check("press_after_hop: K from the last H1 before it (not H3, not after it); nth-from-last key; None without one",
+          press_after_hop(_tl1) == 506 and press_after_hop(_tl2, 1) == 85 and press_after_hop(_tl2, 2) == 104
+          and press_after_hop("H3+0 K+100 U+1500") is None and press_after_hop(_tl1, 2) is None and press_after_hop("") is None,
+          [("H3 taken as the idle hop", press_after_hop(_tl1) == 186),
+           ("K's own +ms left out", press_after_hop(_tl1) == 320),
+           ("the nth key counted from the first", press_after_hop(_tl2, 2) == 85),
+           ("a landing on the same channel (H3) read as the hop", press_after_hop("H3+0 K+100 U+1500") == 100)])
+    # #203: an over that waited for the dwell edge writes W (ms waited) and then K at the edge; the press is the W. From
+    # the fix's rule: a press 60 ms before the edge, 7940 ms after H1, waited 60 (+2) and keyed at the edge.
+    _tl3 = "H1+0 e0c+4 e0d+139 W60+7797 K+62 U+1500"
+    check("press_after_hop (#203): a W right before K is the press (K is the edge it waited for); a W elsewhere is not",
+          press_after_hop(_tl3) == 7940 and press_after_hop("H1+0 W60+500 H3+10 K+90 U+1500") == 600,
+          [("K taken after a wait (the press read at the edge)", press_after_hop(_tl3) == 8002),
+           ("a W not right before K taken as the press", press_after_hop("H1+0 W60+500 H3+10 K+90 U+1500") == 500)])
+    # #203 (s_f203a): the key lands the dwell the clock reached before the service did, H4 written after that landing and
+    # before K; after a wait it follows the W. The press is the first of them; an H4 is never the idle hop.
+    _tl4 = "H1+0 e0c+4 e0d+139 H4+7860 K+9 U+1500"
+    _tl5 = "H1+0 e0c+4 e0d+139 W60+7797 H4+62 K+8 U+1500"
+    check("press_after_hop (#203): an H4 (the key's own landing) right before K, or between a W and K, reads as the press",
+          press_after_hop(_tl4) == 8003 and press_after_hop(_tl5) == 7940,
+          [("K taken after the key's landing", press_after_hop(_tl4) == 8012),
+           ("the W lost behind the H4 (the press read at the landing)", press_after_hop(_tl5) == 8002)])
+    check("tap_aim_error: landing - aim + the correction applied, wrapped into one dwell",
+          tap_aim_error(506, 50, 0) == 456 and tap_aim_error(60, 50, 450) == 460 and tap_aim_error(7950, 50, 450) == 350,
+          [("the correction subtracted, not added back", tap_aim_error(60, 50, 450) == -440),
+           ("a press just before its hop read as ~8 s late", tap_aim_error(7950, 50, 450) == 8350)])
+    check("tap_aim_correction: the median of the run's errors, 0 before any",
+          tap_aim_correction([]) == 0 and tap_aim_correction([456]) == 456
+          and tap_aim_correction([400, 900, 500]) == 500 and tap_aim_correction([460, 400]) == 430,
+          [("the mean, pulled by one outlier", tap_aim_correction([400, 900, 500]) == 600),
+           ("the last error alone", tap_aim_correction([460, 400]) == 400)])
+    check("tap_sim_cmd: the press started by the radio's clock — a 1 ms lead-in + the gap to the start; untimed as before",
+          tap_sim_cmd([1500]) == "ptt sim 1500" and tap_sim_cmd([1500], 1500) == "ptt sim 1 1499 1500"
+          and tap_sim_cmd([300, 200, 300], 800) == "ptt sim 1 799 300 200 300" and tap_sim_cmd([1500], 1) == "ptt sim 1 1 1500",
+          [("no lead-in: the press starts when the command lands", tap_sim_cmd([1500], 1500) == "ptt sim 1500"),
+           ("the lead-in's own 1 ms not taken off the gap", tap_sim_cmd([1500], 1500) == "ptt sim 1 1500 1500"),
+           ("a 0 gap joins the lead-in to the press (one press, starting now)", tap_sim_cmd([1500], 1) == "ptt sim 1 0 1500")])
+    _bwl = "  PTT press -> RF: 308 ms  = bus-wait 6 + enter 0(SKIPPED: SCT already armed) + tx_key 301 ms"
+    check("BUSWAIT reads the press's bus wait from `hw txlast`", (BUSWAIT.search(_bwl) or [0, 0])[1] == "6",
+          [("the press -> RF total read as the wait", (BUSWAIT.search(_bwl) or [0, 0])[1] == "308")])
     nb = _rekey_rxctr("    nibguard: on trips=1 flagged=9 muted=9 nib_miss=12 run_max=6 tripped=0 since-boot trips=4 muted=40\n")
     check("the guard's since-boot trips / muted parse (not the per-arm ones)",
           nb.get("nib-trips") == 4 and nb.get("nib-muted") == 40,
           [("the per-arm muted taken", nb.get("nib-muted") == 9)])
-    ho = HOMEOFF.search("  fw-expired=0 term-ended=2 carrier-ended=1 home-off-sched=3 440075/440025\n  last call:")
+    ho = HOMEOFF.search("  fw-expired=0 term-ended=2 home-off-sched=3 440075/440025\n  last call:")
     check("the sender's off-schedule keys parse (count, last cur/sched)",
           bool(ho) and ho.groups() == ("3", "440075", "440025"),
           [("a zero count taken as a pair", HOMEOFF.search("home-off-sched=0\n").groups() != ("0", None, None))])
@@ -3238,9 +3465,6 @@ def _selftest():
     check("garble snapshots parse, one per line",
           sn == ["t=5 sf=40 first_sync=9", "t=9 sf=80 blind=1"],
           [("the pos: line taken as a snapshot", len(GARBLE_SNAP.findall("vbert pos: 0 1")) != 0)])
-    check("clpark=: 1 -> on, 0 -> off, anything else refused",
-          clpark_cmd("1") == "hop burst clpark on" and clpark_cmd("0") == "hop burst clpark off" and clpark_cmd("2") is None,
-          [("clpark on/off swapped", clpark_cmd("1") == "hop burst clpark off")])
     gm = GARBLE.search("vbert: on sf=10 ok=9 ... capt=0 garble=7 garble-max=5 rssi=60")
     check("the detector parses (garble 7, longest run 5)", bool(gm) and gm.groups() == ("7", "5"),
           [("a pre-Build-A show line taken as garble 0", GARBLE.search("vbert: on sf=10 capt=0 rssi=60") is not None)])
@@ -3317,10 +3541,10 @@ def _selftest():
            ("an ignored press must not read as a receiver miss", _tap_verdict(2, [2, 1, 0, 1], 1, 0).startswith("RX")),
            ("one received over (boundaries 0, matched 15) must count as a call heard", tap_rx_calls(0, 15) != 1),
            ("a receiver that ended every aired call must not read as a miss", _tap_verdict(1, [1, 1, 0, 0], 1, 1) != "OK")])
-    _le = ("  free-wheel: ... lostsync-ended=17\n  last end (3 since boot): why=C ms after the last delivery: 0x08 parsed=- 0x0d parsed=180"
+    _le = ("  free-wheel: ... term-ended=17\n  last end (3 since boot): why=W ms after the last delivery: 0x08 parsed=- 0x0d parsed=180"
            " taken=182 ev=0d term=- park=190 tick-gap-max=14\n  last call: at-risk checked=4 damaged=0  live=0\n")
     check("_last_end: the timed call-end line, whole and alone; None on a firmware without it",
-          _last_end(_le) == "last end (3 since boot): why=C ms after the last delivery: 0x08 parsed=- 0x0d parsed=180 taken=182 ev=0d"
+          _last_end(_le) == "last end (3 since boot): why=W ms after the last delivery: 0x08 parsed=- 0x0d parsed=180 taken=182 ev=0d"
                             " term=- park=190 tick-gap-max=14" and _last_end("burst FH: ON  every 1 ...\n  last call: x") is None,
           [("the match must stop at tick-gap-max (not run into the next line)", "last call" in (_last_end(_le) or "")),
            ("a firmware without the line must not invent one", _last_end("last call: at-risk") is not None)])
@@ -3413,6 +3637,18 @@ def _selftest():
           [("one direction per pair (combinations, not ordered pairs)",
             [(a, b) for i, a in enumerate("TRM") for b in "TRM"[i + 1:]] == _mx),
            ("the pair's two directions only", _dirs("both", "R", "T") == _mx)])
+    # keyedge=: the key lands so the sender's edge falls <after> ms after it — anchored on the SEND time, never the reply
+    def _ek_ok(fn):
+        t = fn(1000.0, 2500, 7300, 0.0, 1000.0)          # edge at 1002.5 (+ 8 s dwells); 7.3 s before one, >= 3 s ahead
+        u = fn(1000.0, 2500, 1000, 3.0, 1000.0)          # rxfg's 3 s lead: the margin counts from the aim's sleep
+        return abs(t - 1003.2) < 1e-6 and abs((1002.5 + 8.0) - t - 7.3) < 1e-6 and abs(u - 1009.5) < 1e-6
+    _arrival = lambda ts, e, a, l, n: _edge_key_time(ts + 0.4, e, a, l, n)            # anchored on the reply's arrival
+    _sign = lambda ts, e, a, l, n: _edge_key_time(ts, e, -a, l, n)                    # the edge placed BEFORE the key
+    def _nomargin(ts, e, a, l, n):                                                     # no whole-dwell step forward
+        return ts + e / 1000.0 - a / 1000.0
+    check("keyedge: key at edge - after (send-anchored), stepped by dwells past the 3 s margin + lead",
+          _ek_ok(_edge_key_time), [("reply-arrival anchor", _ek_ok(_arrival)), ("edge before the key", _ek_ok(_sign)),
+                                   ("no margin step (a key in the past)", _ek_ok(_nomargin))])
     print("vbert selftest: %s" % ("PASS" if not bad else "%d FAILED" % bad))
     return 1 if bad else 0
 

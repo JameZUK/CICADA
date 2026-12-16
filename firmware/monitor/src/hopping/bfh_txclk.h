@@ -20,8 +20,11 @@
 #ifndef BFH_TXCLK_H
 #define BFH_TXCLK_H
 #include <stdint.h>
+#include "voice_session.h"      /* AESFH_SUBFRAMES / AESFH_SUBFRAME_MS (the kept clock, #189) */
 #define BFH_SLOT_MS        60u      /* one TDMA burst slot: the burst clock's period, both directions */
-#define BFH_FREEWHEEL_MS 1000u      /* a clock runs at most this long past its last reference (RX: then park on the rendezvous) */
+#define BFH_FREEWHEEL_MS 1000u      /* the TX slot clock runs at most this long past its last relay edge */
+#define BFH_RX_FOLLOW_MS 2000u      /* a receiver follows a live call it has stopped hearing (no terminator) this long past
+                                     * its last delivery, then parks on the rendezvous (bfh_rx_follow, #70) */
 #define BFH_TX_HOP_US 12000u        /* relay -> TX retune: lands 15-20 ms after the relay on the loop's pass cadence */
 #define BFH_TX_CADENCE_TOL_MS 8u    /* an edge further than this from the slot cadence is not a slot edge */
 #define BFH_TX_WHEEL_LATE_MS 24u    /* a slot clock noticed later than this past its edge skips that slot: the burst is near */
@@ -58,5 +61,68 @@ static inline uint32_t bfh_txclk_wheel(uint32_t el_ms, uint32_t *done)
     if (m <= *done || into * 1000u < BFH_TX_HOP_US) return 0u;
     *done = m;
     return into <= BFH_TX_WHEEL_LATE_MS ? m : 0u;
+}
+
+/* THE RECEIVER'S FOLLOW (#70), each RX tick while a burst-FH call is live (bfh_rx_freewheel): keep hopping the call's
+ * schedule, or park on the rendezvous, and why. term = the call's terminator was heard (it ended: park now, where a
+ * quick re-key's header will air); el_ms = ms since the last delivery.
+ * A loss with no terminator is a fade as often as an un-key, and the call is kept through it (dmr_rx_tick, kept = 3):
+ * followed for BFH_RX_FOLLOW_MS, it resumes the moment the signal does. Measured before (s_f70a, 2026-12-13): a 300 ms
+ * or 1.5 s fade cost 168 sub-frames (3.4 s) or 447 (8.9 s), whatever its length — the wait for the sender's next
+ * rendezvous visit; after (s_f70b): 6 and 75-78. The window is bounded so a call that really ended without its
+ * terminator parks in time for a re-key's first visit (header + 1.44 s on the rendezvous): re-key heard 6/6 (control 3/12).
+ * The baseband's carrier lost / lost sync is NOT an input: the Hopping > Carrier Park setting that parked on it at once
+ * was retired on 2026-12-14 (operator, after s_f70b) — it was the old behaviour, fades and all. */
+enum { BFH_FW_FOLLOW = 0, BFH_FW_TERM, BFH_FW_EXPIRED };
+static inline int bfh_rx_follow(int term, uint32_t el_ms)
+{
+    if (term) return BFH_FW_TERM;
+    if (el_ms > BFH_RX_FOLLOW_MS) return BFH_FW_EXPIRED;
+    return BFH_FW_FOLLOW;
+}
+
+/* THE KEPT CLOCK (#189). A follow that expired parks the call but keeps its decrypt position: kept_iv / kept_sub = the
+ * IV and sub-frame owed next after the last delivery (the session's v3_iv / v3_sub), el_ms = ms from that delivery to
+ * the one now completing a clean window. Sub-frames arrive at AESFH_SUBFRAME_MS each (three per 60 ms burst) and a
+ * window completes on its superframe's last one, so the window completing el_ms later is superframe
+ *     kept_iv + (kept_sub + el_ms / 20 + 9) / 18 - 1
+ * — the +9 puts the true completion in the middle of its superframe's range (+-180 ms) rather than on its edge, where a
+ * delivery 1 ms early would name the superframe before. 1 = cand is that IV +-1 superframe (so +-540 ms of service
+ * jitter in all), in the same over (role + over count, the IV's top 20 bits); 0 = not this call. The cold acquire then
+ * locks on ONE clean window equal to it (voice_session.h iv_expect) instead of two. Why it is needed: re-entered late
+ * in a rendezvous visit the receiver has room for one complete window, and the 2-of-2 lost the call to the next visit
+ * (s_r189c 2026-12-15, PL1080: 4/4, ~280 sub-frames each). An over's superframe count starts at 0 and stays far below
+ * its 12-bit wrap (MP_PA_INTERLOCK_S: 300 s = 833 superframes), and a prediction past it matches nothing. */
+static inline int bfh_rx_kept_iv(uint32_t kept_iv, uint32_t kept_sub, uint32_t el_ms, uint32_t cand)
+{
+    if ((cand ^ kept_iv) & 0xFFFFF000u) return 0;                          /* another over */
+    const int32_t pred = (int32_t)(kept_iv & 0xFFFu)
+                       + (int32_t)((kept_sub + el_ms / AESFH_SUBFRAME_MS + 9u) / AESFH_SUBFRAMES) - 1;
+    const int32_t d = (int32_t)(cand & 0xFFFu) - pred;
+    return d >= -1 && d <= 1;
+}
+
+/* #200: COULD AN ONSET HEARD NOW BE THE KEPT CALL COMING BACK? A fade that outlasts the follow (BFH_RX_FOLLOW_MS) is picked
+ * up again only on a rendezvous visit (every other burst airs on a channel keyed on the call), and always on a LATER one:
+ * the first visit (bursts 0-23, 1.44 s) is over before a 2 s follow can expire. A later visit airs on the schedule's
+ * channel, which moves at the dwell edge part-way through the visit (bfh_rv_khz). Taken for a new call's onset, the
+ * receiver held the channel it heard the onset on through the edge (bfh_rv.h), the sender moved, and the call was lost to
+ * the next visit, 5.76 s on: s_p200a 2026-12-15, the sender's edge 7.25-7.35 s into the over, inside the visit the fade
+ * ended in, 3/3 lost (417 sub-frames each) against 2/2 picked up with the edge 2 s earlier (171 / 183).
+ * The kept call's superframe at the onset, el_ms after its last delivery: burst b's onset (the baseband's 0x10 at its sync)
+ * comes ~160 ms before b's delivery (e10 -> D 200 ms, s_p200a), b's deliveries every 60 ms from the last one, so b's first
+ * sub-frame is kept_sub + (el_ms + 160) / 20 - 3 on from the kept superframe's start:
+ *     kept_iv + (kept_sub + el_ms / 20 + 5) / 18
+ * 1 = that superframe +-1 (+-360 ms: the lag's spread, the service jitter) is in one of the call's rendezvous visits
+ * (superframe % AESFH_BFH_RV_EVERY < AESFH_BFH_RV_LEN, aesfh_bfh_is_rendezvous's rule); 0 = the kept call airs on its own
+ * channels now, so what was heard on the rendezvous is a new call. A prediction past the 12-bit count names nothing. */
+static inline int bfh_rx_kept_visit(uint32_t kept_iv, uint32_t kept_sub, uint32_t el_ms)
+{
+    const int32_t p = (int32_t)(kept_iv & 0xFFFu)
+                    + (int32_t)((kept_sub + el_ms / AESFH_SUBFRAME_MS + 5u) / AESFH_SUBFRAMES);
+    if (p > 0xFFF) return 0;
+    for (int32_t s = p - 1; s <= p + 1; s++)
+        if (s >= 0 && (uint32_t)s % AESFH_BFH_RV_EVERY < AESFH_BFH_RV_LEN) return 1;
+    return 0;
 }
 #endif

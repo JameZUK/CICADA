@@ -301,7 +301,8 @@ static int ctlm_deliver(void)
     /* ⓘ g_menu_ms is the 1 ms tick counter (menu_render.inc.c happens to own it) — one counter, not
      * a second one invented here. */
     /* the receive log (#145): this message, and below what delivery made of it */
-    const unsigned rk = rxo_msg(g_ctlb_rx.buf, len, g_ctlb_rx.src, g_ctlb_rx.k, ctlb_rx_rebuilt(&g_ctlb_rx), g_ctlb_rx_hdr_tk);
+    const unsigned rk = rxo_msg(g_ctlb_rx.buf, len, g_ctlb_rx.src, g_ctlb_rx.k, ctlb_rx_rebuilt(&g_ctlb_rx), g_ctlb_rx_hdr_tk,
+                               g_ctlb_rx.how);
     if (pair_rx_frame(g_ctlb_rx.buf, len, xch_now())) { rxo_verdict(rk, RXO_V_PAIR); ctlb_resp_decide(0); return 1; }   /* pairing: unauthenticated by design (group — no ACK) */
 
     /* Trim the transport's padding here, where `len` is. ctlm_open() derives the real length from msg[8] into a local
@@ -419,6 +420,10 @@ static void rxo_print(void)
             puts_(" rows="); putdec(v[3]); puts_(" par="); putdec(v[4]);
             puts_(" -> "); puts_(v[5] < sizeof vd / sizeof vd[0] ? vd[v[5]] : "?");
             puts_(" hdr+"); rxo_put_s((uint32_t)v[6] * 64u); putc_('s');
+            /* #165: no header of it was heard — its rows were placed by an expectation (the time is from its first
+             * row), or it is a retry of the message just delivered */
+            if (v[7] == CTLB_V2_NOHDR) puts_(" nohdr"); else if (v[7] == CTLB_V2_AGAIN) puts_(" again");
+            else if (v[7] == CTLB_V2_PRE) puts_(" pre");                 /* #172: named by its preambles */
         } else if (e->ev == RXO_LOST) {
             puts_("LOST got="); putdec(v[0]); putc_('/'); putdec(v[1]); puts_(" src="); puthex(v[2], 2);
             puts_(" seen="); puthex((uint32_t)v[3] | ((uint32_t)v[4] << 8), 4);
@@ -551,6 +556,11 @@ static void cmd_ctl(int argc, char *argv[])
     puts_(" back=");    putdec((int)g_ctlb_rx.n_swap);
     puts_(" put=");     putdec((int)g_ctlb_rx.n_shelved);
     puts_(" late=");    putdec((int)g_ctlb_rx.n_late);
+    /* #165: messages opened with no header — by a row of the peer a joiner waits on; by a later airing's row of the
+     * message just delivered (a retry whose header was lost) */
+    puts_(" nohdr=");   putdec((int)g_ctlb_rx.n_nohdr);
+    puts_(" again=");   putdec((int)g_ctlb_rx.n_again);
+    puts_(" pre=");     putdec((int)g_ctlb_rx.n_pre);      /* #172: opened by the sender its over's preambles named */
     /* The diagnostic mirror: txbuf = last message this radio built (`ctl send`), rxbuf = last
      * message it reassembled. On the receiver a reject with msgs>0 means rxbuf != the sender's txbuf;
      * diff the two hex dumps to see wire/framing/ordering corruption vs a byte-exact delivery. */
@@ -573,6 +583,7 @@ static void cmd_ctl(int argc, char *argv[])
     puts_(" rx-held-expired="); putdec(g_ctlb_rxheld_expired);  /* ...of which keyed at the bound: a lost end of call */
     puts_(" burst-held="); putdec(g_ctlb_burstheld);            /* runs of received data bursts a keyer waited out (#138) */
     puts_(" burst-held-expired="); putdec(g_ctlb_burstheld_expired);   /* ...of which keyed at the bound: a stuck channel */
+    puts_(" ack-held="); putdec(g_ctlb_ackheld);                /* ARQ tries whose ACK window held another keyer (#168) */
     puts_(" sct-rdy43="); putdec((int)g_sct_rdy43);      /* inbound `20 43` = the SCT's ready-for-next */
     puts_(" sct-in43-other="); putdec((int)g_sct_in43_other);   /* any other TYPE of inbound 0x43 (05 43 05 = refused) */
     /* Stock's confirmed-data ARQ. SENDER: sent/acked/resends/failed + the live slot (left = attempts

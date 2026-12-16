@@ -116,8 +116,10 @@ enum {
     /* Security > Garble Mute (the nibble guard, g_rx_nibguard) and Other > Busy Hold (g_ptt_busy), both default On.
      * Radio-wide prefs ids. */
     SET_RX_NIBGUARD, SET_PTT_BUSY,
-    /* Hopping > Carrier Park (g_bfh_clpark) and Voice > Talk Permit (g_talk_permit: Off / After Hold / Every Key).
-     * Radio-wide prefs ids. */
+    /* SET_BFH_CLPARK: Hopping > Carrier Park, RETIRED 2026-12-14 (#70, operator after s_f70b: a burst-FH receiver
+     * follows a fade instead of parking on the carrier lost). No row, no read, not persistable: the id stays so the
+     * prefs layout and every id after it keep theirs (PREFS_VER unchanged; a stored value there is skipped at load).
+     * Voice > Talk Permit (g_talk_permit: Off / After Hold / Every Key). A radio-wide prefs id. */
     SET_BFH_CLPARK, SET_TALK_PERMIT,
     /* Hopping > Advanced > TX Lead-in (g_tx_leadin, bfh.h TXLEAD_*: Off / Full, default Full). A radio-wide prefs id.
      * Multi-valued on purpose: further timed lead-ins take further values of this id, not another id. */
@@ -512,9 +514,6 @@ static const menu_item MI_HOP[] = {
 
 /* ── 4.1 Advanced — the burst-FH and decrypt behaviours as switches, off the everyday page. */
 static const menu_item MI_HOPADV[] = {
-  /* the burst-FH receiver lets a call go when the SCT reports its carrier lost; off = it free-wheels 1 s */
-  { "Carrier Park", MI_BOOL, SET_BFH_CLPARK, 0, 2, OPT_OFFON,
-    "Burst FH: let a call go when it drops.", 0, MR_DMR },
   /* burst-FH concealment — here, beside Clear RX, because both say how received calls are handled, and this one
    * exists only on encrypted calls (the hop check reads the v3 MI). Hopping has no room: a 7th row there leaves its
    * help pane 2 rows, which cuts every hint on the page (menurenderhost t_help_fits). Receive-side and local — the

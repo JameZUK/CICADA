@@ -192,6 +192,15 @@ typedef struct {
      * under the ARM's slot: across a 30 s slot boundary, ~0.4 s of wrong-key output released as "decrypted". */
     int  (*slot_at_lock)(void *ctx, uint32_t iv, uint64_t *slot);
     void  *slot_ctx;
+    /* THE CALLER'S PREDICTION (#189). Asked by the cold acquire, for each clean window it decodes, whether `iv` is the
+     * IV the caller predicts for the superframe that window just completed; 1 = lock on it now, on ONE window; 0 = the
+     * ordinary 2-of-2 decides. A burst-FH receiver whose follow expired keeps the faded call's IV and when it last heard
+     * it: the IV advances +1 per 360 ms superframe, so it knows which IV the call is airing when it rejoins on a
+     * rendezvous visit. A clean window equal to one specific predicted value is as strong as the 2-of-2 (the CRC4 and a
+     * 32-bit equality, ~2^-32 per predicted value); a wrong prediction (a new over) never matches, and the acquire runs
+     * exactly as without it. NULL (rx_start's default) = no prediction. No context pointer, no counter of its own: RAM
+     * (the monitor's MSP headroom); the caller holds its state, and counts the 1s it returns — each one is a lock. */
+    int  (*iv_expect)(uint32_t iv);
     /* cold-lock: a RING of recent clean windows, each awaiting an advance-consistent continuation. Not a single
      * slot: a false-positive window (passes the 4-bit CRC by chance, ~1/16, with a garbage IV) lands ~1 sub-frame
      * after each real superframe boundary and would overwrite the real candidate before its pair arrives (on a real
@@ -207,7 +216,7 @@ typedef struct {
     uint32_t v3_pend_iv;
     uint8_t  v3_disagree;      /* consecutive decodable boundaries disagreeing with the free-wheeled IV    */
     /* diag */
-    uint32_t v3_locks;         /* cold locks won (2-of-2)                                                  */
+    uint32_t v3_locks;         /* cold locks won (2-of-2, or ONE window on the caller's prediction)        */
     uint32_t v3_freewheels;    /* boundaries carried by the deterministic advance (undecodable window)     */
     uint32_t v3_resyncs;       /* IV re-adopted after a slip (2-of-2)                                      */
     uint32_t v3_desyncs;       /* locks given up (sustained disagreement) -> blind re-acquire              */

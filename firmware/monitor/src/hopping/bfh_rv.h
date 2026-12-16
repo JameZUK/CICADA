@@ -1,5 +1,5 @@
-/* bfh_rv.h — a call's start does not move at a dwell edge. Pure, host-tested (bfhrvhost.c); mode_dmr.inc.c applies all
- * three (bfh_khz / bfh_park / fh_hop_tick).
+/* bfh_rv.h — a call's start does not move at a dwell edge. Pure, host-tested (bfhrvhost.c); mode_dmr.inc.c applies them
+ * (bfh_khz / bfh_park / fh_hop_tick; dmr_over the key's wait for a close edge, #203).
  *
  * Why (measured). Every over's IV_0 starts the superframe counter at 0, so every burst-FH call begins in its rendezvous: the
  * LC and PI headers, then superframes 0..AESFH_BFH_RV_LEN-1 (1.44 s), all on the slow-FH channel — which each radio computes
@@ -28,7 +28,9 @@
  * later, and that receiver could late-enter in the first visit; now the call stays on the old channel for the whole visit
  * and that receiver hears it at the next visit (superframe 16, 5.76 s) or not at all. Exposure: a press within |skew| of
  * the edge, vs the ~500 ms onset this rule protects — a gain while the clocks agree to the time sync's 50 ms (a follower
- * applies every estimate under 50 ms, so the pair holds to one estimate's scatter); measured on hardware. */
+ * applies every estimate under 50 ms, so the pair holds to one estimate's scatter); measured on hardware. Since #203 a key
+ * within FH_KEY_EDGE_GUARD_MS (150 ms) of its own edge waits for it and keys on the next channel, so this exposure is now
+ * a skew larger than that guard. */
 #ifndef BFH_RV_H
 #define BFH_RV_H
 #include <stdint.h>
@@ -41,6 +43,16 @@
  * home 0 = none latched (the schedule, as before this rule). */
 static inline uint32_t bfh_rv_khz(uint32_t burst, uint32_t home, uint32_t sched){
     return (home && burst < BFH_RV_FIRST_BURSTS) ? home : sched;
+}
+
+/* #173: a rendezvous burst of a LATER visit (superframe AESFH_BFH_RV_EVERY on). The call's first visit airs on its home and
+ * every other burst on a channel keyed on the call itself (bfh_khz), so these are the only bursts a receiver hears BECAUSE
+ * its clock agrees with the sender's: a receiver whose clock is off still follows a call it caught at the start (by
+ * design), but parks on its own clock's channel at each later visit. The receiver counts its deliveries of them
+ * (g_bfh_rv_later, `hop burst` rv-later=): measured 2026-12-11 on 4 channels, a receiver 38 s off stayed with a call it
+ * caught (585 of 585 decrypted) and delivered 223 of 310 bursts against 306 on the shared clock. */
+static inline int bfh_rv_later(uint32_t burst){
+    return burst >= BFH_RV_FIRST_BURSTS && aesfh_bfh_is_rendezvous(burst);
 }
 
 /* A received call's home still governs: from its onset (no delivery yet) until BFH_RV_FIRST_MS after its first delivery. */
@@ -57,6 +69,27 @@ static inline int bfh_rv_rx_window(uint32_t first_dlv_ms, uint32_t now_ms){
 #define FH_EDGE_DEFER_MS (2u * BFH_RV_FIRST_MS)
 static inline int fh_deferred_due(uint32_t now_ms, uint32_t edge_ms){
     return (int32_t)(now_ms - edge_ms) >= (int32_t)FH_EDGE_DEFER_MS;
+}
+
+/* #203: a key whose carrier reaches the air only after the dwell edge. A receiver with no carrier evidence takes the edge
+ * at once (fh_dwell_waits), while the sender keys on the channel the schedule gives at the key (net_active_khz) and holds
+ * it through its first visit (bfh_rv_khz). From the key to the other radio's carrier event is -13 .. +76 ms (median 30;
+ * n=58 two-radio overs, 2026-12-13..16, each radio measured from its own dwell landing), so a key in a dwell's last ~80 ms
+ * aired its header and first visit on the channel the receiver had just left: on hardware (s_f202c), a key 36 ms before
+ * the edge, the receiver landed 35 ms after it and heard none of the over. A key that close waits for the edge and keys on
+ * the next dwell's channel — what a key at or after the edge already does (#28: presses 0-130 ms before the edge, keyed at
+ * or after it, whole 24/24). FH_KEY_EDGE_GUARD_MS covers the measured maximum (76) and the clocks' agreement (the time
+ * sync's 50 ms) with margin. Note: the cost. That wait, at most, in that share of keys (150 of 8000 ms: 1.9 %).
+ * The key then lands the dwell the clock has reached, when the service has not yet (dmr_over: fh_hop_tick(1), timeline
+ * H4): the over's channel follows the schedule only within the band the radio is tuned to, so across a VHF/UHF edge it
+ * keyed the old band whether it waited or not — the service lands ~25-45 ms after the edge — and burst FH holds the
+ * first channel for the whole first visit (s_f203a, 2026-12-16: 6 of 6 such keys unheard).
+ * -> ms to wait before keying, 0 = key now. now_ms / edge_ms on the wrapping ms clock (the RTC's s * 1000 + ms): a key at
+ * or after the edge never waits (the difference wraps far past the guard). */
+#define FH_KEY_EDGE_GUARD_MS 150u
+static inline uint32_t fh_key_edge_wait_ms(uint32_t now_ms, uint32_t edge_ms){
+    const uint32_t ahead = edge_ms - now_ms;
+    return (ahead != 0u && ahead <= FH_KEY_EDGE_GUARD_MS) ? ahead : 0u;
 }
 /* ...but the instant is for a call that is still up. It exists so that the two radios of one call release together,
  * mid-call. Once the call that deferred an edge has ended — or never was one — nothing is aligned by waiting: the sender,
@@ -114,5 +147,21 @@ static inline int fh_dwell_waits(int tx_active, uint32_t rl_sent, int rx_busy, i
     if (tx_active) return rl_sent < BFH_RV_FIRST_BURSTS;   /* this radio's header + first visit: the LC, the PI, 24 frames */
     if (rx_busy && !rx_call_active) return 1;        /* a received call's onset: carrier .. first delivery */
     return rx_home;                                  /* burst FH: the received call's first rendezvous visit */
+}
+
+/* #200: the call a deferred edge is held for (fh_edge_waits' call_up): our over, or a received call delivering — but not
+ * the kept call picked up again after its follow expired (rx_kept: an onset bfh_rx_kept_back took for its return, which no
+ * header or PI has shown to be a new call). That call is in a later visit, whose channel moves with the schedule at the
+ * edge: its sender did not wait, so a receiver that waited through the onset lets the edge go at its first delivery.
+ * The onset itself still waits (fh_dwell_waits): until a decoded burst says which call it is, a presumed return may be a
+ * new over keyed just before the edge, whose sender holds its home through its first visit. On hardware (s_f200a, an onset
+ * that did not wait): a new over keyed 149 / 204 ms before the edge lost its header 2 times of 3, the receiver leaving 151 /
+ * 218 ms after the sync event, ~100 ms before the header's LC arrived. A presumed return's home never governs
+ * (bfh_home_now), so once it delivers nothing on the receiving side holds the edge.
+ * Note: the cost. A return whose onset straddles the edge waits on the old channel: if a burst from before the edge still
+ * delivers, the receiver leaves at that delivery, a burst late; if none does, it leaves when the onset is lost (the carrier
+ * or sync loss ends it), and picks the return up again on the new channel. */
+static inline int fh_call_up(int tx_active, int rx_call_active, int rx_kept){
+    return tx_active || (rx_call_active && !rx_kept);
 }
 #endif

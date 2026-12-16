@@ -4,13 +4,12 @@
 #ifndef KNOBS_GEN_H
 #define KNOBS_GEN_H
 typedef struct { const char *name; void *p; unsigned char size; unsigned char noreset; uint32_t dflt; } knob_t;
-#define KNOB_COUNT 94
-#define KNOB_BOOT_BYTES 163
+#define KNOB_COUNT 93
+#define KNOB_BOOT_BYTES 162
 static const knob_t g_knobs[KNOB_COUNT] = {
     { "g_amp_on_pins", (void*)&g_amp_on_pins, 4, 0, (uint32_t)(0) },
     { "g_ap_on", (void*)&g_ap_on, 1, 0, (uint32_t)(0) },
     { "g_apc_cap", (void*)&g_apc_cap, 1, 0, (uint32_t)(0xFF) },
-    { "g_bfh_clpark_ovr", (void*)&g_bfh_clpark_ovr, 1, 0, (uint32_t)(BFH_OVR_NONE) },
     { "g_bfh_conceal_ovr", (void*)&g_bfh_conceal_ovr, 1, 0, (uint32_t)(BFH_OVR_NONE) },
     { "g_bfh_ovr", (void*)&g_bfh_ovr, 1, 0, (uint32_t)(BFH_OVR_NONE) },
     { "g_bl_timeout_ms", (void*)&g_bl_timeout_ms, 4, 0, (uint32_t)(BL_DEFAULT_S * 1000u) },

@@ -142,14 +142,17 @@ def check(root=None):
                 if back >= 0 and d0 - back < 3000:
                     fails.append("%s: %s runs BEFORE ctlm_deliver() in the same loop — a parked reply is overtaken "
                                  "by a retry / give-up" % (fn, keyer[:-3]))
-    # 7. the BAND-PLAN keyers (advert / push, group or individual) are called only by bpw_service (bracketed by
-    # bpw_key_begin — check_bandplan_wire pins that), the console's cmd_plan (under dispatch's bus) and their own
-    # wrappers. A page that calls bpw_push() from settings_drain() — no bus, no bracket, and rule 1 blind to it because
-    # bpw_push is not a ctlb_* name — takes the master's SCT down mid-push (6 E-0102 + 2 E-0202 within ~1 s).
+    # 7. the BAND-PLAN keyers (advert / push: group, individual, or of a given plan) are called only by bpw_service and
+    # the Send to Net it calls (bpw_net_send; both bracketed by bpw_key_begin — check_bandplan_wire pins that), the
+    # console's cmd_plan (under dispatch's bus) and their own wrappers. A page that keyed a push from settings_drain() —
+    # no bus, no bracket, and rule 1 blind to it because bpw_push_* is not a ctlb_* name — took the master's SCT down
+    # mid-push (6 E-0102 + 2 E-0202 within ~1 s). The `_of` forms (a given plan: #111's draft) are keyers too (R-C5).
     checks += 1
-    BPW = re.compile(r"\b(bpw_push(?:_to)?|bpw_advert(?:_to)?)\s*\(")
-    BPW_OK = {("bandplan_wire.inc.c", "bpw_service"), ("bandplan_store.inc.c", "cmd_plan"),
-              ("bandplan_wire.inc.c", "bpw_push"), ("bandplan_wire.inc.c", "bpw_advert")}   # the two group wrappers
+    BPW = re.compile(r"\b(bpw_push(?:_to|_of)?|bpw_advert(?:_to|_of)?)\s*\(")
+    BPW_OK = {("bandplan_wire.inc.c", "bpw_service"), ("bandplan_wire.inc.c", "bpw_net_send"),
+              ("bandplan_store.inc.c", "cmd_plan"),
+              ("bandplan_wire.inc.c", "bpw_advert"),                                       # the group advert wrapper
+              ("bandplan_wire.inc.c", "bpw_advert_to"), ("bandplan_wire.inc.c", "bpw_push_to")}   # the live-plan wrappers
     for fn in units(root):
         src = strip(open(fwsrc.path(fn, root), encoding="utf-8").read())
         for m in BPW.finditer(src):
@@ -171,6 +174,12 @@ def selftest():
         for f in fwsrc.names():
             if f.endswith((".c", ".h")):
                 shutil.copy(fwsrc.path(f), d)
+        # the idle tick's deliver line, taken from the source with whatever its comment says: a case anchors on code, never
+        # on a comment's wording (a reworded comment broke this one, #179)
+        _m = re.search(r"            if \(ctlb_service\(\)\) \(void\)ctlm_deliver\(\);[^\n]*\n"
+                       r"            g_con_sec = CON_SEC_XCH;\n            xch_service\(\);",
+                       open(os.path.join(d, "main.c"), encoding="utf-8").read())
+        idle_deliver = _m.group(0) if _m else "<the idle tick's deliver line was not found in main.c>"
         cases = [
             ("pairing keys an offer itself again (the menu-path defect)",
              "pair_wire.inc.c", "static void pair_cmd_reoffer(void)\n{",
@@ -188,7 +197,10 @@ def selftest():
              "call_wire.inc.c", "    xch_request(XCH_CALL, &s);",
              "    (void)ctlb_tx_message(0, 0u, s.dst, g_dmr_id, (int)s.group);"),
             ("the Hop Plan page keys the plan push itself again",
-             "plan_menu.inc.c", "#define PLAN_MENU_NET_SEND() bpw_net_request()", "#define PLAN_MENU_NET_SEND() bpw_push()"),
+             "plan_menu.inc.c", "#define PLAN_MENU_NET_SEND() bpw_net_request()", "#define PLAN_MENU_NET_SEND() bpw_push_to(0u)"),
+            ("a menu action keys a given plan's push (the _of form, #111's draft)",
+             "settings_apply.inc.c", "static void settings_drain(void)\n{",
+             "static void settings_drain(void)\n{ (void)bpw_push_of(0u, &g_bp, bp_version());"),
             ("a menu action keys a plan advert",
              "settings_apply.inc.c", "static void settings_drain(void)\n{", "static void settings_drain(void)\n{ (void)bpw_advert();"),
             ("nobody runs the engine",
@@ -205,7 +217,7 @@ def selftest():
              "mode_dmr.inc.c", "        if(ctlb_service()) (void)ctlm_deliver();\n",
              "        ctlb_arq_service();\n        if(ctlb_service()) (void)ctlm_deliver();\n"),
             ("the idle tick keys before it delivers",
-             "main.c", "            if (ctlb_service()) (void)ctlm_deliver();   /* reassemble, then AUTHENTICATE. No bus. */\n            g_con_sec = CON_SEC_XCH;\n            xch_service();",
+             "main.c", idle_deliver,
              "            g_con_sec = CON_SEC_XCH;\n            xch_service();\n            if (ctlb_service()) (void)ctlm_deliver();"),
         ]
         for name, fn, a, b in cases:

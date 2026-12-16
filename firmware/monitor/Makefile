@@ -593,6 +593,7 @@ compilecheck:
 	@LC_ALL=C $(CC) $(CFLAGS) -DCICADA_RELEASE -fsyntax-only main.c >/dev/null 2>.compilecheck.log || { grep -m8 -E 'error' .compilecheck.log; rm -f .compilecheck.log; echo "compilecheck FAILED: main.c does not compile with -DCICADA_RELEASE"; exit 1; }; rm -f .compilecheck.log
 
 gateselftests: compilecheck
+	@python3 ../../tools/gateproof.py --selftest   # the mirror every gate proof runs in: a scratch file a parallel target deletes mid-copy is skipped, a real copy error is not
 	@python3 ../../tools/audit_gates.py --selftests
 	@python3 ../../tools/check_variant.py --selftest >/dev/null || { echo "check_variant --selftest FAILED (factory variant)"; exit 1; }
 	@python3 ../../tools/check_callopen.py --selftest
@@ -621,6 +622,7 @@ gateselftests: compilecheck
 	@python3 ../../tools/fmtone.py --selftest >/dev/null || { echo "fmtone --selftest FAILED (TBST on-air tone witness)"; exit 1; }
 	@python3 ../../tools/fontgen.py --selftest >/dev/null || { echo "fontgen --selftest FAILED (font blob + stale-blob gate)"; exit 1; }
 	@python3 ../../bench/recipes/rfarrive.py --selftest >/dev/null || { echo "rfarrive --selftest FAILED (sub-audio line parser)"; exit 1; }
+	@python3 ../../bench/recipes/fhrejoin.py --selftest >/dev/null || { echo "fhrejoin --selftest FAILED (FH follow verdict: burst-FH counters vs the slow-FH dwell rule; the burst-FH skew control)"; exit 1; }
 	@python3 ../../bench/recipes/flash.py --selftest >/dev/null || { echo "flash --selftest FAILED (flash-boot evidence capture)"; exit 1; }
 	@python3 ../../bench/recipes/hrfsens.py --selftest >/dev/null || { echo "hrfsens --selftest FAILED (PI scorer / on-air sub-audio verdict)"; exit 1; }
 	@python3 ../../bench/recipes/txtransport.py --selftest >/dev/null || { echo "txtransport --selftest FAILED (HackRF-vs-RX per-channel comparison / air burst labels / sustained window)"; exit 1; }
@@ -842,11 +844,21 @@ menuhost:
 	  gcc -O2 $(HOSTW) -std=c11 -D$$M tests/menuhost.c -o /tmp/mon_menuhost_mut || { echo "  FAULT-INJECT BROKEN: $$M does not COMPILE"; exit 1; }; \
 	  if /tmp/mon_menuhost_mut > /dev/null 2>&1; then echo "  FAULT-INJECT FAILED: $$M passed menuhost (mode-aware rows; hidden rows, info rows, an edit's channel)"; exit 1; fi; done
 
+# R-C3 (#70): Hopping > Carrier Park's row, back in MI_HOPADV — a retired id must have no control
+SETTINGS_RETIRED_MUT = '/^static const menu_item MI_HOPADV\[\] = {$$/a\  { "Carrier Park", MI_BOOL, SET_BFH_CLPARK, 0, 2, OPT_OFFON, "x", 0, MR_DMR },'
 settingshost:
 	@gcc -O2 $(HOSTW) -std=c11 tests/settingshost.c -o /tmp/mon_settingshost && /tmp/mon_settingshost > /dev/null
 	@for M in SET_FAULT_TEXT_DIRECT SET_FAULT_TEXT_NO_BUSY MENU_FAULT_BOUNDS_NEXT; do \
 	  gcc -O2 -w -std=c11 -D$$M tests/settingshost.c -o /tmp/mon_settingshost_mut || { echo "  FAULT-INJECT BROKEN: $$M does not COMPILE"; exit 1; }; \
 	  if /tmp/mon_settingshost_mut > /dev/null 2>&1; then echo "  FAULT-INJECT FAILED: $$M passed settingshost (the name edit is handed to the console's drain; each setting's own bounds)"; exit 1; fi; done
+	@# R-C3 (#70): the retired Carrier Park row put back, in a COPY of menu.inc.c (the shipped source carries no fake row
+	@#   for the text gates to read) — t_ids_covered must FAIL. -I puts the copy ahead of CPATH's src/ui.
+	@rm -rf /tmp/mon_settingshost_mutsrc && mkdir -p /tmp/mon_settingshost_mutsrc && \
+	  sed $(SETTINGS_RETIRED_MUT) src/ui/menu.inc.c > /tmp/mon_settingshost_mutsrc/menu.inc.c && \
+	  if cmp -s src/ui/menu.inc.c /tmp/mon_settingshost_mutsrc/menu.inc.c; then echo "  FAULT-INJECT FAILED: the retired-row mutant did not apply"; exit 1; fi; \
+	  gcc -O2 -w -std=c11 -I/tmp/mon_settingshost_mutsrc tests/settingshost.c -o /tmp/mon_settingshost_mut \
+	    || { echo "  FAULT-INJECT BROKEN: the retired-row mutant does not COMPILE"; exit 1; }; \
+	  if /tmp/mon_settingshost_mut > /dev/null 2>&1; then echo "  FAULT-INJECT FAILED: the retired Carrier Park row passed settingshost (#70)"; exit 1; fi
 
 # the status bar's decisions (src/ui/ui_status.h) against the approved legend, + 3 mutants that must FAIL it.
 # the tone-gate record (src/console/tgate.inc.c) + one sed mutant per way it can fail; every mutant must FAIL.
@@ -916,18 +928,42 @@ BFHTXCLK_MUTS = \
   's/    if (!anchored) return 1;/    (void)anchored;/' \
   's/    return xband || since_us >= BFH_TX_HOP_US;/    return since_us >= BFH_TX_HOP_US;/' \
   's/    return xband || since_us >= BFH_TX_HOP_US;/    return 1;/' \
-  's/    return xband || since_us >= BFH_TX_HOP_US;/    return xband \&\& since_us >= BFH_TX_HOP_US;/'
+  's/    return xband || since_us >= BFH_TX_HOP_US;/    return xband \&\& since_us >= BFH_TX_HOP_US;/' \
+  's/    return BFH_FW_FOLLOW;/    return BFH_FW_EXPIRED;/' \
+  's/    if (el_ms > BFH_RX_FOLLOW_MS) return BFH_FW_EXPIRED;//' \
+  's/    if (term) return BFH_FW_TERM;//' \
+  's/\#define BFH_RX_FOLLOW_MS 2000u/\#define BFH_RX_FOLLOW_MS 1000u/' \
+  's/\#define BFH_RX_FOLLOW_MS 2000u/\#define BFH_RX_FOLLOW_MS 6000u/' \
+  's/    if ((cand ^ kept_iv) \& 0xFFFFF000u) return 0; .*//' \
+  's/    return d >= -1 \&\& d <= 1;/    return d == 0;/' \
+  's/    return d >= -1 \&\& d <= 1;/    return d >= -2 \&\& d <= 2;/' \
+  's/ \/ AESFH_SUBFRAMES) - 1;/ \/ AESFH_SUBFRAMES);/' \
+  's/ + 9u) \/ AESFH_SUBFRAMES)/) \/ AESFH_SUBFRAMES)/' \
+  's/    const int32_t d = (int32_t)(cand \& 0xFFFu) - pred;/    const int32_t d = (int32_t)(cand \& 0xFFFu) - (pred \& 0xFFF);/' \
+  's/        if (s >= 0 \&\& (uint32_t)s % AESFH_BFH_RV_EVERY < AESFH_BFH_RV_LEN) return 1;/        (void)s;/' \
+  's/    if (p > 0xFFF) return 0;/    return 1;/' \
+  's/    for (int32_t s = p - 1; s <= p + 1; s++)/    for (int32_t s = p; s <= p; s++)/' \
+  's/(uint32_t)s % AESFH_BFH_RV_EVERY < AESFH_BFH_RV_LEN/(uint32_t)s < AESFH_BFH_RV_LEN/' \
+  's/    if (p > 0xFFF) return 0;//' \
+  's/ + 5u) \/ AESFH_SUBFRAMES);/ + 9u) \/ AESFH_SUBFRAMES) - 1;/'
 bfhtxclkhost:
-	@gcc -O2 $(HOSTW) -std=c11 -DBFH_TXCLK_SRC='"bfh_txclk.h"' tests/bfhtxclkhost.c -o /tmp/mon_bfhtxclkhost && /tmp/mon_bfhtxclkhost > /dev/null
+	@gcc -O2 $(HOSTW) -std=c11 -I$(CRYPTO) -DBFH_TXCLK_SRC='"bfh_txclk.h"' tests/bfhtxclkhost.c -o /tmp/mon_bfhtxclkhost && /tmp/mon_bfhtxclkhost > /dev/null
 	@n=0; for m in $(BFHTXCLK_MUTS); do n=$$((n+1)); sed "$$m" src/hopping/bfh_txclk.h > /tmp/bfh_txclk_mut.h; \
 	  if cmp -s src/hopping/bfh_txclk.h /tmp/bfh_txclk_mut.h; then echo "  FAULT-INJECT FAILED: bfhtxclk mutant $$n did not apply"; exit 1; fi; \
-	  gcc -O2 -w -std=c11 -DBFH_TXCLK_SRC='"/tmp/bfh_txclk_mut.h"' tests/bfhtxclkhost.c -o /tmp/mon_bfhtxclkhost_mut || { echo "  FAULT-INJECT BROKEN: mutant $$n does not compile"; exit 1; }; \
+	  gcc -O2 -w -std=c11 -I$(CRYPTO) -DBFH_TXCLK_SRC='"/tmp/bfh_txclk_mut.h"' tests/bfhtxclkhost.c -o /tmp/mon_bfhtxclkhost_mut || { echo "  FAULT-INJECT BROKEN: mutant $$n does not compile"; exit 1; }; \
 	  if /tmp/mon_bfhtxclkhost_mut > /dev/null 2>&1; then echo "  FAULT-INJECT FAILED: bfhtxclk mutant $$n passed bfhtxclkhost"; exit 1; fi; done; \
-	  echo "bfhtxclkhost: OK — $$n mutants (any edge hops, loose tolerance, no slot clock, no late cut-off, no hop delay, a slot hopped twice, no horizon, no modulo, no first-edge anchor; a band change waits for the pass, every hop at the edge, only band changes hop) all FAIL"
+	  echo "bfhtxclkhost: OK — $$n mutants (any edge hops, loose tolerance, no slot clock, no late cut-off, no hop delay, a slot hopped twice, no horizon, no modulo, no first-edge anchor; a band change waits for the pass, every hop at the edge, only band changes hop; #70 a loss is never followed, the follow never ends, a terminator does not park, the old 1 s window, a window that outlasts a re-key's first visit; #189 another over kept, an exact superframe only, +-2 superframes, the prediction a superframe late, not centred, a prediction that wraps; #200 a return never seen, every onset a return, no +-1 superframe, the first visit only, a prediction that wraps, the delivery's prediction for the onset's) all FAIL"
 	@grep -q 'if(!bfh_txclk_on_cadence(g_bfh_tx_anch, (now - g_bfh_tx_anc_t) / CYCLES_PER_MS)){ g_bfh_tx_offcad++; bfh_stray_note(now); }$$' src/radio/mode_dmr.inc.c && \
 	  grep -q 'const uint32_t m = bfh_txclk_wheel((now - g_bfh_tx_anc_t) / CYCLES_PER_MS, &g_bfh_tx_wheel);' src/radio/mode_dmr.inc.c && \
 	  grep -q '    if(!bfh_txclk_hop_now(k && fh_xband_needed(k), since_us)) return;' src/radio/mode_dmr.inc.c || \
 	  { echo "bfhtxclkhost: FAIL — bfh_tx_tick no longer applies the burst clock's three decisions (R-C6 wiring)"; exit 1; }
+	@grep -q '^    switch(bfh_rx_follow(radio_call_ended(), el)){$$' src/radio/mode_dmr.inc.c || \
+	  { echo "bfhtxclkhost: FAIL — bfh_rx_freewheel no longer decides by bfh_rx_follow (#70, R-C6 wiring)"; exit 1; }
+	@grep -q '^    g_vrx.iv_expect = bfh_rx_kept_expect; ' src/radio/mode_dmr.inc.c && \
+	  grep -q '^    if(!bfh_rx_kept_iv(g_bfh_kept.iv, g_bfh_kept.sub, el, iv)) return 0;$$' src/radio/mode_dmr.inc.c || \
+	  { echo "bfhtxclkhost: FAIL — the receiver no longer asks the kept clock at every arm (iv_expect) or no longer decides by bfh_rx_kept_iv (#189, R-C6 wiring)"; exit 1; }
+	@grep -q '^    return el <= MP_PA_INTERLOCK_S \* 1000u && bfh_rx_kept_visit(g_bfh_kept.iv, g_bfh_kept.sub, el);$$' src/radio/mode_dmr.inc.c || \
+	  { echo "bfhtxclkhost: FAIL — the onset no longer asks bfh_rx_kept_visit whether it is the kept call coming back (#200, R-C6 wiring; check_fh_timing rule 19 holds the rest)"; exit 1; }
 # a call's start does not move at a dwell edge (src/hopping/bfh_rv.h): each mutant must FAIL bfhrvhost
 BFHRV_MUTS = \
   's/    return (home \&\& burst < BFH_RV_FIRST_BURSTS) ? home : sched;/    return sched;/' \
@@ -944,7 +980,18 @@ BFHRV_MUTS = \
   's/\#define BFH_RV_FIRST_BURSTS (AESFH_BFH_RV_LEN \* AESFH_BFH_BURSTS_PER_SF)/\#define BFH_RV_FIRST_BURSTS (2u * AESFH_BFH_RV_LEN * AESFH_BFH_BURSTS_PER_SF)/' \
   's/    return waits_now || (deferred \&\& call_up);/    return waits_now || deferred;/' \
   's/    return waits_now || (deferred \&\& call_up);/    return waits_now;/' \
-  's/    return waits_now || (deferred \&\& call_up);/    return deferred \&\& call_up;/'
+  's/    return waits_now || (deferred \&\& call_up);/    return deferred \&\& call_up;/' \
+  's/    return tx_active || (rx_call_active \&\& !rx_kept);/    return tx_active || rx_call_active;/' \
+  's/    return tx_active || (rx_call_active \&\& !rx_kept);/    return tx_active;/' \
+  's/    return burst >= BFH_RV_FIRST_BURSTS \&\& aesfh_bfh_is_rendezvous(burst);/    return aesfh_bfh_is_rendezvous(burst);/' \
+  's/    return burst >= BFH_RV_FIRST_BURSTS \&\& aesfh_bfh_is_rendezvous(burst);/    return burst >= BFH_RV_FIRST_BURSTS;/' \
+  's/    return (ahead != 0u \&\& ahead <= FH_KEY_EDGE_GUARD_MS) ? ahead : 0u;/    return 0u;/' \
+  's/\#define FH_KEY_EDGE_GUARD_MS 150u/\#define FH_KEY_EDGE_GUARD_MS 50u/' \
+  's/    return (ahead != 0u \&\& ahead <= FH_KEY_EDGE_GUARD_MS) ? ahead : 0u;/    return ahead;/' \
+  's/ahead <= FH_KEY_EDGE_GUARD_MS) ? ahead : 0u;/ahead < FH_KEY_EDGE_GUARD_MS) ? ahead : 0u;/' \
+  's/    return (ahead != 0u \&\& ahead <= FH_KEY_EDGE_GUARD_MS) ? ahead : 0u;/    return (now_ms < edge_ms \&\& ahead <= FH_KEY_EDGE_GUARD_MS) ? ahead : 0u;/'
+# bfhrvhost links the ONE rendezvous predicate (aesfh_bfh_is_rendezvous, derive.c) and what derive.c needs
+BFHRV_LINK = $(CRYPTO)/derive.c $(CRYPTO)/kdf.c $(CRYPTO)/sha256.c $(CRYPTO)/aes256.c
 # THE BUSY HOLD'S RANDOM BACKOFF (src/ui/busy_backoff.h): two radios held by one call key together about 1 in BB_SLOTS
 # times when it ends, not every time. busybackoffhost simulates them; the fixed guard alone (BB_FAULT_FIXED_GUARD) must
 # FAIL it; and the front panel's busy hold must be the code that draws it (main.c ptt_busy_gate).
@@ -957,16 +1004,18 @@ busybackoffhost:
 	@echo "busybackoffhost: OK — two held radios no longer key together every time (the fixed guard alone FAILS); main.c's busy hold draws the backoff"
 
 bfhrvhost:
-	@gcc -O2 $(HOSTW) -std=c11 -I$(CRYPTO) -DBFH_RV_SRC='"bfh_rv.h"' tests/bfhrvhost.c -o /tmp/mon_bfhrvhost && /tmp/mon_bfhrvhost > /dev/null
+	@gcc -O2 $(HOSTW) -std=c11 -I$(CRYPTO) -DBFH_RV_SRC='"bfh_rv.h"' tests/bfhrvhost.c $(BFHRV_LINK) -o /tmp/mon_bfhrvhost && /tmp/mon_bfhrvhost > /dev/null
 	@n=0; for m in $(BFHRV_MUTS); do n=$$((n+1)); sed "$$m" src/hopping/bfh_rv.h > /tmp/bfh_rv_mut.h; \
 	  if cmp -s src/hopping/bfh_rv.h /tmp/bfh_rv_mut.h; then echo "  FAULT-INJECT FAILED: bfhrv mutant $$n did not apply"; exit 1; fi; \
-	  gcc -O2 -w -std=c11 -I$(CRYPTO) -DBFH_RV_SRC='"/tmp/bfh_rv_mut.h"' tests/bfhrvhost.c -o /tmp/mon_bfhrvhost_mut || { echo "  FAULT-INJECT BROKEN: mutant $$n does not compile"; exit 1; }; \
+	  gcc -O2 -w -std=c11 -I$(CRYPTO) -DBFH_RV_SRC='"/tmp/bfh_rv_mut.h"' tests/bfhrvhost.c $(BFHRV_LINK) -o /tmp/mon_bfhrvhost_mut || { echo "  FAULT-INJECT BROKEN: mutant $$n does not compile"; exit 1; }; \
 	  if /tmp/mon_bfhrvhost_mut > /dev/null 2>&1; then echo "  FAULT-INJECT FAILED: bfhrv mutant $$n passed bfhrvhost"; exit 1; fi; done; \
-	  echo "bfhrvhost: OK — $$n mutants (home ignored, window never closes, our header never waits / always waits, no onset wait, no first-visit wait, the visit doubled, the header-only sender wait, the deferral never waits / not wrap-safe / shorter than a window, the gap buckets off by one, a deferral with no call up waits out the instant / one with a call up does not / an edge never waits now) all FAIL"
+	  echo "bfhrvhost: OK — $$n mutants (home ignored, window never closes, our header never waits / always waits, no onset wait, no first-visit wait, the visit doubled, the header-only sender wait, the deferral never waits / not wrap-safe / shorter than a window, the gap buckets off by one, a deferral with no call up waits out the instant / one with a call up does not / an edge never waits now, #200 the kept call's return holds a deferred edge like a new call / a received new call holds none, the first visit counted as a later one, every burst after it counted, #203 a key just before the edge never waits / the guard shorter than the key's latency / a key anywhere waits / the guard's last ms keys at once / not wrap-safe) all FAIL"
 	@grep -q '    uint32_t rv = bfh_rv_khz(burst, bfh_home_now(), fh_net_khz_at(rtc_read(), 0, 0));' src/radio/mode_dmr.inc.c && \
 	  grep -q '            if(!fh_deferred_due(esec \* 1000u + ems, edw.t0 \* 1000u)){ g_fh_dwell_waited++; return; }' src/radio/mode_dmr.inc.c && \
-	  grep -q '    if(g_enc_on && fh_edge_waits(g_fh_edge_deferred == ctr, _up, _fw)){' src/radio/mode_dmr.inc.c || \
-	  { echo "bfhrvhost: FAIL — bfh_khz / fh_hop_tick no longer apply src/hopping/bfh_rv.h (R-C6 wiring; check_fh_timing rule 19 holds the rest)"; exit 1; }
+	  grep -q '    if(g_enc_on && fh_edge_waits(g_fh_edge_deferred == ctr, _up, _fw)){' src/radio/mode_dmr.inc.c && \
+	  grep -q '        for(uint32_t i = 0; i < nd; i++) if(bfh_rv_later(nb + i)) g_bfh_rv_later++;' src/radio/mode_dmr.inc.c && \
+	  grep -q '    puts_(" rv-later="); putdec(g_bfh_rv_later);' src/radio/mode_dmr.inc.c || \
+	  { echo "bfhrvhost: FAIL — bfh_khz / fh_hop_tick / bfh_rx_on_delivery no longer apply src/hopping/bfh_rv.h, or rv-later is not printed (R-C6 wiring; check_fh_timing rule 19 holds the rest)"; exit 1; }
 VBERT_MUTS = \
   's/        st->dup++;/        st->ok++;/' \
   's/\#define VB_ACCEPT_EXP  11u/\#define VB_ACCEPT_EXP  16u/' \
@@ -1320,7 +1369,7 @@ settingsstorehost:
 	          PB_FAULT_NO_LOAD PB_FAULT_HOURS_NO_LOAD PB_FAULT_HOURS_NOT_STORED PB_FAULT_DIRTY_ON_HEARD PB_FAULT_PAIR_KEEPS_ROSTER PB_FAULT_LABEL_NO_ID PB_FAULT_PAIR_SAME_TIME PB_FAULT_JOIN_IGNORES_HEARD \
 	          CHAN_FAULT_ENC_DIR_FLIPPED CHAN_FAULT_ENC_PC9_STEPS CHAN_FAULT_ENC_RISING_ONLY CHAN_FAULT_KNOB_IGNORES_MENU \
 	          PREFS_FAULT_CONCEAL_READS_LIVE PREFS_FAULT_CONCEAL_NOT_STORED CHAN_FAULT_CONSOLE_0BASED \
-	          PREFS_FAULT_SWITCH_READS_LIVE PREFS_FAULT_SWITCH_NOT_STORED \
+	          PREFS_FAULT_SWITCH_READS_LIVE PREFS_FAULT_SWITCH_NOT_STORED PREFS_FAULT_RETIRED_STORED \
 	          PREFS_FAULT_ENH_NOT_STORED PREFS_FAULT_MICGATE_READS_OVERRIDE PREFS_FAULT_VOC_NOT_STORED PREFS_FAULT_ECHO_NOT_STORED \
 	          TXLEAD_FAULT_OVR_IGNORED TXLEAD_FAULT_FIXED_TOO; do \
 	  gcc -O2 -w -std=c11 -D$$m tests/settingsstorehost.c $(SSH_LINK) -o /tmp/mon_settingsstorehost_chm || { echo "  FAULT-INJECT BROKEN: $$m does not COMPILE"; exit 1; }; \
@@ -1341,7 +1390,7 @@ bandplanhost:
 # and no resync through the menu queue (it would re-queue itself for ever). Each mutant must FAIL it.
 planmenuhost:
 	@gcc -O2 $(HOSTW) -std=c11 tests/planmenuhost.c -o /tmp/mon_planmenuhost && /tmp/mon_planmenuhost > /dev/null
-	@for m in PLANM_FAULT_SLAVE_EDITS PLANM_FAULT_EDIT_UNSAVED PLANM_FAULT_RESYNC_QUEUES PLANM_FAULT_PUSH_DIRECT PLANM_FAULT_LEAVE_NO_SAVE PLANE_FAULT_EDIT_UNDER_OLD_TERM PLANE_FAULT_EDIT_NO_RELAND PLANM_FAULT_BAND_ONE_BAND; do \
+	@for m in PLANM_FAULT_SLAVE_EDITS PLANM_FAULT_EDIT_UNSAVED PLANM_FAULT_RESYNC_QUEUES PLANM_FAULT_PUSH_DIRECT PLANM_FAULT_LEAVE_NO_SAVE PLANE_FAULT_EDIT_UNDER_OLD_TERM PLANE_FAULT_EDIT_NO_RELAND PLANM_FAULT_BAND_ONE_BAND PLANE_FAULT_NO_DRAFT PLANE_FAULT_DRAFT_OUTLIVES_PLAN PLANM_FAULT_LEAVE_KEEPS_DRAFT PLANM_FAULT_STALE_SILENT PLANE_FAULT_LOCAL_NO_RELAND; do \
 	  gcc -O2 -w -std=c11 -D$$m tests/planmenuhost.c -o /tmp/mon_planmenuhost_mut || { echo "  FAULT-INJECT BROKEN: $$m does not compile"; exit 1; }; \
 	  if /tmp/mon_planmenuhost_mut > /dev/null 2>&1; then echo "  FAULT-INJECT FAILED: $$m passed planmenuhost"; exit 1; fi; done
 
@@ -1496,7 +1545,10 @@ settingsapplyhost:
 # R-C3 (#129): the bulk router keeps a block whose CRC fails / a CRC that ignores the segment (a header-less block lands
 # in the wrong segment) / an armed router that does not try a block outside a train (a lost first header loses a segment)
 CTLB_MUTS = CTLB_FAULT_BULK_NO_PAR_UNITS CTLB_FAULT_BULK_REBUILD_NOP CTLB_FAULT_BULK_PARBAD_BLIND CTLB_FAULT_MISS_COUNTS_SEEN CTLB_FAULT_BULK_NO_CRC CTLB_FAULT_BULK_CRC_NO_SEG CTLB_FAULT_BULK_NO_LONE CTLB_FAULT_BULK_NO_INFLIGHT CTLB_FAULT_V2_RETRY_REPEATS CTLB_FAULT_V2_CRC_NO_ID CTLB_FAULT_V2_KEEPS_ROWS \
-            CTLB_FAULT_V2_NO_SHELF CTLB_FAULT_V2_PAIR_SHARES_ID CTLB_FAULT_V2_NO_RANK
+            CTLB_FAULT_V2_NO_SHELF CTLB_FAULT_V2_PAIR_SHARES_ID CTLB_FAULT_V2_NO_RANK CTLB_FAULT_V2_NO_PEER CTLB_FAULT_V2_PEER_GROUP \
+            CTLB_FAULT_V2_PEER_NEVER_AGES CTLB_FAULT_V2_NO_AGAIN CTLB_FAULT_V2_AGAIN_ANY_AIRING \
+            CTLB_FAULT_V2_NO_PREAMBLE CTLB_FAULT_V2_PRE_NEWEST CTLB_FAULT_V2_PRE_ANY_AGE CTLB_FAULT_V2_PRE_ANY_K \
+            CTLB_FAULT_V2_PRE_INDIVIDUAL CTLB_FAULT_V2_PRE_NO_MERGE
 ctlbursthost:
 	@gcc -O2 $(HOSTW) -std=c11 -I$(CRYPTO) tests/ctlbursthost.c $(CRYPTO)/fec.c -o /tmp/mon_ctlbursthost && /tmp/mon_ctlbursthost > /dev/null
 	@for d in $(CTLB_MUTS); do gcc -O2 -w -std=c11 -D$$d -I$(CRYPTO) tests/ctlbursthost.c $(CRYPTO)/fec.c -o /tmp/mon_ctlbursthost_mut \
@@ -1504,7 +1556,7 @@ ctlbursthost:
 	  if /tmp/mon_ctlbursthost_mut > /dev/null 2>&1; then echo "  FAULT-INJECT FAILED: -D$$d passed ctlbursthost"; exit 1; fi; done
 
 # R-C3: during a pairing the ARQ and its ACKs ride the pairing ladder (never a level) — each mutant must FAIL ctlbursttxhost
-CTLBTX_MUTS = CTLB_FAULT_BULK_NO_PAR_UNITS CTLB_FAULT_BULK_REBUILD_NOP CTLB_FAULT_KEYS_OVER_BURSTS CTLB_FAULT_BULK_UNSTAMPED CTLB_FAULT_HOLD_OUTLIVES_TRANS CTLB_FAULT_KEYS_OVER_PTT CTLB_FAULT_KEYS_OVER_DATA CTLB_FAULT_HIST_NO_TYPE CTLB_FAULT_BRACKET_KEYS_IN_ANALOG CTLB_FAULT_MODE_UNDER_LOCK CTLB_FAULT_KEYS_IN_ANALOG CTLB_FAULT_FIRST_FAIL_REFUSES CTLB_FAULT_GIVEUP_PROMOTES CTLB_FAULT_EXCL_GIVEUP_PROMOTES CTLB_FAULT_RESP_OVERWRITE CTLB_FAULT_KEYS_OVER_RX_CALL CTLB_FAULT_DUE_FROM_SERVICE CTLB_FAULT_DUE_BASELINE_STALE CTLB_FAULT_DUE_NEVER_EXPIRES CTLB_FAULT_ARQ_NO_CAP CTLB_FAULT_PAIR_ACK_CLIMBS CTLB_FAULT_PAIR_FROM_ZERO PWR_FAULT_PAIR_TRY_RUNG_ONLY CTLB_FAULT_PAIR_ARQ_LEVEL PWR_FAULT_VLOW_DERIVED
+CTLBTX_MUTS = CTLB_FAULT_BULK_NO_PAR_UNITS CTLB_FAULT_BULK_REBUILD_NOP CTLB_FAULT_KEYS_OVER_BURSTS CTLB_FAULT_KEYS_OVER_ACK CTLB_FAULT_BULK_UNSTAMPED CTLB_FAULT_HOLD_OUTLIVES_TRANS CTLB_FAULT_KEYS_OVER_PTT CTLB_FAULT_KEYS_OVER_DATA CTLB_FAULT_HIST_NO_TYPE CTLB_FAULT_BRACKET_KEYS_IN_ANALOG CTLB_FAULT_MODE_UNDER_LOCK CTLB_FAULT_KEYS_IN_ANALOG CTLB_FAULT_FIRST_FAIL_REFUSES CTLB_FAULT_GIVEUP_PROMOTES CTLB_FAULT_EXCL_GIVEUP_PROMOTES CTLB_FAULT_RESP_OVERWRITE CTLB_FAULT_KEYS_OVER_RX_CALL CTLB_FAULT_DUE_FROM_SERVICE CTLB_FAULT_DUE_BASELINE_STALE CTLB_FAULT_DUE_NEVER_EXPIRES CTLB_FAULT_ARQ_NO_CAP CTLB_FAULT_PAIR_ACK_CLIMBS CTLB_FAULT_PAIR_ACK_NO_HOLD CTLB_FAULT_PAIR_FROM_ZERO PWR_FAULT_PAIR_TRY_RUNG_ONLY CTLB_FAULT_PAIR_ARQ_LEVEL PWR_FAULT_VLOW_DERIVED CTLB_FAULT_TWICE_NEW_NS CTLB_FAULT_TWICE_SAME_ROWS
 ctlbursttxhost:
 	@gcc -O2 $(HOSTW) -std=c11 -I$(CRYPTO) tests/ctlbursttxhost.c $(CRYPTO)/fec.c -o /tmp/mon_ctlbursttxhost && /tmp/mon_ctlbursttxhost > /dev/null
 	@for d in $(CTLBTX_MUTS); do gcc -O2 -w -std=c11 -D$$d -I$(CRYPTO) tests/ctlbursttxhost.c $(CRYPTO)/fec.c -o /tmp/mon_ctlbursttxhost_mut \
@@ -1512,7 +1564,8 @@ ctlbursttxhost:
 	  if /tmp/mon_ctlbursttxhost_mut > /dev/null 2>&1; then echo "  FAULT-INJECT FAILED: -D$$d passed ctlbursttxhost"; exit 1; fi; done
 
 # R-C3: the pump keeps draining past a completed message (a parked header then resets it before delivery); the receive log
-# (#145) merges two overs, drops the LOST entry, names the slot's message when the one lost was the shelf's (S3), never holds
+# (#145) merges two overs, drops the LOST entry, names the slot's message when the one lost was the shelf's (S3), never holds;
+# #172: route77 never notes a preamble — a header-lost message is then never named
 CTLBRX_MUTS = 's/^                    return done;$$//' \
               's/g_ctlb_rx_msg_0d = g_cbstash_pop_0d;/g_ctlb_rx_msg_0d = g_cd_0d_n;/' \
               's/^    if (g_rxo_cur.open && (uint32_t)(now - g_rxo_cur.last) > RXO_GAP_MS) rxo_close_();//' \
@@ -1520,7 +1573,8 @@ CTLBRX_MUTS = 's/^                    return done;$$//' \
               's/if (r->n_shelved != put0) rxo_lost(sheld0, sk0, ssrc0, 0u);/if (0) ;/' \
               's/{ return !g_rxo_stop || (int32_t)(k_ticks - g_rxo_stop) < 0; }/{ return 1; }/' \
               's/^    if (!rxo_on()) return;                                    \/\* R-C3: CTLBRX_MUTS 6 \*\///' \
-              's/^    if (g_rxo_cur.c\[RXO_T_LC\] >= 3u && !g_rxo_cur.c\[RXO_T_HDR\]) tape_note_rxbad();//'
+              's/^    if (g_rxo_cur.c\[RXO_T_LC\] >= 3u && !g_rxo_cur.c\[RXO_T_HDR\]) tape_note_rxbad();//' \
+              's/^        ctlb_pre_note(b + 3, (unsigned)(n - 3), k_ticks);   \/\* R-C3: CTLBRX_MUTS 9 \*\///'
 ctlburstrxhost:
 	@gcc -O2 $(HOSTW) -std=c11 -I$(CRYPTO) tests/ctlburstrxhost.c $(CRYPTO)/fec.c -o /tmp/mon_ctlburstrxhost && /tmp/mon_ctlburstrxhost > /dev/null
 	@n=0; for m in $(CTLBRX_MUTS); do n=$$((n+1)); sed "$$m" src/network/ctl_burst_rx.inc.c > /tmp/ctlbrx_mut.inc.c; \
@@ -1531,7 +1585,7 @@ ctlburstrxhost:
 
 # bpwrxhost: the REAL bpw_rx_ctl (src/hopping/bandplan_wire.inc.c) + mastership + control crypto — the plan handover's
 # receive decisions in BOTH version orders. A refused pairing plan must not be ACKed whichever side is newer.
-BPWRX_MUTS = BPW_FAULT_GRANT_WITHOUT_PLAN BPW_FAULT_STEPDOWN_UNSAVED BPW_FAULT_ADOPT_KEEPS_MASTER BPW_FAULT_NET_TAKE_CC BPW_FAULT_FILE_IN_USE BPW_FAULT_JOIN_SEIZES BPW_FAULT_GRANT_WITHOUT_REG NREG_FAULT_CONFLICT_SILENT BPW_FAULT_FLAGS_DROPPED BPW_FAULT_UNDO_ROLLS_ID BPW_FAULT_ADOPT_KEEPS_HEARD BPW_FAULT_ADOPT_NO_RELAND BPW_FAULT_COMPLETE_STALE_VERSION BPW_FAULT_ADVERT_RAISES_TERM BPW_FAULT_PUSH_ONE_CHECK BPW_FAULT_HO_STARTS_OCCUPIED BPW_FAULT_ADOPT_PER_ADVERT BPW_FAULT_HO_NO_EXCL BPW_FAULT_ABORT_RUNNING_ONLY BPW_FAULT_UNDO_NO_RESTORE BPW_FAULT_PAIR_VERSION_GATED BPW_FAULT_REFUSAL_ACKED BPW_FAULT_REFUSAL_NOT_STICKY BPW_FAULT_REPLAY_ACKED BPW_FAULT_NET_UNCHECKED BPW_FAULT_JOINER_GROUP_ONLY
+BPWRX_MUTS = BPW_FAULT_GRANT_WITHOUT_PLAN BPW_FAULT_STEPDOWN_UNSAVED BPW_FAULT_ADOPT_KEEPS_MASTER BPW_FAULT_NET_TAKE_CC BPW_FAULT_FILE_IN_USE BPW_FAULT_JOIN_SEIZES BPW_FAULT_GRANT_WITHOUT_REG NREG_FAULT_CONFLICT_SILENT BPW_FAULT_FLAGS_DROPPED BPW_FAULT_UNDO_ROLLS_ID BPW_FAULT_ADOPT_KEEPS_HEARD BPW_FAULT_ADOPT_NO_RELAND BPW_FAULT_COMPLETE_STALE_VERSION BPW_FAULT_ADVERT_RAISES_TERM BPW_FAULT_PUSH_ONE_CHECK BPW_FAULT_HO_STARTS_OCCUPIED BPW_FAULT_ADOPT_PER_ADVERT BPW_FAULT_HO_NO_EXCL BPW_FAULT_ABORT_RUNNING_ONLY BPW_FAULT_UNDO_NO_RESTORE BPW_FAULT_PAIR_VERSION_GATED BPW_FAULT_REFUSAL_ACKED BPW_FAULT_REFUSAL_NOT_STICKY BPW_FAULT_REPLAY_ACKED BPW_FAULT_NET_UNCHECKED BPW_FAULT_JOINER_GROUP_ONLY BPW_FAULT_DRAFT_NOT_INSTALLED BPW_FAULT_FIRST_DRAFT_STUCK BPW_FAULT_CHUNK_UNNAMED BPW_FAULT_NAMED_ON_ARQ BPW_FAULT_NAMED_AFTER_ADVERT BPW_FAULT_SEEN_BEFORE_NET BPW_FAULT_CHUNK_ONCE
 BPWRX_SRC = tests/bpwrxhost.c $(CRYPTO)/control.c $(CRYPTO)/aes256.c $(CRYPTO)/sha256.c $(CRYPTO)/kdf.c $(CRYPTO)/registry.c
 bpwrxhost:
 	@gcc -O2 -w -std=c11 -I. -I$(CRYPTO) $(BPWRX_SRC) -o /tmp/mon_bpwrxhost && /tmp/mon_bpwrxhost > /dev/null
@@ -1554,7 +1608,7 @@ ctlseqhost:
 	  if /tmp/mon_ctlseqhost_mut > /dev/null 2>&1; then echo "  FAULT-INJECT FAILED: -D$$d passed ctlseqhost"; exit 1; fi; done
 
 # R-C3: accepting any proof, or saving before the plan is delivered, must FAIL pairwirehost
-PAIRW_MUTS = PAIRW_FAULT_NO_EXPECT PAIRW_FAULT_LOST_AT_UNKEY PAIRW_FAULT_KEEPS_OLD_FRAME XCH_FAULT_PAIR_NEW_IDENTITY PAIRW_FAULT_ARMS_OUTSIDE_DMR PAIR_FAULT_KC_NO_FLAGS PAIR_FAULT_TAG_ANY PAIR_FAULT_COMMIT_EARLY PAIR_FAULT_NOPLAN_NO_QUIET PAIRW_FAULT_PARK_RESAVE PAIR_FAULT_NO_HO_ABORT PAIRW_FAULT_RUNG_RESTARTS PAIRW_FAULT_CONFIRM_RESTARTS PAIRW_FAULT_ANSWER_KEEPS_CLIMBING PAIRW_FAULT_LINGER_NOT_LOW PAIR_FAULT_REFUSAL_IGNORED PAIRW_FAULT_REFUSAL_OUTLIVES PAIR_FAULT_RESTORE_KEYED PAIR_FAULT_RESTORE_NO_BANDMAP PAIR_FAULT_ARM_NO_BANDMAP PAIRW_FAULT_WIZ_SURVIVES_MODE PAIRW_FAULT_UNDECIDED_SILENT PAIRW_FAULT_UNDECIDED_SILENT_JOIN PAIRW_FAULT_MODE_UNDOES_DECIDED PAIRW_FAULT_OFFER_WAITS_QUIET PAIR_FAULT_PARK_RETUNES_OFF_DMR PAIRW_FAULT_REFUSE_ENDS_LINGER PAIRW_FAULT_LINGER_OFF_DMR PAIRW_FAULT_HO_FAIL_AS_MODE PAIRW_FAULT_NOCLOCK_AS_PLAN PAIRW_FAULT_MODE_CHANGE_ALLOWED PAIRW_FAULT_RETUNE_ALLOWED \
+PAIRW_MUTS = PAIRW_FAULT_NO_EXPECT PAIRW_FAULT_NO_PEER_EXPECT PAIRW_FAULT_LOST_AT_UNKEY PAIRW_FAULT_KEEPS_OLD_FRAME XCH_FAULT_PAIR_NEW_IDENTITY PAIRW_FAULT_ARMS_OUTSIDE_DMR PAIR_FAULT_KC_NO_FLAGS PAIR_FAULT_TAG_ANY PAIR_FAULT_COMMIT_EARLY PAIR_FAULT_NOPLAN_NO_QUIET PAIRW_FAULT_PARK_RESAVE PAIR_FAULT_NO_HO_ABORT PAIRW_FAULT_RUNG_RESTARTS PAIRW_FAULT_CONFIRM_RESTARTS PAIRW_FAULT_ANSWER_KEEPS_CLIMBING PAIRW_FAULT_LINGER_NOT_LOW PAIR_FAULT_REFUSAL_IGNORED PAIRW_FAULT_REFUSAL_OUTLIVES PAIR_FAULT_RESTORE_KEYED PAIR_FAULT_RESTORE_NO_BANDMAP PAIR_FAULT_ARM_NO_BANDMAP PAIRW_FAULT_WIZ_SURVIVES_MODE PAIRW_FAULT_UNDECIDED_SILENT PAIRW_FAULT_UNDECIDED_SILENT_JOIN PAIRW_FAULT_MODE_UNDOES_DECIDED PAIRW_FAULT_OFFER_WAITS_QUIET PAIR_FAULT_PARK_RETUNES_OFF_DMR PAIRW_FAULT_REFUSE_ENDS_LINGER PAIRW_FAULT_LINGER_OFF_DMR PAIRW_FAULT_HO_FAIL_AS_MODE PAIRW_FAULT_NOCLOCK_AS_PLAN PAIRW_FAULT_MODE_CHANGE_ALLOWED PAIRW_FAULT_RETUNE_ALLOWED \
   PAIR_FAULT_TAKE_KEEPS_CC PAIR_FAULT_TAKE_KEEPS_TS PAIR_FAULT_GIVEBACK_KEEPS_TAKE PAIR_FAULT_GIVEBACK_STAYS_DMR PAIR_FAULT_TAKE_NO_REARM \
   PAIR_FAULT_PARK_NO_GIVEBACK PAIR_FAULT_SWITCH_NEVER_FAILS PAIR_FAULT_CANCEL_MISSES_SWITCH PAIR_FAULT_CHAN_ANY_BAND \
   PAIRW_FAULT_CORRUPT_UNSEEN
@@ -1570,7 +1624,7 @@ PAIRW_SRC = tests/pairwirehost.c $(CRYPTO)/sha256.c $(CRYPTO)/kdf.c $(CRYPTO)/ae
 PAIRW_MUTS += PAIRP_FAULT_V3_NOT_OLD PAIRW_FAULT_PQ_NO_TRAILER PAIRW_FAULT_PQ_REPLY_NO_CT PAIRW_FAULT_PQ_PARTIAL PAIRW_FAULT_PQ_NO_PAR CTLB_FAULT_BULK_REBUILD_NOP \
               PAIRW_FAULT_PQ_ROOT_IGNORES_KEM PAIRW_FAULT_PQ_OUTLIVES PAIRW_FAULT_REREPLY_FROM_START PAIRW_FAULT_CONFQUIET_FROM_REQUEST \
               PAIRW_FAULT_REPLY_AFTER_CONFIRM PAIRW_FAULT_PQT_AIR_END PAIRW_FAULT_PAKE_AFTER_BLOB PAIRW_FAULT_HO_STALE \
-              PAIRW_FAULT_JOIN_HO_RUNS_ON PAIRW_FAULT_CTL_OLDVER_SILENT
+              PAIRW_FAULT_HO_RUNS_ON PAIRW_FAULT_PAIRING_HO_RUNS_ON PAIRW_FAULT_HEARD_NOT_HELD PAIRW_FAULT_CTL_OLDVER_SILENT
 pairwirehost:
 	@gcc -O2 $(HOSTW) -std=c11 -I$(CRYPTO) $(PAIRW_SRC) -o /tmp/mon_pairwirehost && /tmp/mon_pairwirehost > /dev/null
 	@for d in $(PAIRW_MUTS); do \

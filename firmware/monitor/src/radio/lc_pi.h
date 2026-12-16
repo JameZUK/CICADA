@@ -121,6 +121,18 @@ static inline int aesfh_lc_is_voice_header(const uint8_t *b, int n)
     return 1;
 }
 
+/* A call's START: its voice LC header (0x01) or its PI (0x00), the two bursts a call airs once, at its first visit.
+ * Not the voice-header predicate alone: that also matches the embedded LC (0x11) every superframe of a running call
+ * delivers (timeline `L01 L00 D L11 L1f`), so a call picked up mid-stream would read as a new one. On hardware (#200)
+ * the returning call's own L11, 199 ms after its first delivery, did exactly that in 3 overs of 3. Bit 4 marks the
+ * embedded LC (0x11, 0x1f); neither start burst has it. The PI test is the PI parser's (nibble 0, bit 6 clear), and
+ * lc77_note's guards (b[0] == 0x43, not 0x20/0xA0) run before this as they do before the parser. */
+static inline int aesfh_lc_is_call_start(const uint8_t *b, int n)
+{
+    if (n < 2 || (b[1] & 0x10u)) return 0;     /* bit 4: a running call's embedded LC */
+    return aesfh_lc_is_voice_header(b, n) || (b[1] & 0x4Fu) == 0x00u;
+}
+
 /* Stock's gate, as a predicate: decrypt is allowed unless a PI has named a different key. No PI yet => allowed, as
  * stock (its blocked flag starts at 0 and only a mismatch sets it). */
 static inline int aesfh_lc_pi_key_ok(const aesfh_lc_pi *s, uint8_t our_keyid)

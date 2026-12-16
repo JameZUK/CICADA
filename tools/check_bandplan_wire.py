@@ -141,29 +141,62 @@ def main():
                 need(open_, "ctlb_arq_service(): %s() keys OUTSIDE ctlb_key_begin()/ctlb_key_end()" % t[2:])
         need(nk >= 2, "ctlb_arq_service(): expected >= 2 keying calls (Response + resend), found %d" % nk)
     sv = re.search(r"static void bpw_service\(uint32_t now_ms\)\s*\{(.*?)\n\}", wsrc, re.S)
+    ns = re.search(r"static void bpw_net_send\(void\)\s*\{(.*?)\n\}", wsrc, re.S)
+    def _code(t):   # strip comments first: the bodies' own notes name bpw_push() in prose (R-C5 — a substring is not a call)
+        return re.sub(r"//[^\n]*", " ", re.sub(r"/\*.*?\*/", " ", t, flags=re.S))
+    need(ns, "bandplan_wire.inc.c: bpw_net_send() (Send to Net, keyed in the bracket) not found")
     if need(sv, "bandplan_wire.inc.c: bpw_service() not found"):
-        # strip comments first: the body's own notes name bpw_push() in prose (R-C5 — a substring is not a call)
-        body = re.sub(r"/\*.*?\*/", " ", sv.group(1), flags=re.S)
-        body = re.sub(r"//[^\n]*", " ", body)
-        ev = sorted([(m.start(), "b") for m in re.finditer(r"\bbpw_key_begin\s*\(", body)] +
-                    [(m.start(), "e") for m in re.finditer(r"\bbpw_key_end\s*\(", body)] +
-                    [(m.start(), "k:" + m.group(1)) for m in re.finditer(r"\b(bpw_send_grant|bpw_advert(?:_to)?|bpw_push(?:_to)?)\s*\(", body)])
-        open_ = False; nkeys = 0
-        for _, t in ev:
-            if t == "b": open_ = True
-            elif t == "e": open_ = False
-            else:
-                nkeys += 1
-                need(open_, "bpw_service(): %s() is called OUTSIDE bpw_key_begin()/bpw_key_end() — it keys "
-                            "the SCT without g_bus" % t[2:])
-        need(nkeys >= 5, "bpw_service(): expected >= 5 keying calls, found %d — gate needs re-anchoring" % nkeys)
+        body = _code(sv.group(1)); nbb = _code(ns.group(1)) if ns else ""
+        # every keying call in bpw_service AND in the Send to Net it calls sits inside that function's own bracket
+        nkeys = 0
+        for fn_, b_ in (("bpw_service", body), ("bpw_net_send", nbb)):
+            ev = sorted([(m.start(), "b") for m in re.finditer(r"\bbpw_key_begin\s*\(", b_)] +
+                        [(m.start(), "e") for m in re.finditer(r"\bbpw_key_end\s*\(", b_)] +
+                        [(m.start(), "k:" + m.group(1)) for m in re.finditer(r"\b(bpw_send_grant|bpw_advert(?:_to|_of)?|bpw_push(?:_to|_of)?)\s*\(", b_)])
+            open_ = False
+            for _, t in ev:
+                if t == "b": open_ = True
+                elif t == "e": open_ = False
+                else:
+                    nkeys += 1
+                    need(open_, "%s(): %s() is called OUTSIDE bpw_key_begin()/bpw_key_end() — it keys "
+                                "the SCT without g_bus" % (fn_, t[2:]))
+        need(nkeys >= 7, "bpw_service() + bpw_net_send(): expected >= 7 keying calls, found %d — gate needs re-anchoring" % nkeys)
+        # Send to Net is reached only from bpw_service (the console thread's idle tick, which owns the bracket), and only
+        # while it is due — at the plan's own place and, for a net master's first draft (#111), at the empty-plan return
+        callers = [m.start() for m in re.finditer(r"\bbpw_net_send\s*\(", _code(wsrc))]
+        need(len(callers) == 3 and len(re.findall(r"\bbpw_net_send\s*\(", body)) == 2,
+             "bpw_net_send() must be defined once and called only from bpw_service (twice: the empty-plan return and the "
+             "Send to Net block) — found %d mention(s) in the file, %d in bpw_service" %
+             (len(callers), len(re.findall(r"\bbpw_net_send\s*\(", body))))
+        need(re.search(r"if\s*\(\s*g_bpw_net_due\s*\)\s*\{\s*bpw_net_send\s*\(\s*\)\s*;\s*return\s*;\s*\}", body),
+             "bpw_service(): the Send to Net block (if (g_bpw_net_due) { bpw_net_send(); return; }) not found")
+        # #111: a net master's first plan for an empty channel is a draft; the empty-plan return must still send it
+        need(re.search(r"if\s*\(\s*!bp_total\s*\(\s*\)\s*\)\s*\{[^}]*?if\s*\(\s*g_bpw_net_due\s*&&\s*plan_draft_held\s*\(\s*\)\s*\)\s*"
+                       r"bpw_net_send\s*\(\s*\)\s*;[^}]*?return\s*;\s*\}", body, re.S),
+             "bpw_service(): the empty-plan return swallows a held draft's Send to Net — the first plan of a channel would "
+             "never reach the net (#111)")
         # SEND TO NET airs the ADVERT before the chunks: a peer drops chunks that no advert announced (pushed alone, the
         # slave logs `chunk rx=1 applied=0 adv rx=0`).
-        nb = re.search(r"if\s*\(\s*g_bpw_net_due\s*\)\s*\{(.*?)\n    \}", body, re.S)
-        if need(nb, "bpw_service(): the Send to Net block (if (g_bpw_net_due) {...}) not found"):
-            a = re.search(r"\bbpw_advert\s*\(", nb.group(1)); p_ = re.search(r"\bbpw_push\s*\(", nb.group(1))
+        if ns:
+            a = re.search(r"\bbpw_advert(?:_of)?\s*\(", nbb); p_ = re.search(r"\bbpw_push(?:_of)?\s*\(", nbb)
             need(a and p_ and a.start() < p_.start(),
-                 "bpw_service(): Send to Net must air bpw_advert() BEFORE bpw_push() — a peer drops chunks no advert announced")
+                 "bpw_net_send(): Send to Net must air bpw_advert() BEFORE bpw_push() — a peer drops chunks no advert announced")
+            # #111: a master's DRAFT is installed only AFTER it has aired, and only when it did. Installed first, the
+            # master hops onto the new set and airs off the slaves' channels: none hears it and the net splits.
+            ke = [m.start() for m in re.finditer(r"\bbpw_key_end\s*\(", nbb)]
+            ins = list(re.finditer(r"\bplan_draft_install\s*\(", nbb))
+            iss = [m.start() for m in re.finditer(r"\bplan_draft_issue\s*\(", nbb)]
+            kb = [m.start() for m in re.finditer(r"\bbpw_key_begin\s*\(", nbb)]
+            need(ins and p_ and ke and all(m.start() > p_.start() and m.start() > ke[0] for m in ins),
+                 "bpw_net_send(): Send to Net installs the draft (plan_draft_install) before it has aired — the master leaves "
+                 "the slaves' hop set first and the net splits (#111)")
+            need(ins and all(re.search(r"\bsent\b[^;{]*$", nbb[max(0, m.start() - 60):m.start()]) for m in ins),
+                 "bpw_net_send(): plan_draft_install is not conditional on the airing having succeeded (`sent`) — a failed "
+                 "send would still switch the master (#111)")
+            need(iss and kb and iss[0] < kb[0],
+                 "bpw_net_send(): plan_draft_issue (the version + the checks) must come before the key — the advert has to "
+                 "announce the version the draft will be saved with (#111)")
 
     # a pairing JOINER adopts its peer's plan whatever its own version (otherwise a retried pairing fails forever on
     # "same version, different digest"). Pinned on the code, comments stripped.
@@ -336,11 +369,26 @@ def selftest():
                                                                 # body snapshots the latch + marks the over
         # --- Send to Net (the Hop Plan page): keyed in the bracket, advert first ---
         ("Send to Net sends the chunks without the advert", "bandplan_wire.inc.c",
-         "        if (bpw_advert() && bpw_push()) ui_notify(UI_INFO, \"PLAN SENT\");",
-         "        if (bpw_push()) ui_notify(UI_INFO, \"PLAN SENT\");"),
+         "    const int sent = bpw_advert_of(0u, sp, sv) && bpw_push_of(0u, sp, sv);",
+         "    const int sent = bpw_push_of(0u, sp, sv);"),
+        ("Send to Net installs the draft before it airs (#111)", "bandplan_wire.inc.c",
+         "    if (!bpw_key_begin()) return;                 /* not now: still due */\n    g_bpw_net_due = 0u;\n    const bandplan_t *sp",
+         "    if (draft && plan_draft_install(dt, ds, dm) != PLAN_SAVE_OK) return;\n    if (!bpw_key_begin()) return;                 /* not now: still due */\n    g_bpw_net_due = 0u;\n    const bandplan_t *sp"),
+        ("Send to Net installs the draft even when the airing failed (#111)", "bandplan_wire.inc.c",
+         "    if (sent && draft && plan_draft_install(dt, ds, dm) != PLAN_SAVE_OK)",
+         "    if (draft && plan_draft_install(dt, ds, dm) != PLAN_SAVE_OK)"),
+        ("the empty-plan return swallows a held draft's Send to Net (#111)", "bandplan_wire.inc.c",
+         "        if (g_bpw_net_due && plan_draft_held()) bpw_net_send();\n",
+         ""),
+        ("Send to Net called from outside bpw_service (no bracket owner)", "bandplan_wire.inc.c",
+         "static int bpw_net_request(void)\n{\n    if (!ctlm_seed_present()) return 0;\n    g_bpw_net_due = 1u;",
+         "static int bpw_net_request(void)\n{\n    if (!ctlm_seed_present()) return 0;\n    g_bpw_net_due = 1u; bpw_net_send();"),
+        ("Send to Net asks the draft's version after the key (#111)", "bandplan_wire.inc.c",
+         "        const int iv = plan_draft_issue(&dt, &ds, &dm);",
+         "        const int iv = PLAN_SAVE_OK;"),
         ("Send to Net keys outside the bracket", "bandplan_wire.inc.c",
-         "        if (!bpw_key_begin()) return;                 /* not now: still due */\n        g_bpw_net_due = 0u;",
-         "        g_bpw_net_due = 0u;"),
+         "    if (!bpw_key_begin()) return;                 /* not now: still due */\n    g_bpw_net_due = 0u;",
+         "    g_bpw_net_due = 0u;"),
         ("bpw grows its own bracket again (two implementations)", "bandplan_wire.inc.c",
          "static int  bpw_key_begin(void) { return ctlb_key_begin(); }",
          "static int  bpw_key_begin(void) { k_mutex_lock(&g_bus); return 1; }"),
@@ -356,7 +404,7 @@ def selftest():
         ("the anti-rollback compares against the joiner's old version", "bandplan_wire.inc.c",
          "g_bpw_ours = g_bpw_pair_adopt ? 0u : ours;", "g_bpw_ours = ours;"),
         ("the handover is not marked for adoption", "bandplan_wire.inc.c",
-         "            g_bpw_pair_adopt = joining;\n", "            g_bpw_pair_adopt = 0u;\n"),
+         "        g_bpw_pair_adopt = joining;\n", "        g_bpw_pair_adopt = 0u;\n"),
         ("the adopting joiner stays master of its old net", "bandplan_wire.inc.c",
          "if (g_bpw_pair_adopt) { g_ms.is_master = 0u;", "if (g_bpw_pair_adopt) { g_ms.is_master = g_ms.is_master;"),
         ("a comment reworded in the test copy (must still PASS)", "bandplanwirehost.c",

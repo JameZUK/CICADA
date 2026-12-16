@@ -58,7 +58,7 @@ TYPE (1) | FLAGS (1) | index (2, LE) | counter (4, LE) | LEN (1) | payload (0–
 | 0x03 | NAME | DMR ID (3 B), name (≤ 16 B) | yes |
 | 0x10 | CFG_ADVERT | the hop plan's channel net, version, digest | no |
 | 0x11 | CFG_GRANT | mastership handover: the successor and its term | no |
-| 0x12 | CFG_CHUNK | one fragment of a hop plan | no |
+| 0x12 | CFG_CHUNK | one fragment of a hop plan (a Send to Net's first also names the plan, as its advert does) | no |
 | 0x13 | CFG_REG | a page of the net's member registry: `next`, then up to 11 members (index, DMR ID) — see [pairing.md](pairing.md#the-member-registry) | yes |
 | 0x20 | PWRCTL | a signal report and a requested power change | no |
 | 0x30–0x32 | CALL, CALL_ACK, CALL_END | a private call: ring, answer (accept / reject / busy), hang up | yes |
@@ -144,7 +144,34 @@ back. A pairing frame outranks a control message on the shelf. `ctl` shows the w
 | `rows: ok= bad= dup= stray= tail=` | rows kept (their CRC checked); refused (damaged, or another message's); already held; arriving with no message held (its header lost); the CRC-32 blocks |
 | `msgs: done= rebuilt= fail= lost=` | messages decoded; of those, rebuilt with a parity row; decodes that failed; part-built messages dropped |
 | `hdrs= retry= oldver= held=` | headers; a retry's headers; v1 control headers from a radio not yet updated; the rows held now of the message's k |
-| `shelf: rows= back= put= late=` | rows placed on the shelf; messages brought back from it; messages put on it; rows of a message already delivered |
+| `shelf: rows= back= put= late= nohdr= again= pre=` | rows placed on the shelf; messages brought back from it; messages put on it; rows of a message already delivered (its own airing's); messages opened with no header — by an expected peer's row, by a later airing of the message just delivered, or by the sender its over's preambles named ([a lost header](#a-lost-header)) |
+
+### A lost header
+
+A header is one block; when it is lost, the rows that follow name no message. Three cases are placed anyway, all by
+the row's CRC, which binds the sender, N(S), length and position:
+
+- **The peer a joiner waits on.** While a pairing's joiner waits for its CONFIRM and then the plan handover, a row
+  matching nothing held is tried against the master's control identities — 8 N(S) values times every length whose
+  airings reach that position, about 80 checks. Where one checks, the row opens that message as its header would have:
+  addressed to this radio, a response owed. The expectation is renewed while the joiner waits, ages out 40 s after it
+  stops, and ends with the pairing. A stray row matches by chance about once in 800; such a message never completes,
+  and one that did would still have to pass the CMAC.
+- **A retry of the message just delivered.** When the sender missed the ACK it airs the message again, and that
+  airing's header may be lost too. A row of the delivered message from a **later airing** than any it was built from
+  reopens it, so it is delivered — and acknowledged — again; rows of its own airing arriving after delivery are only
+  `late=`.
+- **The sender the preambles named.** Each of an over's five preamble CSBKs carries its sender, its addressee, group or
+  individual, and how many bursts still follow — so a message whose header was lost is still named, up to five times.
+  A row matching nothing else is tried against that sender's control identities: 8 N(S) values times only the lengths
+  the bursts-to-follow count allows (preamble *i* says 5 − *i* + k + 4 follow; with every preamble heard that is one
+  length, with one heard at most five). Where one checks, the row opens the message as its header would have — the
+  preambles' addressee and group bit, so a broadcast owes no ACK and a message to one radio does. The receiver keeps
+  the last two overs' preambles and uses the one the row arrived in: begun before the row, its last preamble at most
+  1.5 s earlier. Bench, 2026-12-10/11: a receiver lost the header of one of each Send to Net advert + chunk pair while
+  the over's preambles and rows arrived, and the plan waited for the next send.
+
+`ctl rxlog` marks such a message `nohdr`, `again` or `pre` after its time, which is then measured from its first row.
 
 ### Delivery
 
@@ -152,7 +179,14 @@ back. A pairing frame outranks a control message on the shelf. `ctl` shows the w
   ACK — and only once the message has **authenticated**, so a copy damaged in reassembly is refused, not acknowledged,
   and is sent again. The sender airs the message again every 7.5 s, up to 5 attempts, until it hears the ACK; each
   attempt carries fresh parity rows of the same message.
-- **To the net** (group): unacknowledged, as stock does.
+- **To the net** (group): unacknowledged, as stock does. A Send to Net's plan chunks are aired twice, back to back:
+  the second airing is the same message under the same N(S) with the next airing's fresh parity rows, never a copy
+  of the first. A member that held part of the first airing completes the message from the two together (by the
+  second's header, or by the rows' check against the identity it holds when that header is lost too). A member that
+  took the first does not act on the second: it counts it a duplicate (`dup=` in `ctl`) when it decodes it. A member
+  that applied a new plan from the first seldom decodes the second, because it moves to the new plan and leaves the
+  channel before the second airing ends (bench, 2026-12-12: 2 of 17 such members decoded it). The advert is aired
+  once.
 - **Power**: control messages start at Low and step up one level per retry; pairing is always low. `ctl pwr` fixes the
   level for a session.
 
@@ -164,6 +198,9 @@ Every control exchange — pairing, time sync, Radio Check, the range test, plan
 - it keys each message with the bus held, on the same front-panel transmit path as voice;
 - it stands aside for PTT and for a call being received; **background** jobs (time sync, adverts) also wait for 5 s
   of quiet after any call, and never key while the front-panel PTT is held;
+- it waits out a data over still arriving (until 300 ms after its last burst), and for 1 s after each airing of a
+  confirmed message while that message's ACK is still owed — the ACK is keyed as the airing ends, and a message keyed
+  over it would lose it (`ack-held=` in `ctl` counts the airings that held a message back);
 - an exchange that expects an answer repeats its request and listens in between, sizing the listening window from the
   airtime it has just measured, so a reply cannot fall into a gap shorter than itself.
 
@@ -211,6 +248,6 @@ v2 was not run in. The message losses are, since 1.2.0 lost messages in the runs
 | Where | Test |
 |---|---|
 | crypto-core | `test_fec` (the Reed–Solomon coder: byte-exact against an independent library for encode and erasure decode, every erasure pattern of small codes, fresh parity rows, a decode refused past the parity count; four mutants must fail), `test_control` (build, open, tamper, replay), `test_ctrl_bounds` (the length field), `test_replay`, `test_replay_window` (the per-sender window; no window, evicting a current sender and re-processing a duplicate are injected and must fail), `test_ping` (also: a sender at index 40,000 resolves in 3 HMACs; a pseudonym that is not its header's index is refused), `test_timesync`, `test_echo` |
-| host | `ctlbursthost`, `ctlbursttxhost`, `ctlburstrxhost` (framing, the preamble, reassembly, flagged blocks; transport v2: every length with up to 3 blocks lost per airing, a retry's fresh rows completing a message one airing could not, another sender's or another message's rows refused, a half-built message never absorbing a later one, a retry after delivery, the shelf, the expected CONFIRM, a pairing frame outranking control; six planted faults — a retry repeating its rows, a CRC blind to the identity, a new message keeping the old one's rows, no shelf, a pairing frame sharing control's identity, control evicting a pairing frame — must each fail them), `ctlmsghost` (the trust boundary; 24 senders, an ARQ resend 37.5 s late), `ctlseqhost`, `xchhost` (the keyer), `pingtshost` (Radio Check, time sync and the range test through the real units, with six responders; and the two-radio wire digest) |
+| host | `ctlbursthost`, `ctlbursttxhost`, `ctlburstrxhost` (framing, the preamble, reassembly, flagged blocks; transport v2: every length with up to 3 blocks lost per airing, a retry's fresh rows completing a message one airing could not, another sender's or another message's rows refused, a half-built message never absorbing a later one, a retry after delivery, the shelf, the expected CONFIRM, a pairing frame outranking control, the expected peer's header-less messages, a header-less retry, a header-lost message named by its preambles end to end; eighteen planted faults — a retry repeating its rows, a CRC blind to the identity, a new message keeping the old one's rows, no shelf, a pairing frame sharing control's identity, control evicting a pairing frame, no peer search, a header-less message opened as a group one, a peer expectation that never ages, a header-less retry only counted late, its own airing's parity reopening it, no preamble search, a later over's preambles naming an earlier row, a stale over's preambles still naming rows, the bursts-to-follow count ignored, a broadcast opened as individual, each preamble taken for its own over, the router never noting a preamble — must each fail them), `ctlmsghost` (the trust boundary; 24 senders, an ARQ resend 37.5 s late), `ctlseqhost`, `xchhost` (the keyer), `pingtshost` (Radio Check, time sync and the range test through the real units, with six responders; and the two-radio wire digest) |
 | gates | `check_data_burst` (the burst format against the stock D878's), `check_ct_types` (no message type defined twice), `check_burst_route`, `check_ctl_keyers` (every exchange goes through the one keyer) |
 | bench | `ctlqual` (the control plane radio to radio), `ctlrx` (reception on a listening radio), `ctldump` (the transport's counters) — see [../../bench/recipes.md](../../bench/recipes.md) |

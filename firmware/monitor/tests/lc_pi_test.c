@@ -151,6 +151,29 @@ int main(void)
 
         ok("a 3-byte burst is refused (b[3] would be OOB)", !aesfh_lc_is_voice_header(real1, 3));
         ok("exactly 4 bytes is enough",                      aesfh_lc_is_voice_header(real1, 4));
+
+        /* A call's start (#200): the header and the PI, never the embedded LC a running call delivers every superframe.
+         * The voice-header predicate above takes 0x11 by design (stock's unmute); the call-start one must not. */
+        printf("\nCall start  [#200: header or PI, not the embedded LC]\n");
+        ok("the voice LC header (0x01) starts a call",            aesfh_lc_is_call_start(real1, 12));
+        ok("the PI (0x00) starts a call",                         aesfh_lc_is_call_start(pi, 13));
+        ok("the embedded LC (0x11) does NOT start a call",       !aesfh_lc_is_call_start(real2, 12));
+        ok("0x1f (embedded, nibble f) does NOT",                 !aesfh_lc_is_call_start(misc, 5));
+        memcpy(t, real1, 12); t[1] = 0x81;
+        ok("a slot-2 voice LC header (0x81) starts a call",       aesfh_lc_is_call_start(t, 12));
+        memcpy(t, real1, 12); t[1] = 0x91;
+        ok("a slot-2 embedded LC (0x91) does NOT",               !aesfh_lc_is_call_start(t, 12));
+        { uint8_t p2[13]; memcpy(p2, pi, 13); p2[1] = 0x80;
+          ok("a slot-2 PI (0x80) starts a call",                  aesfh_lc_is_call_start(p2, 13)); }
+        memcpy(t, real1, 12); t[1] = 0x02;
+        ok("the terminator (0x02) does NOT",                     !aesfh_lc_is_call_start(t, 12));
+        memcpy(t, real1, 12); t[1] = 0x41;
+        ok("bit 6 set does NOT (header)",                        !aesfh_lc_is_call_start(t, 12));
+        memcpy(t, real1, 12); t[1] = 0x40;
+        ok("bit 6 set does NOT (PI)",                            !aesfh_lc_is_call_start(t, 12));
+        memcpy(t, real1, 12); t[3] = 0x05;
+        ok("a talker-alias block does NOT",                      !aesfh_lc_is_call_start(t, 12));
+        ok("a 1-byte burst is refused",                          !aesfh_lc_is_call_start(pi, 1));
     }
 
     /* ---- 6. the stock timeslot filter ----------------------------------------------

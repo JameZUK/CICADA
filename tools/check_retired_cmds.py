@@ -83,6 +83,9 @@ RETIRED = {
     # the hand-driven SPAKE2 pairing and its SAS answer, retired with the hybrid pairing (#129, 2026-12-05): it could only
     # make a SPAKE2-only root. `pair` prints its usage line and pairs nothing; the wizard decides, `pair cancel` stops it
     "pair pw / pair fin / pair confirm / pair reject": "`pair auto` + `pair join <code>` (finishes by itself; `pair cancel` stops it)",
+    # the burst-FH carrier-lost park's bench override, retired with Hopping > Carrier Park (#70, 2026-12-14): `hop burst`
+    # prints its usage line and forces nothing, so an A/B arm built on it would compare two identical receivers
+    "hop burst clpark": "nothing — a burst-FH receiver always follows a fade for 2 s (`hop burst` prints fw-expired= / term-ended=)",
 }
 _R377_SCT = "dlraw|rawrd|nohdr|multiread|rawreply|activate|rdy|strobe|csframe|i2caddr|lowpower|chipreset|codecselect|parity|paritystat|berreport|acktest|bootstat"
 _R377_RF = "bpab|bringup|early|bandpath|calmode|tunestat|idlesettle|subaudio"
@@ -106,7 +109,8 @@ PAT = re.compile(r"^\s*(voice\s+(?:dmr|dpmr|test|send|mac)\b|voice\s+enc\s+(?:0x
                  r"|rf\s+(?:" + _R61_RF + r")(?![\w-])|(?:dash|display)\s+(?:" + _R61_DASH + r")(?![\w-])"
                  r"|sct\s+(?:" + _R61_SCT + r")(?![\w-])"
                  r"|rf\s+(?:" + _R65_RF + r")(?![\w-])|dmr2\s+(?:" + _R65_DMR2 + r")(?![\w-])"
-                 r"|pair\s+(?:" + _RX25519_PAIR + r")(?![\w-]))", re.I)
+                 r"|pair\s+(?:" + _RX25519_PAIR + r")(?![\w-])"
+                 r"|hop\s+burst\s+clpark(?![\w-]))", re.I)
 
 SCAN_DIRS = ["tools", "bench", "firmware", private_ref.PRIVATE_DIR + "/firmware-private"]   # + the lab scripts that left firmware/
 
@@ -191,6 +195,9 @@ def selftest():
         ('tx.fire("rf rxbias 0xc")', True, "`rf rxbias` IS caught"),
         ('x = "rf rxbias 0x%x" % v', True, "`rf rxbias` (a %-format) IS caught"),
         ('tx.fire("dmr2 hoplog on")', True, "`dmr2 hoplog` IS caught"),
+        ('tx.fire("hop burst clpark off")', True, "`hop burst clpark` (retired with Carrier Park) IS caught"),
+        ('x = {"1": "hop burst clpark on"}', True, "`hop burst clpark` in a table IS caught"),
+        ('tx.fire("hop burst conceal off")', False, "`hop burst conceal` (kept) passes"),
         ('tx.fire("dmr2 relatch off")', True, "`dmr2 relatch` (the bench switch, gone with the final build) IS caught"),
         ('tx.fire("dmr2 relatchx")', False, "token, not substring: `dmr2 relatchx` is not `dmr2 relatch`"),
         ('tx.fire("hop burst")', False, "`hop burst` (it prints relatch=) passes"),

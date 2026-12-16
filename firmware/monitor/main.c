@@ -398,6 +398,12 @@ static int mon_fault_slot(void)
     for (int i = 0; i < k_nthread; i++) if (&k_tcbs[i] == c) return i;
     return -1;                                  /* unknown context — caller resets rather than guess */
 }
+/* #166 (io.inc.c): a console command is running AND this is the console thread (slot 0, launched first by kernel_go).
+ * The only context, besides the REPL's own reader, that may read the console a byte at a time. */
+static int io_cmd_context(void)
+{
+    return g_io_in_cmd && (!k_started || mon_fault_slot() == 0);
+}
 
 /* Release the side locks only if the faulting context actually owns them: clearing a lock unconditionally
  * could hand another thread's lock away mid-transaction. */
@@ -456,6 +462,7 @@ static void mon_fault_land_owners(int console)
      * PTT would key again 10 ms after the landing: a key, fault, land loop for as long as it was held */
     g_ptt_lockout = 1; g_ptt_rel = 0;
     g_radio_cmd_owns = 0;
+    g_io_in_cmd = 0;                            /* the faulted command is over, and its console reads with it (#166) */
     k_mutex_lock(&g_call_mx);                   /* the encryption hand-back runs under the call lock */
     if (g_listen_enc_held) {                    /* as the listen's own end does (mode_dmr.inc.c) */
         g_listen_enc_held = 0u;
@@ -478,12 +485,12 @@ static void mon_fault_panic(void)
     mcu_soft_reset();                           /* SCB_AIRCR: soft system reset */
 }
 
-/* Busy hold. While this radio is receiving a call (radio_rx_busy: from its onset: carrier, the call FSM, a delivery;
- * on burst FH the receiver is on the call's channel), and for PTT_BUSY_GUARD_MS after its last received frame, a held PTT
- * does not key: the panel says "Channel busy" (once per press); once the guard has passed and PTT is still held, the over
- * keys (the level test below). Stock refuses the press outright (Busy Lock per channel, "Chan Busy!" popup, no tone);
- * holding it until the channel is free is a deliberate difference (R-R2). It cannot cure a collision with a call this
- * radio never acquired: that one it cannot see.
+/* Busy hold. While this radio is receiving a call (radio_rx_busy_press: from its confirmed onset: carrier, the call FSM,
+ * a delivery; on burst FH the receiver is on the call's channel), and for PTT_BUSY_GUARD_MS after its last received
+ * frame, a held PTT does not key: the panel says "Channel busy" (once per press); once the guard has passed and PTT is
+ * still held, the over keys (the level test below). Stock refuses the press outright (Busy Lock per channel, "Chan
+ * Busy!" popup, no tone); holding it until the channel is free is a deliberate difference (R-R2). It cannot cure a
+ * collision with a call this radio never acquired: that one it cannot see.
  * PTT_BUSY_GUARD_MS: the far end is back in receive ~275 ms after this radio's last frame of its over: its terminator
  * ~60 ms after its last voice burst, its un-key complete ~183 ms after the terminator (`hw txlast` complete=), its warm
  * RX re-arm ~32 ms.
@@ -492,12 +499,14 @@ static void mon_fault_panic(void)
 #define PTT_BUSY_GUARD_MS 300u
 /* (its state (g_ptt_busy, g_ptt_busy_ovr, g_ptt_busy_held, the counters) lives in panel.inc.c beside `ptt sim`'s: the knob
  * table names every global, and knobs.inc.c is compiled before this file's own body) */
-/* The call's onset counts: the predicate is radio_rx_busy(), the one the background control key bracket uses
- * (ctlb_key_begin): a delivery within RADIO_RX_CALL_HOLD_MS, carrier evidence within RADIO_RX_CARRIER_HOLD_MS, or the RX
- * FSM's call open (promoted at the SCT's 0x0c / 0x10). Delivery recency alone misses a press in the other radio's onset
- * (its key-up to the first delivery here, ~400-500 ms), which is where the collisions were measured. A user's press defers
- * on the same evidence a background over does. A false carrier at an idle dwell hop (~120 ms) holds a press at most the
- * carrier hold. */
+/* The call's onset counts: the predicate is radio_rx_busy_press() (mode_dmr.inc.c): a delivery within
+ * RADIO_RX_CALL_HOLD_MS, carrier evidence within RADIO_RX_CARRIER_HOLD_MS that something has confirmed (a 0x10, RSSI over
+ * the threshold, SLOT_FOUND / an LC, a delivery), or the RX FSM's call promoted by SLOT_FOUND. Delivery recency alone
+ * misses a press in the other radio's onset (its key-up to the first delivery here, ~400-500 ms), which is where the
+ * collisions were measured. A bare 0x0c does not count: the baseband reports one after every retune of this radio's own
+ * (an idle dwell hop), and counted it held a press made just after that hop ~1 s ("Channel busy", the tone, a backoff).
+ * The background bracket (ctlb_key_begin) still defers on any open transaction (radio_rx_trans_open: a lone 0x0c
+ * opens one, closed by its 0x0d), silently. */
 /* The evidence alone, no setting: the range test asks it before it schedules an echo's press
  * (echo_wire.inc.c echo_service), the same answer the operator's own press gets. */
 static int ptt_chan_busy(void){
@@ -932,7 +941,7 @@ static char wait_key(void){
              * lets xch_service air the next try (a new nonce) or tsw_service give up before the reply already parked
              * is read, and a good reply is refused (`rtc sync` bad=). */
             g_con_sec = CON_SEC_DLV;
-            if (ctlb_service()) (void)ctlm_deliver();   /* reassemble, then AUTHENTICATE. No bus. */
+            if (ctlb_service()) (void)ctlm_deliver();   /* reassemble, then AUTHENTICATE. No bus held (an adopted plan takes it for its install alone, #179). */
             g_con_sec = CON_SEC_XCH;
             xch_service();
             g_con_sec = CON_SEC_PNG;
@@ -1077,7 +1086,9 @@ static char wait_key(void){
         }
     }
     bl_activity();                          /* any key restarts the idle clock + wakes the screen */
-    return io_getc();
+    g_io_holding = 0;                       /* the REPL is taking the queued input: a later hold is a new one (#166) */
+    g_io_repl_rd = 1; char c = io_getc(); g_io_repl_rd = 0;
+    return c;
 }
 
 static void repl(void)
@@ -1085,6 +1096,7 @@ static void repl(void)
     char line[96];
     int pend = -1;      /* one-char lookahead across the CR/LF fold (persists between lines) */
     puts_("\nD868/878 monitor ready. type 'help'.\n");
+    g_io_repl_up = 1;                        /* from here every console byte is the REPL's or its command's (#166) */
     for(;;){
         if(!g_proto) puts_("> ");            /* framed mode: no prompt (the client keys off the STX..ETX envelope, not "> ") */
         g_prompt_out_n = g_out_n;            /* the prompt is the last thing out */
@@ -1136,7 +1148,7 @@ static void repl(void)
               g_fault_armed[_s] = 1;   /* set after the setjmp: arming first would advertise a
                                         * zeroed buffer on the very first pass, and a fault in that
                                         * window would longjmp to SP=0/PC=0 instead of resetting. */
-              if (_r==0){ dispatch(argc,argv); g_cmd_t1 = g_boot_ms; k_mutex_unlock(&g_bus); }
+              if (_r==0){ g_io_in_cmd = 1; dispatch(argc,argv); g_io_in_cmd = 0; g_cmd_t1 = g_boot_ms; k_mutex_unlock(&g_bus); }
               else { /* faulted: the longjmp unwound past any inner k_mutex_unlock, so the recursive
                       * g_bus count is leaked: release it, but only if this context is the owner
                       * (clearing it unconditionally could steal another thread's lock). */

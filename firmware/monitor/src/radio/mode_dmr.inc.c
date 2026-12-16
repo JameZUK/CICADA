@@ -1290,9 +1290,8 @@ static uint32_t g_fh_rtc0 = 0;             /* this radio's RTC at call start —
 /* One hop per dwell, on the RTC counter edge; the burst edge is not consulted. rtc_read() is prescaled to 1 Hz, so
  * the hop instant is quantised to a one-second boundary that two radios cross at different moments. Aligning the hop
  * to the next 60 ms burst boundary (with or without a fallback) measured worse throughput, so the one-second skew is
- * unconfirmed as the loss mechanism; burst_count stays in the signature (TX passes what it relays, RX what it
- * delivers). Re-acquisition is measured instead: the gap from a hop to the next delivered burst, sum and worst case
- * across the call. */
+ * unconfirmed as the loss mechanism. Re-acquisition is measured instead: the gap from a hop to the next delivered burst,
+ * sum and worst case across the call. */
 static uint32_t g_fh_reacq_t0 = 0;         /* DWT at the last hop; 0 = not waiting */
 static uint32_t g_fh_reacq_dlv = 0;        /* delivery count at the last hop */
 static uint32_t g_fh_reacq_sum = 0, g_fh_reacq_max = 0, g_fh_reacq_n = 0;
@@ -1360,14 +1359,20 @@ static void dmr_rx_band_landed(uint32_t from_khz){
  * (the RX FSM's state-1 promotion), and its first delivery's k_ticks (0 = none yet). */
 static uint32_t g_bfh_home = 0, g_bfh_home_dlv_ms = 0;   /* g_fh_dwell_waited: rtc_hop.inc.c (`hop` prints it) */
 static uint32_t g_fh_edge_deferred = 0xFFFFFFFFu;   /* the dwell counter of the edge a call's start deferred */
-static uint8_t  g_bfh_home_rx = 0;      /* 1 = set by a received call's onset, 0 = by our key */
+static uint8_t  g_bfh_home_rx = 0;      /* 1 = set by a received call's onset, 0 = by our key, 2 = an onset that is the kept
+                                         * call coming back (#200, bfh_rx_kept_back): its home is recorded but does not
+                                         * govern, the schedule does, and once it delivers it holds no deferred edge
+                                         * (fh_call_up) — until a voice header / PI says it is a new call after all
+                                         * (bfh_rx_call_start_lc: -> 1). Its onset waits like any other. Read only while
+                                         * the kept clock is on: a terminator or our key drops it, so a stale 2 never lets
+                                         * a later call's deferred edge go early */
 static int radio_rx_busy(void);         /* fwd: below — a received call's evidence (carrier, the RX FSM's onset, a delivery) */
 /* The home while it still governs, else 0: ours while we are keyed; a received call's while that call is up and
  * inside its first rendezvous visit (bfh_rv_rx_window). The one reader: bfh_khz, bfh_park and fh_hop_tick ask it. */
 static uint32_t bfh_home_now(void){
     if(!g_bfh_home) return 0u;
     if(g_tx_active) return g_bfh_home_rx ? 0u : g_bfh_home;
-    if(!g_bfh_home_rx || !radio_rx_busy()) return 0u;
+    if(g_bfh_home_rx != 1u || !radio_rx_busy()) return 0u;   /* 2 = a presumed return (#200): its home does not govern */
     return bfh_rv_rx_window(g_bfh_home_dlv_ms, k_ticks) ? g_bfh_home : 0u;
 }
 /* The baseband's transmit depth: a frame handed over on a request goes on air this many bursts after the burst that
@@ -1390,7 +1395,12 @@ static uint8_t  g_bfh_tx_edge_dlv;  /* trace: the last relay edge's send was rel
 static uint32_t g_bfh_tx_dlv0;      /* g_rl_sent_dlv at the previous edge */
 static uint8_t  g_bfh_prev[AESFH_SUBFRAME_BYTES], g_bfh_have_prev;   /* the last good output: what a conceal repeats */
 static uint32_t g_bfh_rehunts;      /* since boot: 0x0d carrier-lost events taken while burst-hopping (diagnostic) */
+static uint32_t g_bfh_rv_later;     /* since boot: bursts of a LATER rendezvous visit delivered (bfh_rv_later, #173) */
 static uint32_t g_rx_slotlost_rehunts;   /* since boot: stock's slot-lost re-hunts (0x08/0x11, state 2) */
+static uint32_t g_rx_callend_rearms;     /* since boot: stock's call-end carrier re-arms sent (`19 00`, `19 02`) */
+static uint32_t g_rx_rearm_echoes;       /* since boot: carrier-lost events taken as a kept re-hunt's re-arm echo */
+static uint16_t g_rx_rearm_echo_ix;      /* the tick's event cursor the echo is expected at (g_rx_rearm_echo armed) */
+static uint8_t  g_rx_rearm_echo;         /* 1 = the next event the tick takes may be the kept re-hunt's re-arm echo */
 static uint32_t g_rx_lossev_end;         /* since boot, never reset: the loss NEW_EVENTs dmr_rx_tick took that end a
                                           * call (every 0x0d, and a 0x08/0x11 the slot-lost re-hunt did not keep the
                                           * call through). The pause bridge compares this (radio_rx_service);
@@ -1504,12 +1514,11 @@ static uint32_t bfh_khz(uint32_t iv, uint32_t burst, uint64_t slot){
     return hop_freq_hz(bfh_index(slot, iv, burst, bfh_every(), hop_N())) / 1000u;
 }
 static uint32_t bfh_burst_plus(uint32_t b, int8_t lead){ int32_t v = (int32_t)b + lead; return v < 0 ? 0u : (uint32_t)v; }
-/* The baseband reported carrier lost (0x0d) while this call was live, since its last delivery: the sender has
- * un-keyed. Set at the 0x0d event (dmr_rx_tick), cleared by a delivery and by the park; bfh_rx_freewheel parks on
- * it. g_bfh_cl_ended (since boot) counts those parks. */
+/* The baseband reported carrier lost (0x0d, = 1) or lost sync (0x08, = 2) while this call was live, since its last
+ * delivery: the sender un-keyed, or the call faded. Set at the event (dmr_rx_tick), cleared by a delivery and by the
+ * park. It parks nothing (#70: the call is followed through it, bfh_rx_follow); a follow that ends with it set prints
+ * the kept call's end (bfh_rx_freewheel), and the call-end timing (bfhe) stamps when the tick took it. */
 static uint8_t  g_bfh_cl;
-static uint32_t g_bfh_cl_ended;
-static uint32_t g_bfh_ls_ended;          /* since boot: parks a lost sync made (g_bfh_cl == 2) */
 static void bfhe_note(void);   /* the call-end timing, defined with the free-wheel's counters below */
 static void bfh_park(void){
     const uint32_t hm = bfh_home_now();      /* a receiver with no clock parks on the call's home in its first visit */
@@ -1551,6 +1560,18 @@ static void bfh_stray_note(uint32_t now){
     g_bfh_stray_ph[g_bfh_stray_n] = (uint8_t)(((now - g_bfh_tx_anc_t) / CYCLES_PER_MS) % BFH_SLOT_MS);
     g_bfh_stray_n++;
 }
+/* THE KEPT CLOCK (#189): a follow that expires with the call's decrypt locked keeps where the call was (bfh_rx_keep),
+ * and the next arm's cold acquire asks bfh_rx_kept_expect whether a clean window is that call's predicted IV
+ * (bfh_rx_kept_iv, bfh_txclk.h), so a receiver re-entering it late in a rendezvous visit locks on one window, not two.
+ * Only that over can match an IV (the over bits); but an onset is matched on timing alone (#200, bfh_rx_kept_back), so
+ * the clock is dropped when a call ends on the channel (radio_call_end_note) and when we key (bfh_tx_reset) — after
+ * either, what is heard next is a new call. The PA interlock bounds it (no over outlasts MP_PA_INTERLOCK_S). One packed
+ * struct, 16 B: .bss sits at the MSP headroom guard (gd32f303_app.ld). n / locks: since boot, 16-bit (a run reads
+ * deltas, R-M1): follows that expired with the clock kept, and locks made on its prediction. backs / hdrs (#200, in what
+ * was the struct's padding: no RAM): since boot, 8-bit (wraps; deltas): onsets taken for the kept call's return, and of
+ * those, the ones a voice header / PI then showed to be a new call. Declared here, ahead of its first writer
+ * (bfh_tx_reset). */
+static struct { uint32_t iv, ms; uint16_t n, locks; uint8_t on, sub, backs, hdrs; } g_bfh_kept;
 /* The over's home against the schedule. The home is g_cur_khz at key-up (bfh_tx_reset), and the un-key parks the
  * sender back on the schedule only while live (dmr_over's bfh_park): a sender not live at its un-key stays on its
  * last hop channel and keys its next over there, where a receiver parked on the slow-FH channel may not hear the next
@@ -1558,6 +1579,7 @@ static void bfh_stray_note(uint32_t now){
 static uint32_t g_bfh_home_off, g_bfh_home_off_cur, g_bfh_home_off_sch;
 static void bfh_tx_reset(void){ g_bfh_tx_rly = g_dmr_rly; g_bfh_tx_due = 0; g_bfh_live = 0; g_bfh_tx_anch = 0; g_bfh_tx_wheel = 0;
                                 g_bfh_home = g_cur_khz; g_bfh_home_rx = 0; g_bfh_home_dlv_ms = 0;   /* home */
+                                g_bfh_kept.on = 0u;   /* #200: we keyed: no received call is still coming back */
                                 if(bfh_enabled()){ const uint32_t sch = fh_net_khz_at(rtc_read(), 0, 0);
                                     if(sch && sch != g_cur_khz){ g_bfh_home_off++; g_bfh_home_off_cur = g_cur_khz; g_bfh_home_off_sch = sch; } }
                                 g_bfh_stray_n = 0; g_bfh_lag_max_us = 0; g_bfh_lag_n = 0; g_bfh_tx_kt = 0u; }
@@ -1639,24 +1661,25 @@ static uint32_t g_bfh_fw_hops, g_bfh_skipped;    /* since boot */
 /* since boot: the gaps the free-wheel bridged (bfh_gap_bucket), the free-wheels that ran out with no delivery (->
  * park), and the parks a heard terminator made; `hop burst` prints them, a run takes deltas (R-M1) */
 static uint32_t g_bfh_gap_h[BFH_GAP_NB], g_bfh_fw_expired, g_bfh_term_ended;
+static void bfh_rx_keep(void);   /* the follow's expiry keeps the clock (defined after bfh_rx_freewheel) */
 /* The last live burst-FH call end, timed: an instrument, it changes nothing. A missed terminator's park lands
  * 286-422 ms after the last delivery, while the baseband's end on the wire comes at +44 ms (lost sync) .. +180 ms
  * (carrier lost); a quick re-key's voice LC header arrives ~+500 ms, so the time between is the margin. Each step, in
  * k_ticks ms after the last delivery while live: the baseband event's parse (g_cd_08_ms / g_cd_0d_ms, read time),
  * the tick's take of the event that set g_bfh_cl, the terminator's note, the park, and the longest gap between two
- * RX ticks in that window. why = the park's cause, read from the counter its caller just moved (T terminator, C
- * carrier lost, L lost sync, W free-wheel expired, X other: no clock / burst FH off / our own key). */
+ * RX ticks in that window. why = the park's cause, read from the counter its caller just moved (T terminator, W the
+ * follow expired, X other: no clock / burst FH off / our own key). (C carrier lost and L lost sync went with Hopping >
+ * Carrier Park, retired 2026-12-14: a loss parks nothing.) */
 static uint32_t g_bfhe_take_ms, g_bfhe_term_ms, g_bfhe_tick_ms, g_bfhe_gap_max;   /* this call (since its last delivery) */
 static uint8_t  g_bfhe_take_ev;
-static uint32_t g_bfhe_c_term, g_bfhe_c_cl, g_bfhe_c_ls, g_bfhe_c_fw;            /* the counters at the last end */
+static uint32_t g_bfhe_c_term, g_bfhe_c_fw;                                      /* the counters at the last end */
 static struct { char why; uint8_t ev; int32_t p08, p0d, take, term, park; uint32_t gap, n; } g_bfhe;   /* the last end */
 static int32_t bfhe_since(uint32_t t, uint32_t dlv){ return (t && (int32_t)(t - dlv) >= 0) ? (int32_t)(t - dlv) : -1; }
 static void bfhe_put(int32_t v){ if(v < 0) putc_('-'); else putdec((uint32_t)v); }   /* '-' = none since the last delivery */
 static void bfhe_note(void){   /* bfh_park, while live: freeze this call's end */
     const uint32_t dlv = g_bfh_last_dlv_ms;
-    g_bfhe.why = (g_bfh_term_ended != g_bfhe_c_term) ? 'T' : (g_bfh_cl_ended != g_bfhe_c_cl) ? 'C'
-               : (g_bfh_ls_ended != g_bfhe_c_ls) ? 'L' : (g_bfh_fw_expired != g_bfhe_c_fw) ? 'W' : 'X';
-    g_bfhe_c_term = g_bfh_term_ended; g_bfhe_c_cl = g_bfh_cl_ended; g_bfhe_c_ls = g_bfh_ls_ended; g_bfhe_c_fw = g_bfh_fw_expired;
+    g_bfhe.why = (g_bfh_term_ended != g_bfhe_c_term) ? 'T' : (g_bfh_fw_expired != g_bfhe_c_fw) ? 'W' : 'X';
+    g_bfhe_c_term = g_bfh_term_ended; g_bfhe_c_fw = g_bfh_fw_expired;
     g_bfhe.ev = g_bfhe_take_ms ? g_bfhe_take_ev : 0u;
     g_bfhe.p08 = bfhe_since(g_cd_08_ms, dlv); g_bfhe.p0d = bfhe_since(g_cd_0d_ms, dlv);
     g_bfhe.take = bfhe_since(g_bfhe_take_ms, dlv); g_bfhe.term = bfhe_since(g_bfhe_term_ms, dlv);
@@ -1707,7 +1730,9 @@ static void bfh_rx_on_delivery(int nbytes){
             if(aesfh_voice_rx_skip(&g_vrx, missed * AESFH_BFH_SUBS_PER_BURST)){ g_bfh_skipped += missed; (void)aesfh_voice_rx_next_burst(&g_vrx, &nb); }
         }
     }
-    nb += (uint32_t)nbytes / (AESFH_BFH_SUBS_PER_BURST * AESFH_SUBFRAME_BYTES);   /* past this delivery */
+    {   const uint32_t nd = (uint32_t)nbytes / (AESFH_BFH_SUBS_PER_BURST * AESFH_SUBFRAME_BYTES);   /* this delivery's bursts */
+        for(uint32_t i = 0; i < nd; i++) if(bfh_rv_later(nb + i)) g_bfh_rv_later++;   /* heard on the shared clock (#173) */
+        nb += nd; }                                                                    /* past this delivery */
     g_bfh_last_dlv_ms = k_ticks; g_bfh_fw_base = nb; g_bfh_fw_done = 0; g_bfh_cl = 0u;   /* the call is here */
     g_bfhe_take_ms = 0u; g_bfhe_term_ms = 0u; g_bfhe_gap_max = 0u;   /* the call-end timing's window restarts */
     uint32_t b = bfh_burst_plus(nb, BFH_RXLEAD);
@@ -1720,29 +1745,46 @@ static void bfh_rx_on_delivery(int nbytes){
 }
 /* the free-wheel: called every RX tick (<= ~15 ms apart) */
 static int radio_call_ended(void);   /* the far end's terminator (the predicate, with the RX call state below) */
+/* A received call's boundary line: printed where the call ends — the 0x0d teardown, or the end of a burst-FH follow
+ * whose call was kept through its loss (#70). Per-call counters on it: a walkie session is many calls, and the question
+ * (did the radio deliver and re-inject this call?) is per call. Totals since boot (R-M1): the host takes the delta
+ * between successive lines. reinjected > 0 with no audio points past the baseband to the codec; delivered = 0 points
+ * at the relay/FSM. The call's decrypt verdict is on it too (the listen epilogue's `decrypt:` line reads the counters
+ * after the next arm has reset them), after rx-reinjected, so walkie.py's CALL_END parse is unchanged. rx-dropped is on
+ * the verbose dmr2 prints; this terse line is machine-parsed by walkie.py and fhrejoin.py (check_recipe_parsers). */
+static void dmr_rx_call_end_line(void){
+    puts_("  [call ended: PM=82 re-hunt  rx-delivered="); putdec(g_dmr_rxdlv);
+    puts_(" rx-reinjected="); putdec(g_dmr_rxreinj);
+    if(g_arm_ctx.enc){ puts_(" decrypt="); putdec(g_vrx.matched); putc_('/'); putdec(g_vrx.sf_total);
+                       puts_(" synced="); putdec(g_vrx.v3_locked); }
+    puts_("]\n");
+}
 static void bfh_rx_freewheel(void){
     if(!g_bfh_live || g_tx_active) return;
-    /* The call's terminator was heard: the call has ended, so back to the rendezvous now, not 1 s later. The
-     * free-wheel is for bursts lost inside a call; after the terminator there is no call to follow, and its 1 s of
-     * hopping the finished schedule is exactly when a quick re-key's header airs, on the rendezvous.
-     * radio_call_ended() is the predicate (check_terminator_rx: the flag has one reader); the next call's first
-     * delivery clears it, and that call re-lives the clock. The 1 s timeout below stays for a terminator never
-     * heard. */
-    if(radio_call_ended()){ g_bfh_term_ended++; bfh_park(); return; }   /* counted */
-    /* ...and on the baseband's carrier lost (0x0d) or lost sync (0x08, g_bfh_cl = 2): the sender un-keyed. A
-     * terminator can be missed (one burst); the carrier dropping cannot, and it means the same thing. Without this, a
-     * missed terminator costs a quick re-key its start: the receiver hops the finished call for BFH_FREEWHEEL_MS (1 s)
-     * while the re-key's carrier (~+235 ms after the old call's last delivery), the baseband's sync (~+395 ms) and its
-     * voice LC header (~+518 ms) air on the rendezvous. Measured: every call end with its terminator missed carried a
-     * 0x0d while live (4 of 4) or ended in lost sync with no 0x0d; one-minute hopped calls (~6000 bursts) had no
-     * mid-call 0x0d; and over ~2 h of burst FH the free-wheel bridged no gap after a lost sync, while every expiry
-     * was a call that had ended in lost sync. With a heard terminator the 0x0d follows it by ~134 ms, so a missed one
-     * parks the receiver ~+190 ms, before the re-key. A delivery after the lost sync clears the evidence
-     * (bfh_rx_on_delivery), so a burst that resumes in time is still followed. Switchable (Hopping > Carrier Park);
-     * g_bfh_ls_ended counts the lost-sync parks apart. */
-    if(g_bfh_cl && bfh_flag_of(g_bfh_clpark, g_bfh_clpark_ovr)){ if(g_bfh_cl == 2u) g_bfh_ls_ended++; else g_bfh_cl_ended++; bfh_park(); return; }
-    uint32_t el = k_ticks - g_bfh_last_dlv_ms;
-    if(el > BFH_FREEWHEEL_MS){ g_bfh_fw_expired++; bfh_park(); return; }   /* the call is gone (or the thread is): rendezvous */
+    /* Keep hopping the call's schedule, or park on the rendezvous: the decision is bfh_rx_follow (bfh_txclk.h,
+     * host-tested by bfhtxclkhost), each reason counted.
+     * - The terminator was heard: the call has ended, so back to the rendezvous now, where a quick re-key's header airs.
+     *   radio_call_ended() is the predicate (check_terminator_rx: the flag has one reader); the next call's first
+     *   delivery clears it, and that call re-lives the clock.
+     * - Otherwise the call is followed (#70): a loss with no terminator is a fade as often as an un-key, and the tick
+     *   kept the call and its v3 clock through it (dmr_rx_tick, kept = 3), so the first burst heard again is decrypted
+     *   and followed (bfh_rx_on_delivery skips the bursts the gap lost). Followed for BFH_RX_FOLLOW_MS with nothing
+     *   heard, the call is gone (or the thread is): park, and owe the next carrier session its crypto arm, as the 0x0d
+     *   teardown the tick no longer ran would have — the clock the follow kept must not decrypt whatever is heard next
+     *   (a new over, or this one re-entered on a rendezvous visit). */
+    const uint32_t el = k_ticks - g_bfh_last_dlv_ms;
+    switch(bfh_rx_follow(radio_call_ended(), el)){
+    case BFH_FW_TERM:   g_bfh_term_ended++; bfh_park(); return;
+    case BFH_FW_EXPIRED:
+        if(g_bfh_cl) dmr_rx_call_end_line();   /* a call kept through its loss ends here, not at the teardown (#70) */
+        g_bfh_fw_expired++; bfh_park();
+        bfh_rx_keep();                         /* ...but where it was is kept, before the arm it owes resets it (#189) */
+#ifndef RXT_FAULT_FOLLOW_OWES_NO_ARM     /* R-C3 */
+        aesfh_voice_rx_drop_queue(&g_vrx); g_rx_call_torn = 1u;
+#endif
+        return;
+    default: break;
+    }
     uint32_t m = el / BFH_SLOT_MS;                         /* delivery slots that have passed with nothing */
     if(m <= g_bfh_fw_done) return;
     g_bfh_fw_done = m;
@@ -1752,15 +1794,44 @@ static void bfh_rx_freewheel(void){
     if(!k || k == g_cur_khz) return;
     if(bfh_retune(k, 'F', 0u) > 0){ g_bfh_fw_hops++; aesfh_voice_rx_atrisk(&g_vrx, b); }   /* a failure counts inside */
 }
+/* the follow expired (#189): keep the call's decrypt position and when it was last heard, if the decrypt had it */
+static void bfh_rx_keep(void){
+    g_bfh_kept.on = (uint8_t)(g_vrx.v3_locked && !g_tx_active);
+    if(!g_bfh_kept.on) return;
+    g_bfh_kept.iv = g_vrx.v3_iv; g_bfh_kept.sub = g_vrx.v3_sub; g_bfh_kept.ms = g_bfh_last_dlv_ms; g_bfh_kept.n++;
+}
+/* the cold acquire's question (aesfh_voice_rx.iv_expect, set at every arm): is this clean window the kept call's? */
+static int bfh_rx_kept_expect(uint32_t iv){
+    if(!g_bfh_kept.on || g_tx_active) return 0;
+    const uint32_t el = k_ticks - g_bfh_kept.ms;
+    if(el > MP_PA_INTERLOCK_S * 1000u){ g_bfh_kept.on = 0u; return 0; }   /* no over outlasts the interlock */
+    if(!bfh_rx_kept_iv(g_bfh_kept.iv, g_bfh_kept.sub, el, iv)) return 0;
+    g_bfh_kept.locks++;                  /* the acquire locks on every 1 it is given */
+    return 1;
+}
+/* #200: is the onset heard now the kept call coming back (bfh_rx_kept_visit)? Then it is a later rendezvous visit, whose
+ * channel moves with the schedule: the RX FSM's onset records it (g_bfh_home_rx = 2), its home never governs, and once it
+ * delivers a deferred edge is not held for it (fh_call_up). Its onset still waits like any other: until a decoded burst
+ * says which call it is (a header or PI: bfh_rx_call_start_lc), it may be a new over keyed just before the edge. The clock
+ * is dropped when a terminator is heard or we key (radio_call_end_note, bfh_tx_reset): the channel carries one call at a
+ * time, so after either the kept call is not coming back, and a new call's onset keeps its first-visit hold. */
+static int bfh_rx_kept_back(void){
+    if(!g_bfh_kept.on || g_tx_active) return 0;
+    const uint32_t el = k_ticks - g_bfh_kept.ms;
+    return el <= MP_PA_INTERLOCK_S * 1000u && bfh_rx_kept_visit(g_bfh_kept.iv, g_bfh_kept.sub, el);
+}
+/* #200: a voice header or PI on our slot (lc77_note) is a call's START, which a faded call coming back mid-over never
+ * sends: an onset taken for the kept call's return is a new call after all. Its home (the channel the onset was heard
+ * on, recorded by the promotion) governs its first visit from here, and the kept call is not coming back. */
+static void bfh_rx_call_start_lc(void){
+    if(g_bfh_home_rx == 2u){ g_bfh_home_rx = 1u; g_bfh_kept.on = 0u; g_bfh_kept.hdrs++; }
+}
 static void bfh_status_print(void){
     puts_("burst FH: "); puts_(bfh_on() ? "ON" : "off");
     puts_("  every "); putdec(bfh_every()); puts_(" burst(s)  conceal "); puts_(bfh_conceal_of(g_bfh_conceal, g_bfh_conceal_ovr) ? "on" : "off");
     /* an active conceal override says so in the same words, so the bench's restore check ("BENCH OVERRIDE" still in
      * the `hop burst chan` reply fails the restore: benchctl restore_fh) covers it with no second test */
     if(g_bfh_conceal_ovr != BFH_OVR_NONE){ puts_(" (BENCH OVERRIDE; setting: "); puts_(g_bfh_conceal ? "on" : "off"); puts_(")"); }
-    /* the carrier-lost park, in the same words as the conceal override (the restore check reads "BENCH OVERRIDE") */
-    puts_("  clpark "); puts_(bfh_flag_of(g_bfh_clpark, g_bfh_clpark_ovr) ? "on" : "off");
-    if(g_bfh_clpark_ovr != BFH_OVR_NONE){ puts_(" (BENCH OVERRIDE; setting: "); puts_(g_bfh_clpark ? "on" : "off"); puts_(")"); }
     puts_(g_bfh_ovr != BFH_OVR_NONE ? "  (BENCH OVERRIDE; channel: " : "  (the channel's; channel: ");
     if(g_bfh_set) { puts_("every "); putdec(BFH_EVERY[g_bfh_set - 1u]); } else puts_("off");   /* which one is live */
     puts_(")");
@@ -1773,7 +1844,9 @@ static void bfh_status_print(void){
     puts_(" concealed="); putdec(g_bfh_concealed); puts_(" rehunts="); putdec(g_bfh_rehunts);
     puts_(" relatch="); putdec(g_bfh_relatch);            /* same-channel re-latches (a burst that did not hop) */
     puts_(" slotlost-rehunts="); putdec(g_rx_slotlost_rehunts);
+    puts_(" callend-rearms="); putdec(g_rx_callend_rearms); puts_(" rearm-echoes="); putdec(g_rx_rearm_echoes);
     puts_(" rx-lat-max-us="); putdec(g_bfh_lat_max_us);
+    puts_(" rv-later="); putdec(g_bfh_rv_later);         /* later rendezvous bursts delivered: the shared clock's (#173) */
     /* the free-wheel's evidence (names chosen so no counter parser's `parks=` / `fw-hops=` can match them) */
     puts_("\n  free-wheel: gaps bridged, bursts lost:");
     for(uint32_t j = 0; j < BFH_GAP_NB; j++){
@@ -1783,8 +1856,8 @@ static void bfh_status_print(void){
         putc_(':'); putdec(g_bfh_gap_h[j]);
     }
     puts_("  fw-expired="); putdec(g_bfh_fw_expired); puts_(" term-ended="); putdec(g_bfh_term_ended);
-    puts_(" carrier-ended="); putdec(g_bfh_cl_ended);   /* parks on the baseband's carrier lost */
-    puts_(" lostsync-ended="); putdec(g_bfh_ls_ended);  /* parks on its lost sync */
+    puts_(" kept="); putdec(g_bfh_kept.n); puts_(" kept-locks="); putdec(g_bfh_kept.locks);   /* #189 */
+    puts_(" kept-backs="); putdec(g_bfh_kept.backs); puts_(" kept-hdrs="); putdec(g_bfh_kept.hdrs);   /* #200 */
     puts_(" home-off-sched="); putdec(g_bfh_home_off);   /* overs keyed off the schedule channel (last: cur/sched) */
     if(g_bfh_home_off){ putc_(' '); putdec(g_bfh_home_off_cur); putc_('/'); putdec(g_bfh_home_off_sch); }
     /* the last live call end, timed (bfhe_note): ms after the last delivery, '-' = none since it */
@@ -1818,7 +1891,9 @@ static void bfh_status_print(void){
     }
 }
 
-static void fh_hop_tick(uint32_t burst_count){
+/* at_key: 1 = dmr_over landing the dwell its key falls in (#203), 0 = the service's tick (RX tick, relay loop, unkey
+ * wait). The landing is the same; only the timeline's kind differs (H4). */
+static void fh_hop_tick(int at_key){
     /* the park's lazy expiry runs with FH off too: returning before pair_hop_parked() is asked would never end an
      * idle joiner's linger, and its next front-panel over would key the rendezvous */
 #ifndef FH_FAULT_PARK_NEVER_EXPIRES     /* R-C3 */
@@ -1852,6 +1927,14 @@ static void fh_hop_tick(uint32_t burst_count){
      * writer (a channel select, the CC row, `rf freq`, the boot record, a pairing's restore). */
     { const uint32_t net = hop_net(); if(net != g_fh_last_net){ g_fh_last_net = net; g_fh_last_ctr = 0xFFFFFFFFu; } }
     if(ctr == g_fh_last_ctr) return;            /* one hop per dwell, on the RTC counter edge */
+    /* #179: fh_net_khz_at()'s contract — 0 = no channel, the caller keeps its own. hop_N() was non-zero above and the hop
+     * set changes only under g_bus, which this tick holds, so a 0 here is a writer that broke that rule (rtc_hop.inc.c, the
+     * hop set's declaration): named (E-0A01, once per dwell) and never tuned to — hop_land(0) is rf_tune(0), an unlock
+     * (E-0303) and a deaf dwell. Nothing has moved yet: the next tick retries the same edge. check_bandplan PART 3 pins it. */
+    if(!net_khz){
+        if(g_fh_nochan_ctr != ctr){ g_fh_nochan_ctr = ctr; g_fh_nochan++; fault_note(E_FH_NOCHAN, (uint8_t)(idx >> 8), (uint8_t)idx, 0); }
+        return;
+    }
     /* A call's start does not move (bfh_rv.h): the edge waits, not consumed, through our header and first visit, or a
      * received call's onset and its first visit; the first tick after takes it. Burst FH (bfh_khz keeps both on the
      * call's home) and slow FH alike; encrypted calls only (g_enc_on: a clear over's frame count stays 0).
@@ -1863,7 +1946,7 @@ static void fh_hop_tick(uint32_t burst_count){
      * own park), is taken at the first tick nothing holds it; holding it to edge + 2.88 s leaves the other radio,
      * un-keyed, on the schedule's channel, where it keys its next over unheard. */
     const int _fw = fh_dwell_waits(g_tx_active, g_rl_sent, radio_rx_busy(), radio_rx_call_active(), !g_tx_active && bfh_home_now() != 0u);
-    const int _up = g_tx_active || radio_rx_call_active();                /* a call in progress: our over, or a received call delivering */
+    const int _up = fh_call_up(g_tx_active, radio_rx_call_active(), g_bfh_home_rx == 2u && g_bfh_kept.on);   /* our over, or a received call delivering: not the kept call's return (#200) */
     if(g_enc_on && g_fh_edge_deferred == ctr && !fh_edge_waits(1, _up, _fw)){
         g_fh_edge_deferred = 0xFFFFFFFFu; g_fh_edge_early++;             /* the release: this edge waits no more */
     }
@@ -1877,7 +1960,6 @@ static void fh_hop_tick(uint32_t burst_count){
     }
     uint32_t prev_ctr = g_fh_last_ctr;          /* a keyed cross-band hop may wait for the off-slot */
     g_fh_last_ctr = ctr;
-    (void)burst_count;                          /* the burst edge is not consulted (see above) */
 
     uint32_t khz = net_khz;
     uint32_t t0  = DWT_CYCCNT;
@@ -1985,7 +2067,7 @@ static void fh_hop_tick(uint32_t burst_count){
      * CHAN_D delivery (radio_rx_call_active) and burst FH goes live only with a burst clock, so a dwell edge inside a
      * call's onset (e0c/e10 .. L01 L00 .. D, ~340-460 ms) retunes it through the headers; this puts the hop itself on
      * the timeline beside the onset. */
-    ctl_add('H', hk);
+    ctl_add('H', at_key ? 4u : hk);
     fh_q_check_set();                           /* a new hop set starts its quality counts from zero */
     g_fh_hops++; g_fh_last_khz = khz; g_fh_last_idx = (uint16_t)idx;
     /* shift-and-append: FH_TRAIL is 8 and a hop is seconds apart, so the copy is free and the array
@@ -2091,7 +2173,7 @@ static void dmr_drv_tx_sustain(const engine_ctx *c){
          * rf_hop_fast toggles the live enable, so on a keyed transmitter it drops tx_on for ~12 us rather than rx_on.
          * Guarded by hop_N(): with no hop set configured this is unreachable and TX is unaffected. */
         bfh_tx_tick();                                /* burst FH: retune ~12 ms after each relay */
-        { uint32_t _t = DWT_CYCCNT; fh_hop_tick(g_dmr_rly); uint32_t _d = (DWT_CYCCNT - _t)/CYCLES_PER_MS; if(_d > g_rl_stepmax[4]) g_rl_stepmax[4] = _d; }
+        { uint32_t _t = DWT_CYCCNT; fh_hop_tick(0); uint32_t _d = (DWT_CYCCNT - _t)/CYCLES_PER_MS; if(_d > g_rl_stepmax[4]) g_rl_stepmax[4] = _d; }
         /* Walkie: PTT release ends the over. hold_ms stays the safety cap (clamp_keydown + the TOT still apply): a
          * release only ever stops TX earlier, it can never extend it. Debounced 2 polls; PA10 crosstalk has produced
          * a stuck TX on this hardware before. */
@@ -2190,7 +2272,7 @@ static int dmr_tx_unkey_wait(const uint32_t *ctr, uint32_t base, uint32_t t0, ui
         uint8_t fr[CHAND_FRAME];
         int g = chan_d_recv(fr, CHAND_FRAME);
         if(tx_relay_service(fr, g)) got++;
-        fh_hop_tick(g_dmr_rly);   /* the sustain's hop tick here too: without it a dwell edge
+        fh_hop_tick(0);   /* the sustain's hop tick here too: without it a dwell edge
                                    * inside this wait (~130 ms, up to 410) airs the last relays and the terminator
                                    * on the previous dwell's channel */
         bfh_tx_tick();            /* the drain relays bursts too: keep them on the burst schedule */
@@ -2722,6 +2804,7 @@ static uint32_t g_rx_reopen_after_end = 0;   /* since boot: deliveries that re-o
 static uint32_t g_rx_term_seen = 0;                  /* inbound terminators; reported by `dmr2 stat` */
 static void radio_call_end_note(void){
     g_radio_call_ended = 1u; g_rx_term_seen++;
+    g_bfh_kept.on = 0u;                  /* #200: a call ended on this channel: the kept one is not coming back */
     if(g_bfh_live && !g_bfhe_term_ms) g_bfhe_term_ms = k_ticks ? k_ticks : 1u;   /* the call-end timing */
 #ifndef RXT_FAULT_TERM_OWES_NO_ARM     /* R-C3 */
     if(!g_tx_active) g_rx_call_termed = 1u;   /* far end ended: the next call's header / PI owes its crypto arm */
@@ -2975,6 +3058,7 @@ static void dmr_rx_crypto_arm(void)
     g_nib_trips_tot += g_vrx.v3_nib_trips; g_nib_muted_tot += g_vrx.v3_nib_muted;   /* the arm's guard work */
     aesfh_voice_rx_start(&g_vrx, ckey(), g_rx_local_slot);   /* the channel's key */
     g_vrx.slot_at_lock = dmr_rx_v3_slot_want;   /* the sender's slot at the lock, before the held head is decrypted */
+    g_vrx.iv_expect = bfh_rx_kept_expect;       /* a faded call's kept clock: lock on one window of it (#189) */
     g_bfh_have_prev = 0;                  /* a conceal never repeats another call's frame */
     g_vrx.hold_head = 1;   /* hold the PI-search head and decrypt it at the lock (~0.25 s of over latency for the
                             * head's ~12 sub-frames of voice), and a PI-lost head through the blind acquire, capped
@@ -3266,6 +3350,20 @@ static void dmr_rx_pi_seed(void)
  * pre-deliver carrier/slot loss (state 1), stock's slot-lost re-hunt and the carrier-lost teardown (state 2). One
  * sender, so the three cannot drift apart (P1). */
 static void dmr_rx_pm82_hunt(void){ uint8_t pm82[2] = { 0x1a, 0x82 }; sct_send(0x05, pm82, 2); rf_msdelay(2); }
+/* Stock's call-end carrier re-arm, sent after each of those three arms' sends (#171). Every stock call end is teardown
+ * A: PM 0x82, then dmr_sct_event_process(0) from call state 1, whose call-end step sends CARRIER_READY
+ * 0x00 and whose dmr_voice_state_event(0) -> sct_mode_converge_rx_idle sends CARRIER_READY fa81 (0x02). Stock's carrier
+ * lost (0x0d) and its lost sync on the call's slot (0x08/0x11: its slot-lost handler clears the slot latch, resets
+ * the call state, runs teardown A) both end there. Without it the hunt PM 0x82 starts goes stale while a carrier stays up:
+ * m2's tape (s_t171b, 2026-12-10) shows a missed terminator, ~520 ms of flywheel, a lost sync at the next over's
+ * preambles, our PM 0x82, then ~585 ms with no carrier edge and no SLOT_FOUND until the next idle event's re-arm, after
+ * which the over was acquired in 164 ms — its preambles, header and first rows lost. With stock's own AES on, stock sends
+ * the 0x02 half later, with its decrypt slot's setup (from dmr_flag_new_ambe_ready_b4); our crypto is not the
+ * SCT's, so both halves go here. Through the driver layer's one RX CARRIER_READY writer, as the idle re-arm. */
+static void dmr_rx_callend_rearm(void){
+    sct_rx_carrier_ready(0x00u); sct_rx_carrier_ready(0x02u);
+    g_rx_callend_rearms++;
+}
 /* One pass of RX radio work: no policy, no UX, no screen. noinline: with one caller left (radio_rx_service) gcc folds
  * this into the service, and the RX path then has no symbol; txrx_census (the RX/TX path inventory), -fstack-usage
  * and the svcprof SVP_TICK split all name it. It is the RX path's unit of work; it stays a real function. */
@@ -3284,7 +3382,7 @@ __attribute__((noinline)) static void dmr_rx_tick(void){
           if(g_bfh_live && g_bfhe_tick_ms && t - g_bfhe_tick_ms > g_bfhe_gap_max) g_bfhe_gap_max = t - g_bfhe_tick_ms;
           g_bfhe_tick_ms = t; }
         bfh_rx_freewheel();         /* keep hopping on time between deliveries */
-        fh_hop_tick(g_dmr_rxdlv);   /* slow FH: the RTC picks the channel and the instant */
+        fh_hop_tick(0);   /* slow FH: the RTC picks the channel and the instant */
         /* Stock's RX status poll: stock reads the AT1846S status triple every ~10 ms for the whole call (0.4-0.5 ms
          * apart within the triple): reg 1b (RSSI) -> reg 1c (SQ_STATUS) -> reg 21 (NOISE), and adds reg 0d (PLL
          * lock) at the call edge. Whether baseband delivery depends on a squelch state driven by these reads is
@@ -3333,6 +3431,7 @@ __attribute__((noinline)) static void dmr_rx_tick(void){
         int ended_now = 0;
         while(g_cd_ev_n != g_rxt_ev_seen){     /* the SCT signalled a new event: EACH of them, in order */
             uint32_t ev7f = 0;
+            const uint16_t evix = g_rxt_ev_seen;   /* this event's place in the ring (the re-arm echo's test) */
             const uint8_t ev = cd_ev_take_7f(&g_rxt_ev_seen, &ev7f);
             /* The new call's onset is decided on the cursor that set the teardown. Read through another cursor, a
              * batch [0x0d A, 0x0c B] lifted by a re-inject's pre-send drain could be taken before this loop set
@@ -3342,7 +3441,20 @@ __attribute__((noinline)) static void dmr_rx_tick(void){
 #ifndef RXT_FAULT_ONSET_OTHER_CURSOR     /* R-C3 */
             if(g_rx_call_torn && ev != 0x08u && ev != 0x0Du && ev != 0x11u) g_svc_torn_onset = 1u;
 #endif
-            uint8_t kept = 0u;   /* set by the slot-lost re-hunt: this loss event did not end the call */
+            uint8_t kept = 0u;   /* 1 = the slot-lost re-hunt kept the call through this loss event; 2 = this 0x0d is that
+                                  * re-hunt's re-arm echo; 3 = a live burst-FH call kept through a fade (#70, below).
+                                  * Either way the event does not end the call. */
+            /* The kept re-hunt's re-arm echo: resetting the carrier detector with the carrier up makes the baseband report
+             * carrier lost ~14 ms later, then carrier detected ~80 ms after that (m2, s_t171b). If that 0x0d is the very next
+             * event, it belongs to the re-arm, not to the sender: no mute, no burst-FH park, no call end for the pause bridge,
+             * so the call the re-hunt kept stays kept. Any other next event, or a cursor a stand-off moved, cancels the
+             * expectation, and a later 0x0d is taken as stock takes it. */
+            if(g_rx_rearm_echo){
+                g_rx_rearm_echo = 0u;
+#ifndef RXT_FAULT_ECHO_ENDS_CALL     /* R-C3 */
+                if(ev == 0x0Du && evix == g_rx_rearm_echo_ix && g_dmr_rxtrans == 0u){ kept = 2u; g_rx_rearm_echoes++; }
+#endif
+            }
             /* The call timeline records every baseband event the tick takes, and the call state it was taken in: 'E'
              * with a call active (state 2: a 0x0d here is the teardown that owes the next call its crypto arm), 'e' in
              * hunt or awaiting SLOT_FOUND (a 0x0d here tears nothing down), so a missing teardown can be told from one
@@ -3357,22 +3469,39 @@ __attribute__((noinline)) static void dmr_rx_tick(void){
             }
             /* Stock's mute trigger: its 0x0d arm mutes first (audio-out gate off), then tears down. 0x0d requires SQ
              * detection. Mute on carrier lost, not on delivery recency (see dmr_rx_hpl_set). */
-            if(ev == 0x0Du){ dmr_rx_hpl_set(0, "carrier lost 0x0d"); if(g_bfh_live){ g_bfh_rehunts++; g_bfh_cl = 1u; } }
-            if(ev == 0x08u && g_bfh_live && !g_bfh_cl) g_bfh_cl = 2u;   /* lost sync while live: the same park */
+            if(ev == 0x0Du && !kept){ dmr_rx_hpl_set(0, "carrier lost 0x0d"); if(g_bfh_live){ g_bfh_rehunts++; g_bfh_cl = 1u; } }
+            if(ev == 0x08u && g_bfh_live && !g_bfh_cl) g_bfh_cl = 2u;   /* lost sync while live: the same evidence */
             if(g_bfh_cl && !g_bfhe_take_ms){ g_bfhe_take_ms = k_ticks ? k_ticks : 1u; g_bfhe_take_ev = ev; }
-            if(ev == 0x0Du) dmr_rx_sd_close();       /* the self-decoded call ends where stock mutes */
+            if(ev == 0x0Du && !kept) dmr_rx_sd_close();   /* the self-decoded call ends where stock mutes */
             else if(ev == 0x10u) dmr_rx_sd_open();   /* ...and opens on stock's event-path unmute trigger */
+            /* #70: A LIVE BURST-FH CALL IS KEPT THROUGH A LOSS EVENT WITH NO TERMINATOR HEARD (kept = 3). A fade mid-call
+             * (a handheld at range) is reported exactly as an un-key is: lost sync, then carrier lost. Ending the call
+             * there threw away the v3 clock, which is also the hop clock: when the baseband picked the call back up
+             * (it did, 48-84 ms after the carrier returned, in 2 of 3 faded overs on the bench), the crypto had been
+             * re-armed (A3), the delivery had no clock, and the receiver parked on the rendezvous until the sender's
+             * next visit: 3.4 s lost for a 300 ms fade (s_f70a, 20261213). So the call is kept as the slot-lost
+             * re-hunt keeps it (R-P5: our CTR needs the clock stock's self-keying OFB does not): the baseband side
+             * runs as stock's (mute, PM 0x82, the carrier re-arm), the call is not a call end for the pause bridge,
+             * and no crypto arm is owed; bfh_rx_freewheel follows the call's schedule and, when the follow ends with
+             * nothing heard, parks and owes the arm then. Kept only where the follow will follow it — the decision is
+             * bfh_rx_follow's, the same one the free-wheel takes: a heard terminator ends the call at once (it ended it:
+             * radio_call_ended()). Checked by check_terminator_rx. */
+#ifndef RXT_FAULT_FADE_ENDS_CALL     /* R-C3 */
+            if(!kept && g_bfh_live && !g_tx_active && (ev == 0x08u || ev == 0x0Du || ev == 0x11u) &&
+               bfh_rx_follow(radio_call_ended(), k_ticks - g_bfh_last_dlv_ms) == BFH_FW_FOLLOW)
+                kept = 3u;
+#endif
             /* Stock's event-driven CARRIER_READY re-arm: stock's baseband-event processor re-arms the carrier detector
              * by re-sending CARRIER_READY (0x19) on every idle baseband event, keeping the HUNT alive continuously; a
              * poll-driven receiver that never re-arms has a hunt that goes stale between carriers, revived only by the
              * heavyweight onset re-config (without which the receiver is deaf on every over). On a quiet idle event
              * (still hunting: g_dmr_rxtrans == 0, not a carrier onset 0x0c/0x10, which promotes a call, so it can never
-             * drop a live or nascent call) re-send CARRIER_READY=0x02 (the re-arm value; 0x00 keeps a call up). A raw
-             * send by design: the engine's redundant-write gate would suppress a re-send of an unchanged value, which
-             * is exactly what must be bypassed. The onset re-config stays as the safety net; g_svc_rxrearm counts the
-             * fires. */
+             * drop a live or nascent call) re-send CARRIER_READY=0x02 (the re-arm value; 0x00 keeps a call up), through
+             * the driver layer's one RX CARRIER_READY writer — sent every time, by design: the engine's redundant-write
+             * gate would suppress a re-send of an unchanged value, which is exactly what must be bypassed. The onset
+             * re-config stays as the safety net; g_svc_rxrearm counts the fires. */
             if(g_dmr_rxtrans == 0 && ev != 0x0Cu && ev != 0x10u){
-                uint8_t cr02[2] = { 0x19, 0x02 }; sct_send(0x05, cr02, 2);
+                sct_rx_carrier_ready(0x02u);
                 g_svc_rxrearm++;
             }
             if(g_dmr_rxtrans == 0 && !g_dmr_rx_dataonly && (ev == 0x0Cu || ev == 0x10u)){
@@ -3392,8 +3521,12 @@ __attribute__((noinline)) static void dmr_rx_tick(void){
 #endif
                 g_dmr_rxtrans_ms = k_ticks;                /* the transaction opens (0 -> 1) */
                 g_dmr_rxtrans = 1; g_rx_promo1++;
-                /* the received call's home = the channel its onset was heard on (bfh_rv.h; any FH, encrypted) */
-                if(hop_N() && g_enc_on && !g_tx_active){ g_bfh_home = g_cur_khz; g_bfh_home_rx = 1; g_bfh_home_dlv_ms = 0; }
+                /* the received call's home = the channel its onset was heard on (bfh_rv.h; any FH, encrypted) — a new
+                 * call's onset, not a kept burst-FH call picked up again after a fade (#70): that onset is on whatever
+                 * channel the schedule had reached, and as the home it would park the call there, off the rendezvous */
+                /* ...and nor is the kept call picked up again after its follow expired (#200): a later visit, on the schedule */
+                if(hop_N() && g_enc_on && !g_tx_active && !g_bfh_live){ const int back = bfh_rx_kept_back();
+                    g_bfh_home = g_cur_khz; g_bfh_home_rx = back ? 2u : 1u; g_bfh_home_dlv_ms = 0; g_bfh_kept.backs += (uint8_t)back; }
                 puts_("  [call-active: awaiting SLOT_FOUND]\n");
             }
             else if(g_dmr_rxtrans == 1 &&
@@ -3404,6 +3537,7 @@ __attribute__((noinline)) static void dmr_rx_tick(void){
                  * deliver after one frame. Stock rides transient sync losses inside active decode; the window end
                  * tears down. */
                 dmr_rx_pm82_hunt();
+                dmr_rx_callend_rearm();
                 g_dmr_rxtrans = 0;
 #ifndef RXT_FAULT_REHUNT_SLOT_BASE     /* R-C3 */
                 g_rx_slot_base = g_ctl_7f;      /* as the state-2 teardown: a SLOT_FOUND of the dying burst (or one
@@ -3431,18 +3565,24 @@ __attribute__((noinline)) static void dmr_rx_tick(void){
              * fire in the ~55 ms between SLOT_FOUND and the first AMBE and tear down the call it was meant to protect.
              * */
             /* Stock's slot-lost re-hunt: on lost sync (0x08 = slot 1, 0x11 = slot 2) on the call's own slot
-             * (g_lc_call_slot, latched from the LC; 0 = not yet known), stock clears the call slot and drops to HUNT
-             * (PM 0x82, decrypt ring re-init), with no audio-gate call, then takes the next voice sync. Riding it
-             * instead leaves the baseband on its lost-sync flywheel for the rest of the call (0x08 from mid-call to the
-             * end, intact bursts fading to none). Deliberate difference (R-P5, CTR vs stock's self-keying OFB): the v3
+             * (g_lc_call_slot, latched from the LC; 0 = not yet known), stock clears the call slot and runs teardown A
+             * (PM 0x82, the carrier re-arm, decrypt ring re-init), then takes the next sync. Riding it instead leaves the
+             * baseband on its lost-sync flywheel for the rest of the call (0x08 from mid-call to the end, intact bursts
+             * fading to none). Deliberate difference (R-P5, CTR vs stock's self-keying OFB): the call is kept — the v3
              * decrypt is not re-armed (no g_rx_call_torn); its phase free-wheels across the hunt, which is also the
-             * burst-FH hop clock, while stock's OFB re-keys from the MI each superframe and has no phase to lose. Not
-             * muted: stock's branch never touches the gate. */
+             * burst-FH hop clock, while stock's OFB re-keys from the MI each superframe and has no phase to lose. So it
+             * is not muted either, although stock's teardown A mutes (call-end step: sct_audio_out_gate(1,0) beside its
+             * `19 00`; corrected 2026-12-10 — this said stock's branch never touches the gate, which is true only of the
+             * dispatcher's own lines, not of the teardown they call). */
             else if(g_dmr_rxtrans == 2 && (ev == 0x08u || ev == 0x11u) &&
                     (g_lc_call_slot == 0u || g_lc_call_slot == (ev == 0x08u ? 1u : 2u))){
                 g_lc_call_slot = 0u;                       /* the call slot is cleared (stock) */
                 cdstash_reset();                           /* stock zeroes the delivery queue with the ring */
                 dmr_rx_pm82_hunt();
+#ifndef RXT_FAULT_SLOTLOST_NO_REARM     /* R-C3 */
+                dmr_rx_callend_rearm();
+                g_rx_rearm_echo = 1u; g_rx_rearm_echo_ix = g_rxt_ev_seen;   /* the next event may be the re-arm's echo */
+#endif
                 g_dmr_rxtrans = 0;
                 g_rx_slot_base = g_ctl_7f;                 /* the re-promotion waits for a SLOT_FOUND after this */
                 dmr_rx_ring_init();                        /* stock's decrypt ring re-init */
@@ -3476,6 +3616,7 @@ __attribute__((noinline)) static void dmr_rx_tick(void){
 #endif
                 dmr_rx_pm82_hunt();
                 if(cur) sct_rx_callslot(0u);               /* stock's teardown: `1a 82` then `6f 00` */
+                dmr_rx_callend_rearm();
                 g_dmr_rxtrans = 0;
                 rx_postcall_reenter();     /* stock's RF event 4: the AT1846S RX re-entry */
                 g_rx_slot_base = g_ctl_7f;      /* the next call waits for a SLOT_FOUND after this */
@@ -3484,23 +3625,15 @@ __attribute__((noinline)) static void dmr_rx_tick(void){
                 dmr_rx_ring_init();
                 /* ...and so is the v3 decrypt's own ordered queue (a held head released muted), or the
                  * next call's first pops re-inject the dead call's frames. The next call's crypto arm is owed too, even
-                 * when its onset lands inside the re-entry cooldown (latched covered). */
+                 * when its onset lands inside the re-entry cooldown (latched covered) — unless the call is kept (#70,
+                 * kept = 3 above): then its lock + phase stay, as the slot-lost re-hunt's do, and the arm is owed only
+                 * if the follow ends with nothing heard (bfh_rx_freewheel). */
 #ifndef RXT_FAULT_TEARDOWN_KEEPS_VRX     /* R-C3 */
-                aesfh_voice_rx_drop_queue(&g_vrx); g_rx_call_torn = 1u;
+                aesfh_voice_rx_drop_queue(&g_vrx); if(kept != 3u) g_rx_call_torn = 1u;
 #endif
                 ended_now = 1;
-                /* Per-call counters on the boundary line: a walkie session is many calls, and the question (did the
-                 * radio deliver and re-inject this call?) is per call. Totals since boot (R-M1): the host takes the
-                 * delta between successive lines. reinjected > 0 with no audio points past the baseband to the codec;
-                 * delivered = 0 points at the relay/FSM. */
-                puts_("  [call ended: PM=82 re-hunt  rx-delivered="); putdec(g_dmr_rxdlv);
-                puts_(" rx-reinjected="); putdec(g_dmr_rxreinj);
-                /* The call's decrypt verdict, on its own boundary (the listen epilogue's `decrypt:` line reads the
-                 * counters after the next arm has reset them). Printed after rx-reinjected, so walkie.py's CALL_END
-                 * parse is unchanged. */
-                if(g_arm_ctx.enc){ puts_(" decrypt="); putdec(g_vrx.matched); putc_('/'); putdec(g_vrx.sf_total);
-                                   puts_(" synced="); putdec(g_vrx.v3_locked); }
-                puts_("]\n");   /* rx-dropped is on the verbose dmr2 prints; this terse CALL_END line is machine-parsed by walkie.py (check_recipe_parsers) */
+                if(kept == 3u){ puts_("  [carrier lost 0x"); puthex(ev, 2); puts_(" mid-call: PM=82 re-hunt, burst-FH call + v3 clock kept]\n"); }
+                else dmr_rx_call_end_line();
             }
             /* in ring order, before the bridge reads it */
             if(!kept && (ev == 0x08u || ev == 0x0Du || ev == 0x11u)) g_rx_lossev_end++;
@@ -3789,14 +3922,26 @@ static int radio_rx_trans_busy(void){
 #ifndef RXB_FAULT_TRANS_UNBOUNDED     /* R-C3: check_panel_thread rule 11 fails */
     if(g_mode != MODE_DMR || (uint32_t)(k_ticks - g_dmr_rxtrans_ms) >= RX_TRANS_BUSY_MAX_MS) return 0;
 #endif
-    return g_dmr_rxtrans != 0u;
+    return g_dmr_rxtrans == 2u;          /* SLOT_FOUND promoted it: the onset state (1) is the carrier term's, below */
 }
 static int radio_rx_busy(void){ return radio_rx_call_active() || radio_carrier_recent() || g_dmr_rxtrans != 0u; }
-/* The operator's press asks this one (main.c ptt_busy_now): the same evidence with the transaction term bounded
- * (above). radio_rx_busy() stays unbounded for its other readers (the baseband re-arm guards, check_enc_shadows: a
- * re-arm must never restart the baseband under a received call or data over; the dwell-edge wait; pairing), which
- * never run outside DMR. */
-static int radio_rx_busy_press(void){ return radio_rx_call_active() || radio_carrier_recent() || radio_rx_trans_busy(); }
+/* The operator's press asks this one (main.c ptt_busy_now). It counts a call the baseband has CONFIRMED, not a bare
+ * carrier event. The baseband reports a NEW_EVENT 0x0c 6-28 ms after a retune of this radio's own (an idle dwell hop)
+ * and closes it with a 0x0d 110-200 ms later, with no 0x10, SLOT_FOUND or delivery between; a real call's onset brings
+ * its 0x10 115-119 ms after the 0x0c, then SLOT_FOUND, the header and the PI (bench, 2026-12-14..16). RSSI does not
+ * tell the two apart at the 0x0c (real onsets read under RADIO_RX_CARRIER_RSSI_HI there 130 times in 213). Counted, the
+ * lone 0x0c held a press made just after the radio's own hop: "Channel busy", the busy tone and a backoff, ~1 s late
+ * (2 of ~60 bench presses, both at the sender's own idle hop). Stock's Busy Lock is busy only on the baseband's decoded
+ * call (its field-1 call state), never on a carrier event. So: carrier evidence counts
+ * unless its latest source is a 0x0c nothing has followed yet (a 0x10, an RSSI over the threshold, SLOT_FOUND / an LC
+ * or a delivery each re-stamps it), and the open transaction only once SLOT_FOUND has promoted it (state 1 is the
+ * onset, which the carrier term covers once confirmed); the transaction term is bounded (above). The cost: no hold in
+ * a real onset's first ~119 ms (0x0c to 0x10), as stock. radio_rx_busy() keeps the lone 0x0c and stays unbounded for
+ * its other readers (the baseband re-arm guards, check_enc_shadows: a re-arm must never restart the baseband under a
+ * received call or data over; the dwell-edge wait; the burst-FH home; pairing), which defer without a notice and
+ * never run outside DMR; the background bracket reads radio_rx_trans_open(), state 1 included. */
+static int radio_carrier_confirmed(void){ return radio_carrier_recent() && !(g_svc_csrc == 1u && g_svc_ccode == 0x0Cu); }
+static int radio_rx_busy_press(void){ return radio_rx_call_active() || radio_carrier_confirmed() || radio_rx_trans_busy(); }
 /* The RX FSM has a received call open, voice or data: g_dmr_rxtrans is promoted at the baseband's 0x0c/0x10 and at
  * SLOT_FOUND and closed at the 0x0d/0x08/0x11 teardown (and by our own key), inside dmr_rx_tick().
  * radio_rx_call_active() cannot see a data call (no AMBE delivery ever stamps it); this can. Its user is the key
@@ -4579,6 +4724,25 @@ static void dmr_over(engine_ctx *c, const over_policy *p){
                    putdec(nid_frozen_id()); puts_(") — `dmrid "); putdec(nid_frozen_id()); puts_("`, or `cfg wipe` and pair again\n"); }
             return;
         }
+    }
+    /* #203: a key in a dwell's last FH_KEY_EDGE_GUARD_MS waits for the edge, so its header airs on the channel the other
+     * radios move to there (bfh_rv.h). Encrypted overs, as every dwell-edge rule; FH on and not parked for pairing (the
+     * park's channel does not move at an edge). Timeline W = ms waited.
+     * ...and then lands the dwell the clock has reached, when the service has not yet (its tick comes ~25-45 ms after the
+     * edge): the one landing (fh_hop_tick, the idle radio's own, its band map included; nothing due = it returns at once).
+     * The derivation below takes the schedule's channel only within the band the radio is tuned to, so without the
+     * landing a key across a VHF/UHF edge keyed the old band, and burst FH holds the first channel through the first
+     * visit: 6 of 6 misses in s_f203a, the receiver hopped and heard none of the over. Timeline H4. */
+    if(c->enc && hop_N() && !pair_hop_parked()){
+        uint32_t ks; uint16_t kms;
+        if(rtc_fine(&ks, &kms)){
+            fh_dwell_t kdw; fh_dwell_at(ks, &kdw);
+            const uint32_t kw = fh_key_edge_wait_ms(ks * 1000u + kms, (kdw.t0 + kdw.len) * 1000u);
+            if(kw){ ctl_add('W', (uint8_t)kw); rf_msdelay(kw + 2u); }   /* +2: the RTC's ms reads past the edge after it */
+        }
+#ifndef DOVER_FAULT_KEY_NO_LANDING     /* R-C3: the key keeps the old band across a VHF/UHF edge -> check_fh_timing FAILS */
+        fh_hop_tick(1);
+#endif
     }
     ctl_add('K', 0);                          /* timeline */
     audio_quiet_begin();

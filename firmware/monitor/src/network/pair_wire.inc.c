@@ -90,8 +90,8 @@ static uint8_t  g_pair_conf_ext[PAIR_EXT_LEN]; /* inviter: a refusal's reason (e
 static uint8_t  g_pair_refusing;               /* inviter: the joiner was refused (the reason); its CONFIRM says so */
 static uint8_t  g_pwz_refused;                 /* joiner: the inviter's proven refusal (the reason) */
 static uint16_t g_pair_join_idx;               /* the member index this join granted (inviter) / received (joiner) */
-static uint8_t  g_pair_join_ho;                /* inviter: the join's plan handover was started */
-static volatile uint8_t g_pair_join_rereply;   /* inviter: the joiner re-replied mid-PLAN (RX thread sets; pair_service acts, #143) */
+static uint8_t  g_pair_ho;                     /* inviter: this exchange's plan handover was started (a join's, or a pairing's) */
+static volatile uint8_t g_pair_rereply;        /* inviter: the joiner re-replied mid-PLAN (RX thread sets; pair_service acts, #143/#165) */
 static uint32_t g_pwz_oldver0;                 /* g_pw_oldver when this attempt began */
 static uint16_t g_pwz_ctlold0;                 /* the transport's oldver= when it began (a v1 radio's frames never reach here) */
 static uint8_t  pair_flag_join(void) { return (uint8_t)(g_pair_join ? PAIR_F_JOIN : 0u); }
@@ -705,6 +705,17 @@ static void pair_answered(void)
     if (g_pair_rung_n) g_pair_rung_n = (uint8_t)(((unsigned)(g_pair_rung_n - 1u) / PAIR_RUNGS) * PAIR_RUNGS);
 #endif
 }
+/* A pairing message under ARQ (the plan handover) was ACKed at ladder position `pos` (ctl_burst_tx): the peer heard that
+ * rung. Hold the count there, so the next confirmed send, this radio's ACKs and any re-air start from the rung that was
+ * heard (#165), not from the start of its window — inside one window the rungs go down as well as up (6/8, 7/8, 5/8, 8/8). */
+static void pair_heard_at(uint8_t pos)
+{
+#ifndef PAIRW_FAULT_HEARD_NOT_HELD       /* R-C3: the heard rung is dropped -> pairwirehost t_answer_holds FAILS */
+    g_pair_rung_n = pos;
+#else
+    (void)pos;
+#endif
+}
 static void pair_sent(int ok, uint32_t air_ms, uint8_t level)
 {
     (void)level;
@@ -965,10 +976,17 @@ static int pair_rx_frame(const uint8_t *buf, unsigned len, uint32_t now_ms)
     if (a == PAIR_REJ_BUSY && kind == PAIR_KIND_REPLY && g_pair_init_loaded && session == g_pair_session) {
         g_pw_dup++;
         pair_plog_add(PLOG_REPLYDUP, kind, session, (uint8_t)a);
-        /* A join's joiner opens the plan's messages with the root its CONFIRM carries, so a repeat REPLY — it has not had
-         * the CONFIRM — means the handover's messages are going unopened. Recorded here; the PLAN step (the console thread,
-         * where the handover is keyed) stops the handover and starts it again after the CONFIRM's re-air (#143). */
-        if (g_pwz.role == 0 && g_pwz.step == PWZ_PLAN && g_pair_join) g_pair_join_rereply = 1u;
+        /* A repeat REPLY says none of the handover's tries so far reached the joiner. A join's joiner opens the plan's
+         * messages with the root its CONFIRM carries, so its tries went unopened (#143); a pairing's joiner holds the root
+         * from its own REPLY and takes any authentic message as the proof, so a try that reached it would have stopped its
+         * re-replies — its tries went to a joiner that was airing its REPLY, or did not hear them (#165). Either way they
+         * were spent. Recorded here; the PLAN step (the console thread, where the handover is keyed) stops the handover and
+         * starts it again after the CONFIRM's re-air. */
+#ifndef PAIRW_FAULT_PAIRING_HO_RUNS_ON   /* R-C3: a pairing's handover is left spending its tries -> pairwirehost t_wizard FAILS */
+        if (g_pwz.role == 0 && g_pwz.step == PWZ_PLAN) g_pair_rereply = 1u;
+#else
+        if (g_pwz.role == 0 && g_pwz.step == PWZ_PLAN && g_pair_join) g_pair_rereply = 1u;
+#endif
         /* a repeat REPLY while finishing means the joiner has not had this radio's proof yet: air the CONFIRM again */
         if (g_pwz.role == 0 && g_pwz.step == PWZ_PLAN && !xch_busy(XCH_PAIR_CONFIRM)) pair_confirm_start();
         return 1;
@@ -1179,7 +1197,7 @@ static int pair_arm(uint32_t code, int role, uint32_t now_ms)
     g_pair_rung_n = 0u;                                  /* a new pairing starts at the ladder's first rung */
     g_pair_have_code = 1; g_pair_is_initiator = (uint8_t)(role == 0);
     g_pair_init_loaded = 0; g_pair_replied = 0;   /* fresh beacon-convergence state per pairing */
-    g_pair_join_rereply = 0u;                      /* ...and no re-reply carried over from an earlier join (#143) */
+    g_pair_rereply = 0u;                      /* ...and no re-reply carried over from an earlier exchange (#143) */
     g_pair_plog_n = 0u;                            /* the pair log shows this exchange only */
     rxo_reset();                                   /* ...and so does the receive log beneath it (#145) */
 #ifndef PAIRW_FAULT_HO_STALE           /* R-C3 (#141): the last pairing's handover outcome decides this one -> pairwirehost FAILS */
@@ -1249,7 +1267,7 @@ static void pair_stop_all(void)
     aesfh_wipe(g_pwz.code, sizeof g_pwz.code);                            /* a finished pairing shows no code */
     aesfh_wipe(g_pair_code, sizeof g_pair_code);   /* the SPAKE2 password itself */
     aesfh_wipe(g_pair_wrap, sizeof g_pair_wrap);   /* the wrapped root: of no use without the exchange's key, gone anyway */
-    g_pair_join = 0u; g_pair_refusing = 0u; g_pwz_refused = 0u; g_pair_join_ho = 0u; g_pair_join_rereply = 0u;
+    g_pair_join = 0u; g_pair_refusing = 0u; g_pwz_refused = 0u; g_pair_ho = 0u; g_pair_rereply = 0u;
     g_pair_conf_ext[0] = g_pair_conf_ext[1] = 0u; g_pair_ids[0] = g_pair_ids[1] = 0u;
 }
 
@@ -1258,6 +1276,7 @@ static void pair_stop_all(void)
  * lingers on the pairing channel (the plan's last ACK is still owed), anything else goes home now. */
 static void pwz_finish(int ok, uint8_t fail)
 {
+    ctlb_rx_expect_peer(0u, 0u, 0u);              /* #165: the wizard no longer waits on its peer */
     /* a pairing that did not succeed must not keep handing the plan over under the key it is about to give back: the
      * joiner would open it, adopt it and save — a split pair (one side paired, the other undone). */
 #ifndef PAIR_FAULT_NO_HO_ABORT            /* R-C3: keep handing the plan over after a cancel -> pairwirehost FAILS */
@@ -1392,6 +1411,7 @@ static int pair_complete(const uint8_t peer[PAIR_ELEM_LEN], const uint8_t *peer_
              * initiator is master; the handover is addressed to the joiner and runs under ARQ. It is a step of the
              * pairing: PAIRED means it arrived. */
             g_pwz.plan_follows = (uint8_t)(bpw_pair_master_push(src) ? 1u : 0u);
+            g_pair_ho = g_pwz.plan_follows;           /* started: a repeat REPLY restarts it (pair_service, #165) */
             g_pair_conf_flags = g_pwz.plan_follows;
         } else {
             /* the joiner now belongs to the initiator's net, whose master is the time authority: sync to it now
@@ -1510,6 +1530,12 @@ static void pair_service(void)
     int32_t left = (int32_t)(g_pwz_deadline - now);
     if (!pwz_active()) return;
     g_pwz.left_ms = left > 0 ? (uint32_t)left : 0u;
+    /* #165: the joiner waits on its peer — for the CONFIRM, then the plan handover: rows of the peer's messages whose header
+     * was lost are placed by their CRC (ctlb_rx_expect_peer). Addressed to this radio, as the handover is. */
+#ifndef PAIRW_FAULT_NO_PEER_EXPECT        /* R-C3: no peer expectation -> pairwirehost t_peer_expect FAILS */
+    if (g_pwz.role == 1u && g_pwz.peer && (g_pwz.step == PWZ_CONFIRM || g_pwz.step == PWZ_PLAN))
+        ctlb_rx_expect_peer(g_pwz.peer, g_dmr_id, now);
+#endif
     /* A pairing is a DMR exchange: out of DMR this radio neither sends (the exchange engine closes its jobs unsent) nor
      * hears. The no-plan initiator's "CONFIRM done + a quiet re-reply period" would then pass with nothing aired and it
      * would save, while the joiner — never sent the CONFIRM — timed out and undid: a split pair. Leaving DMR ends the
@@ -1569,29 +1595,33 @@ static void pair_service(void)
     case PWZ_PLAN:
         if (g_tx_active || radio_rx_call_active()) break;   /* a decision may write flash: not mid-call */
         if (g_pwz.role == 0) {
-            /* A join whose joiner re-replied (pair_rx_frame) has not had the CONFIRM, so it opened none of the handover's
-             * messages (rej_auth) while the ARQ spent its tries on them. Stop the handover; it starts again below, fresh,
-             * once the CONFIRM's re-air is done. First in the pass, before the verdict is read: a handover whose tries ran
-             * out meanwhile (3) is restarted, not failed. A delivered one (2) is left alone — its ACKs came from a joiner
-             * holding the root. A pairing's handover is never touched: its joiner holds the root from its own REPLY.
+            /* A joiner that re-replied (pair_rx_frame) had none of the handover's tries: a join's could not open them
+             * (rej_auth), a pairing's did not hear them (airing its REPLY, or under the rung that reaches it). Stop the
+             * handover; it starts again below, fresh, once the CONFIRM's re-air is done. First in the pass, before the
+             * verdict is read: a handover whose tries ran out meanwhile (3) is restarted, not failed. A delivered one (2) is
+             * left alone — its ACKs came from a joiner holding the root.
+             * (#165, HW 2026-12-09/10, re-keys started by the weaker sender: 3 of 4 failures spent their only try at the rung that
+             * reaches the joiner while it aired its repeat REPLY; the CONFIRM's re-air then got through, and the one try left
+             * was under that rung. A pairing's handover used to run on here, on the reasoning that its joiner holds the root.)
              * (#143, HW 2026-12-06 15:25Z/15:47Z, a join over a path that had passed: one lost CONFIRM failed it. A v4 REPLY carries the
              * 1.5 KB ciphertext, ~13.6 s, so a re-reply cycle — 12 s quiet, that airing, then the CONFIRM — ran past the ARQ's
              * 5 x 7.5 s: FAIL PLAN, with the CONFIRM re-air still queued behind the joiner's REPLY.) The step's deadline is
              * NOT moved: the restart still finishes inside PAIR_FINISH_MS, which is also how long both radios stay parked on
              * the pairing channel — a later deadline would hand the plan over after the park, off the channel. One re-reply
              * cycle is ~30-40 s, so the finish holds two or three. */
-            if (g_pair_join_rereply) {
-                g_pair_join_rereply = 0u;
-#ifndef PAIRW_FAULT_JOIN_HO_RUNS_ON     /* R-C3: the handover keeps spending tries the joiner cannot open -> pairwirehost t_join_master FAILS */
-                if (g_pair_join_ho && bpw_pair_handover_state() != 2) { bpw_pair_handover_abort(); g_pair_join_ho = 0u; g_pw_ho_restart++; }
+            if (g_pair_rereply) {
+                g_pair_rereply = 0u;
+#ifndef PAIRW_FAULT_HO_RUNS_ON     /* R-C3: the handover keeps spending tries the joiner never had -> pairwirehost t_join_master + t_wizard FAIL */
+                if (g_pair_ho && bpw_pair_handover_state() != 2) { bpw_pair_handover_abort(); g_pair_ho = 0u; g_pw_ho_restart++; }
 #endif
             }
             /* A join hands its plan over once its CONFIRM has aired: the joiner opens the plan's messages with the root that
              * CONFIRM carries. A lost CONFIRM: the joiner re-replies, which stops the handover (pair_rx_frame, #143) and airs
-             * the CONFIRM again; the handover starts again here, fresh, once that airing is done. No new term: this radio is
-             * the master already (bpw_join_push). */
-            if (g_pair_join && !g_pair_refusing && g_pwz.plan_follows && !g_pair_join_ho && !xch_busy(XCH_PAIR_CONFIRM)) {
-                g_pair_join_ho = 1u;
+             * the CONFIRM again; the handover starts again here, fresh, once that airing is done. A pairing's handover
+             * started with its completion (bpw_pair_master_push: the new term) and is restarted here the same way (#165).
+             * No new term either way: this radio is the master already (bpw_join_push). */
+            if (!g_pair_refusing && g_pwz.plan_follows && !g_pair_ho && !xch_busy(XCH_PAIR_CONFIRM)) {
+                g_pair_ho = 1u;
                 if (!bpw_join_push(g_pwz.peer)) { pwz_finish(0, PWZF_PLAN); break; }
             }
             int h = g_pwz.plan_follows ? bpw_pair_handover_state()

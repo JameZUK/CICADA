@@ -43,12 +43,13 @@ the per-landing first-latch miss rate, the other radio being the control. Restor
 parks 440000 on every exit path.
 Args: land=1 secs=600 (FH-on window; each control is secs/2)
       plan='<cmd>;<cmd>...' with land=1: apply these plan commands to BOTH radios (RAM) first, e.g. a two-band
-      plan + `hop band overs`, so the idle dual-watch search lands CROSS-BAND every ~170 ms. benchctl's teardown reloads
-      the stored plan.
+      plan + `hop band overs`, so the idle dual-watch search lands CROSS-BAND every ~170 ms; `plan local` follows, so a
+      paired master hops the edit instead of holding it as a draft (#111). benchctl's teardown reloads the stored plan.
 """
 import os, re, sys, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import benchctl as B
+import _common as C   # plan_local (#111): a paired master holds a `plan` edit as a draft
 
 RX_REQUIRED = False
 
@@ -138,9 +139,12 @@ def _run_land(ctx, args):
             # N=0, and restoring "off" from that would persist FH OFF on both radios on every run.
             was_on[sid] = B.FH_PRE_ARMED.get(sid, "N=0" not in st)
             ctx.log("  %s found: %s  (FH %s)" % (sid, st[:70], "ON" if was_on[sid] else "OFF"))
-            for c in [c.strip() for c in str(args.get("plan", "")).split(";") if c.strip()]:
+            pcmds = [c.strip() for c in str(args.get("plan", "")).split(";") if c.strip()]
+            for c in pcmds:
                 r = " ".join((B.mon(sid, c, read_secs=10) or "").split())
                 ctx.log("  %s plan: %s -> %s" % (sid, c, r[:80]))
+            if not C.plan_local(ctx, sid, pcmds):   # #111: the test plan must be LIVE, not a draft waiting for a push
+                return 1
             B.mon(sid, "hop off", read_secs=8); B.mon(sid, "rf freq %d" % HOME_KHZ, read_secs=10)
         arms.append(("FH OFF (control)", _land_arm(ctx, sids, "FH OFF ctl-first", secs // 2)))
         for sid in sids:

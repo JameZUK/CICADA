@@ -107,6 +107,11 @@ static void cmd_usb(int argc, char *argv[]){
     puts_("  tx-drops=");       putdec(usb_cdc_tx_drops());   /* a dropped ACK looks like a lost one */
     puts_(" stalled-now=");     putdec((uint32_t)usb_cdc_tx_stalled());
     puts_("   (>0 = a host stopped collecting IN transfers; output was dropped, not spun on)\n");
+    /* #166 (io.inc.c): the console's readers. held = a loop outside a console command found input queued and LEFT it
+     * for the REPL (the rule firing; the caller is that loop). stray = a byte read by anything but the REPL or its
+     * running command, i.e. a byte of the operator's next command taken: must stay 0. Callers map with addr2line. */
+    puts_("  console-held=");   putdec(g_io_held);  puts_(" (last caller "); puthex32(g_io_held_ra);
+    puts_(")  console-stray="); putdec(g_io_stray); puts_(" (last caller "); puthex32(g_io_stray_ra); puts_(")\n");
     /* where a reply can stall: the host not collecting an armed IN packet, or the console not producing
      * (longest gap between two characters of one command). keying=1 = a control over was being keyed then. */
     puts_("  in-cmd in-wait max="); putdec(g_usbin_max); puts_("ms (ended "); putdec(g_usbin_max_end);

@@ -22,8 +22,8 @@ static inline uint8_t bfh_cur_of(uint8_t chan, uint8_t ovr){
 static inline uint8_t bfh_flag_of(uint8_t set, uint8_t ovr){
     return (ovr != BFH_OVR_NONE) ? (ovr ? 1u : 0u) : (set ? 1u : 0u);
 }
-/* bfh_flag_of is the resolver of a burst-FH on/off setting against its bench override; concealment and the carrier-lost
- * park (g_bfh_clpark / g_bfh_clpark_ovr, `hop burst clpark on|off`) both read it — one rule, two users. */
+/* bfh_flag_of is the resolver of an on/off setting against its bench override; concealment reads it through
+ * bfh_conceal_of; Garble Mute, Busy Hold and Range Replies directly — one rule, every user. */
 static inline uint8_t bfh_conceal_of(uint8_t set, uint8_t ovr){ return bfh_flag_of(set, ovr); }
 /* the same rule for a multi-valued setting (Talk Permit 0/1/2): the bench override if set, else the setting — not normalised */
 static inline uint8_t bfh_value_of(uint8_t set, uint8_t ovr){ return (ovr != BFH_OVR_NONE) ? ovr : set; }

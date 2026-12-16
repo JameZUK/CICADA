@@ -263,14 +263,32 @@ def check_b38(mdmr, misc, panel, main):
     12  `pa safe` and `dmr2 stop` cancel a pending `ptt sim` schedule and latch the PTT lockout — otherwise the
         schedule's next press keys the front-panel over again after the teardown, unsupervised;
     13  the background hold holds only while a press is PENDING a key (busy hold / talk permit), never while locked out,
-        and the poll publishes no press while it is off — otherwise a stuck PA10 refuses every control over for good."""
+        and the poll publishes no press while it is off — otherwise a stuck PA10 refuses every control over for good;
+    11c the press counts only CONFIRMED evidence: carrier evidence whose latest source is a bare NEW_EVENT 0x0c does not
+        hold it, nor the transaction's onset state (1) — the baseband reports a 0x0c after every retune of the radio's own
+        (an idle dwell hop), and counted it held a press made just after that hop ~1 s ("Channel busy", the tone, a
+        backoff; #202). The NEW_EVENT stamp keeps its code (the test reads it), and radio_rx_busy() — the re-arm guards,
+        the dwell-edge wait, the burst-FH home, pairing — keeps the lone 0x0c: a re-arm must never restart the baseband
+        under an onset."""
     bad = []
     md, mc, pn, mn = _code(mdmr), _code(misc), _code(panel), _code(main)
     tb = body(md, r"static int radio_rx_trans_busy\(void\)\{") or ""
     if "if(g_mode != MODE_DMR || (uint32_t)(k_ticks - g_dmr_rxtrans_ms) >= RX_TRANS_BUSY_MAX_MS) return 0;" not in tb \
-            or "static int radio_rx_busy_press(void){ return radio_rx_call_active() || radio_carrier_recent() || radio_rx_trans_busy(); }" not in md:
+            or "static int radio_rx_busy_press(void){ return radio_rx_call_active() || radio_carrier_confirmed() || radio_rx_trans_busy(); }" not in md:
         bad.append("mode_dmr.inc.c: the busy predicate's open transaction is not bounded (DMR only, RX_TRANS_BUSY_MAX_MS) — a stale "
                    "g_dmr_rxtrans holds every FM press 'Channel busy' (rule 11b)")
+    if "static int radio_carrier_confirmed(void){ return radio_carrier_recent() && !(g_svc_csrc == 1u && g_svc_ccode == 0x0Cu); }" not in md:
+        bad.append("mode_dmr.inc.c radio_carrier_confirmed(): a bare 0x0c counts as the press's carrier — the false carrier "
+                   "after the radio's own dwell hop holds the press 'Channel busy' (rule 11c, #202)")
+    if "return g_dmr_rxtrans == 2u;" not in tb:
+        bad.append("mode_dmr.inc.c radio_rx_trans_busy(): the transaction's onset state holds the press — the 0x0c of the "
+                   "radio's own dwell hop opens it (rule 11c, #202)")
+    if "g_svc_carrier_arm++; g_svc_csrc = 1; g_svc_ccode = ev; }" not in md:
+        bad.append("mode_dmr.inc.c: the NEW_EVENT carrier stamp no longer records its code — radio_carrier_confirmed() "
+                   "reads it (rule 11c)")
+    if "static int radio_rx_busy(void){ return radio_rx_call_active() || radio_carrier_recent() || g_dmr_rxtrans != 0u; }" not in md:
+        bad.append("mode_dmr.inc.c radio_rx_busy(): the re-arm guards no longer count the lone 0x0c / the open "
+                   "transaction — a re-arm could restart the baseband under an onset (rule 11c)")
     lv = body(md, r"static void dmr_drv_rx_leave\(void\)\{") or ""
     if "g_dmr_rxtrans = 0;" not in lv:
         bad.append("mode_dmr.inc.c dmr_drv_rx_leave(): the leave no longer closes the received transaction (rule 11b)")
@@ -428,6 +446,15 @@ def selftest():
         print("check_panel_thread selftest: the tree itself fails the rules: %s" % a4(srcs)); return 1
     m38 = [   # (name, file, find, replace)
         ("the transaction unbounded", "mode_dmr.inc.c", "    if(g_mode != MODE_DMR || (uint32_t)(k_ticks - g_dmr_rxtrans_ms) >= RX_TRANS_BUSY_MAX_MS) return 0;\n", "\n"),
+        ("11c the press counts a bare 0x0c", "mode_dmr.inc.c", "|| radio_carrier_confirmed() || radio_rx_trans_busy(); }",
+         "|| radio_carrier_recent() || radio_rx_trans_busy(); }"),
+        ("11c confirmation ignores the source", "mode_dmr.inc.c", "return radio_carrier_recent() && !(g_svc_csrc == 1u && g_svc_ccode == 0x0Cu); }",
+         "return radio_carrier_recent(); }"),
+        ("11c the onset state holds the press", "mode_dmr.inc.c", "    return g_dmr_rxtrans == 2u;", "    return g_dmr_rxtrans != 0u;"),
+        ("11c the NEW_EVENT stamp loses its code", "mode_dmr.inc.c", "g_svc_carrier_arm++; g_svc_csrc = 1; g_svc_ccode = ev; }",
+         "g_svc_carrier_arm++; g_svc_csrc = 1; }"),
+        ("11c the re-arm guard drops the 0x0c", "mode_dmr.inc.c", "static int radio_rx_busy(void){ return radio_rx_call_active() || radio_carrier_recent() ||",
+         "static int radio_rx_busy(void){ return radio_rx_call_active() || radio_carrier_confirmed() ||"),
         ("the leave keeps the transaction", "mode_dmr.inc.c", srcs["mode_dmr.inc.c"],
          code_mutant(srcs["mode_dmr.inc.c"], r"g_dmr_rxtrans = 0;", "", scope=r"static void dmr_drv_rx_leave\s*\(")),
         ("pa safe keeps the schedule", "misc_cmds.inc.c", "        g_ptt_sim_n = 0u; g_ptt_lockout = 1u; g_ptt_rel = 0u;", "        g_ptt_lockout = 1u; g_ptt_rel = 0u;"),

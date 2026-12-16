@@ -93,6 +93,7 @@ On the bench, two radios into attenuators, encrypted, sub-frames decrypted bit-e
 | 240 s overs, two bands, Burst 1 | 88.0–95.1 % (n = 5, both directions) against one-band controls of 87.9–91.3 % |
 | the whole of 400–480 MHz (2000 × 40 kHz), 20 s overs | 92.7 % (n = 1), 0 failed hops |
 | a receiver knocked off mid-call, no header | rejoined 4 of 4 at the first rendezvous, 3.7–5.75 s after the interruption |
+| a receiver whose clock is 38 s wrong, 64 channels, 18 s overs | heard none of the later rendezvous visits in 3 of 3 (0 bursts); the shared clock heard all of them, 66 bursts, in 2 of 2 |
 | close range (radios side by side) | about 70–86 % |
 
 ## How it is tested
@@ -102,4 +103,4 @@ On the bench, two radios into attenuators, encrypted, sub-frames decrypted bit-e
 | crypto-core | `test_burst_fh` — the shared clock, the schedule, the rendezvous, concealment; injected faults (a wrong label, a moved rendezvous, concealment that does not conceal) must fail |
 | host | `bfhtxclkhost` (the transmit clock), `bfhrvhost` (the rendezvous and the receiver's re-latch), `fhbandhost`, `hopbandshost` |
 | gates | `check_fh_timing` (the fast retune's lock wait is a deadline that fits the guard time); the keyed hop order and the receive re-latch are pinned by gates with their own fault injections |
-| bench | `vbert` with burst hopping (the streaming bit-error test, controls first and last), its interruption mode for the rejoin, `txtransport` (each burst's channel as seen by an independent receiver) — see [../../bench/recipes.md](../../bench/recipes.md) |
+| bench | `vbert` with burst hopping (the streaming bit-error test, controls first and last), its interruption mode for the rejoin, `txtransport` (each burst's channel as seen by an independent receiver), `fhrejoin` (a cold receiver follows a call; its control, a receiver whose clock is wrong by more than a dwell, must hear none of the call's later rendezvous visits, which only the shared clock can find: `hop burst`'s `rv-later=` counts the later-visit bursts a receiver delivered) — see [../../bench/recipes.md](../../bench/recipes.md) |

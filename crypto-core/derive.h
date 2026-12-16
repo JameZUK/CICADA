@@ -89,7 +89,9 @@ uint32_t aesfh_hop_index_net(const uint8_t seed[32], uint32_t net, uint64_t time
 /* 4 superframes (1.44 s). v3's blind lock needs TWO COMPLETE clean MI windows (2-of-2), and a parked receiver hears
  * its first delivery ~443 ms into the window (measured SCT late entry). Do not shorten to 2 superframes (720 ms): that
  * holds no complete window after the entry, and a receiver that lost a call mid-way rejoined 2 of 4 times, 16-37 s
- * late or never. 4 superframes lock in one visit for any entry up to 720 ms (test_burst_fh t_rejoin). */
+ * late or never. 4 superframes lock in one visit for any entry up to 720 ms (test_burst_fh t_rejoin). A receiver
+ * re-entering a call it followed and lost keeps that call's clock (#189: iv_expect, voice_session.h) and locks on ONE
+ * window, so any entry up to 1080 ms — the visit's last superframe — locks (test_burst_fh t_rejoin_expect). */
 #define AESFH_BFH_RV_LEN         4u    /* superframes: ~443 ms late entry + v3's 2-of-2 cold lock fit in one visit */
 #endif
 #define AESFH_BFH_RV_EVERY      16u    /* superframes (5.76 s): 25 % of airtime on the slow-FH channel, the rejoin cost */

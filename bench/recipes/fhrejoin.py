@@ -11,14 +11,28 @@ agreeing RTCs (channel = f(seed, RTC, plan)). So this sets an IDENTICAL `hop ran
 their RTCs (the channel would otherwise differ even with a shared seed: auto-armed plans can differ, N=6 vs
 N=8, and free-running clocks drift), then runs an FH voice call and asserts the RX delivered with NO
 hopclear and PLL nolock=0 (the cal-safe cold hop landed locked). control=1 skews the RX clock past the dwell:
-the negative control, which must NOT deliver.
+the negative control. On slow FH it must NOT deliver. On burst FH each burst's channel is keyed on the call's own IV
+and slot (bfh_khz), so a receiver that hears the call's start follows it whatever its clock says; the skewed clock
+bites at the first rendezvous visit off the home channel, which each radio puts on its OWN clock's slow-FH channel.
+A receiver whose clock is off therefore still follows a call it caught at the start (by design: measured 2026-12-11,
+585 of 585 decrypted at +38 s); what it cannot hear is the LATER rendezvous visits, each on the sender's own clock's
+channel. The firmware counts the later-visit bursts a receiver delivers (`hop burst` rv-later=, bfh_rv.h bfh_rv_later),
+and that is the burst-FH test both ways (burst_control_verdict, operator 2026-12-11): the skewed RX must hear no later
+visit, the shared-clock RX must hear them. The two clocks' channels still coincide by chance 1 visit in N, so the
+burst-FH control needs a plan of N >= ~60 (plan='plan clear;plan add 440000 25000 64'); a hearing that chance explains
+is VOID, not FAIL (chance_rejoin).
 
 Keys the PA (encrypted/FH: dummy load). Writes RAM hop plans and the RTCs (restored to UTC at teardown).
 
 A call MUCH longer than the 8 s dwell is used on purpose: it forces ≥2 MID-CALL hops, so "following"
 is unambiguous — if the RX did NOT follow, delivery would collapse after the first hop; if it did,
 delivered stays high AND the RX's own FH block shows hops>0 with PLL nolock=0. (The RX FH block is
-printed only when g_fh_hops>0, so an absent block == 0 hops == the RX never hopped.)
+printed only when g_fh_hops>0, so an absent block == 0 hops == the RX never hopped.) On a BURST-FH channel the
+radios retune every burst and those retunes are not dwell hops: the sender prints hops=0, and nolock counts every
+burst landing against the dwell-hop total. There the follow is judged on `hop burst`'s counters, read on both radios
+before and after the call: the sender's burst retunes moved, the RX delivered, made burst retunes of its own and
+none failed (follow_verdict; an unread counter falls back to the slow-FH rule, never to a pass), and it heard the
+later rendezvous visits (pass_rv_verdict: the clock is what put it there).
 
 Args: secs=18 (TX hold; > dwell so mid-call hops occur; max 60)  base=440000 (kHz)  step=25000 (Hz)  n=6  enc=1  rxpad=14
       control=1 (the skewed-clock negative control)
@@ -51,12 +65,16 @@ Args: secs=18 (TX hold; > dwell so mid-call hops occur; max 60)  base=440000 (kH
            the measured un-key -> reply gap is logged (Between overs holds an over's band FHB_HANG_MS = 2.2 s, so a
            gap past that exercises the search instead). Logs the sender's delivered= and acquire=.
       plan='<cmd>;<cmd>…' set the plan with these console commands on BOTH radios INSTEAD of `hop range`,
-           e.g. a two-band plan: plan='plan clear;plan add 440000 25000 1;plan add 145500 25000 1'. The cross-band
+           e.g. a two-band plan: plan='plan clear;plan add 440000 25000 1;plan add 145500 25000 1' (a `plan` edit is
+           followed by `plan local` on each radio: the paired master holds it as a draft otherwise, #111). The cross-band
            counters each radio prints ("FH cross-band:" / "FH band:") are logged.
 """
 import os, re, sys, threading, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import benchctl as B
+try:
+    import benchctl as B
+except ImportError:                  # `--selftest` on the host: no benchctl there, and the verdict + parser do not need it
+    B = None
 
 RX_REQUIRED = True
 KEEP_TIMESYNC = True   # aligns the clocks over the air (align_time_ota): corrections must apply
@@ -84,6 +102,134 @@ def txoff_keyed(seq0, seq1, ids):
         elif b != a:
             out.append("%s seq %d->%d" % (sid, a, b))
     return out
+
+
+# burst FH: `hop burst`'s since-boot counters. A burst-FH call retunes every burst through bfh_retune, which counts
+# tx-hops (keyed) / rx-hops (received) / fail (a retune that did not land) and never touches the slow-FH dwell count
+# the FH-v3 epilogue prints as hops= — so on a burst-FH channel the sender reads "hops=0" while it hopped every burst,
+# and the epilogue's "nolock=N of M" sets every burst landing's PLL miss against M DWELL hops. Read them before and
+# after the call and judge the follow on the deltas (R-M1).
+BFH_CTR = re.compile(r"since boot: tx-hops=(\d+) rx-hops=(\d+)\b.*?\bfail=(\d+)")
+BFH_RVL = re.compile(r"since boot: tx-hops=[^\n]*?\brv-later=(\d+)")   # #173: later rendezvous bursts delivered
+
+
+def bfh_ctr(text):
+    """`hop burst` text -> {"tx": n, "rx": n, "fail": n, "rvl": n or None} (since boot), or None when the line is absent
+    or garbled. rvl is None on a build before #173 (no rv-later= on the line)."""
+    m = BFH_CTR.search(text or "")
+    if not m:
+        return None
+    r = BFH_RVL.search(text)
+    return {"tx": int(m.group(1)), "rx": int(m.group(2)), "fail": int(m.group(3)), "rvl": int(r.group(1)) if r else None}
+
+
+def bfh_delta(a, b, key):
+    """One counter's change between two bfh_ctr reads; None when either read failed or lacks it (never a guessed 0)."""
+    if not (a and b) or a.get(key) is None or b.get(key) is None:
+        return None
+    return b[key] - a[key]
+
+
+def follow_verdict(rxd, rx_hops, rx_nolock, tx_bfh, rx_bfh, rx_fail):
+    """Did the RX follow the hopping TX? -> (followed, mode, why).
+    Burst FH (the sender's burst retunes moved): the RX delivered, made burst retunes of its own, and none failed —
+    nolock is not used, it mixes every burst landing into a dwell-hop ratio. Slow FH (no burst retune on the sender,
+    or its counters unread): the RX delivered, hopped at least one dwell, and every dwell hop locked. An unread
+    counter never upgrades a verdict: it falls back to the slow-FH rule, which a burst-FH call cannot pass."""
+    if tx_bfh and rx_bfh is not None and rx_fail is not None:
+        ok = rxd > 0 and rx_bfh > 0 and rx_fail == 0
+        return ok, "burst", ("RX burst retunes=%d fail=%d" % (rx_bfh, rx_fail))
+    ok = rxd > 0 and rx_hops > 0 and rx_nolock == 0
+    return ok, "slow", ("RX dwell hops=%d nolock=%s" % (rx_hops, rx_nolock))
+
+
+# The RX's per-segment lines, `[call ended: PM=82 re-hunt rx-delivered=N rx-reinjected=M decrypt=a/b synced=s]`:
+# rx-delivered counts the call so far, decrypt= is that segment's own (AMBE frames matched / seen).
+SEG = re.compile(r"call ended: PM=82 re-hunt\s+rx-delivered=(\d+)[^\]\n]*?decrypt=(\d+)/(\d+)\s+synced=(\d)")
+
+
+def segments_note(segs):
+    """One line naming the RX's call segments: whether it stayed with the call (by design it may), or lost and refound it."""
+    if not segs:
+        return "none read"
+    return "%d segment(s), first %d delivered / %d decrypted, %d decrypted after it" % (
+        len(segs), segs[0][0], segs[0][1], sum(x[1] for x in segs[1:]))
+
+
+def call_segments(text):
+    """The RX's `call ended:` lines -> [(delivered so far, matched, seen, synced)] in order; [] when there are none."""
+    return [tuple(int(x) for x in m) for m in SEG.findall(text or "")]
+
+
+# A burst-FH over revisits the slow-FH channel for RV_LEN_SF superframes of every RV_EVERY_SF: MIRRORS of
+# AESFH_BFH_RV_LEN / AESFH_BFH_RV_EVERY (crypto-core/derive.h, THE source; _selftest reads the header and fails on
+# drift). A superframe is 6 bursts of 60 ms.
+RV_EVERY_SF  = 16
+RV_LEN_SF    = 4
+SF_BURSTS    = 6
+SF_MS        = 360
+RV_PERIOD_MS = RV_EVERY_SF * SF_MS
+RV_HEARD     = RV_LEN_SF * SF_BURSTS // 2   # rv-later bursts that mean a whole visit was heard (a visit = 24 bursts;
+                                            # a mis-numbered burst at a visit's edge is 1-2, never half a visit)
+CHANCE_MAX   = 0.05     # a hearing this likely by chance is not evidence: the control is VOID, not FAIL
+
+
+def later_visits(keyed_ms):
+    """Rendezvous visits after the over's first, in an over keyed for keyed_ms (one starts every RV_PERIOD_MS)."""
+    return max(0, (int(keyed_ms) - 1) // RV_PERIOD_MS)
+
+
+def chance_rejoin(n, visits):
+    """P(a receiver on the WRONG clock still parks on the sender's rendezvous channel at >= 1 of `visits` visits). The
+    sender's visit airs on its own clock's slow-FH channel and the lost receiver parks on its own clock's: two draws of 1
+    in n per visit (an HMAC mod n of two different dwell counters). 2026-12-11 10:08Z: N=4, 3 later visits -> 58 %, and
+    the skewed RX decrypted at one of them; the 8b03890e verdict read that as a FAIL."""
+    if not n or n <= 0:
+        return 1.0
+    return 1.0 - (1.0 - 1.0 / n) ** visits
+
+
+def min_channels(visits):
+    """The smallest plan size at which chance_rejoin over `visits` stays under CHANCE_MAX."""
+    n = 2
+    while chance_rejoin(n, visits) >= CHANCE_MAX:
+        n += 1
+    return n
+
+
+def burst_control_verdict(rvl, n=None, visits=None):
+    """The skewed-clock control on a BURST-FH call -> (ok, why); ok None = VOID. rvl = the RX's rv-later delta over the
+    call (later rendezvous bursts it delivered), n = its plan size, visits = later_visits of the over. A burst's channel
+    is keyed on the call itself, so a receiver whose clock is off may follow the whole call (by design); the shared clock
+    decides only the rendezvous, which each radio puts on its OWN clock's slow-FH channel. PASS = it heard no later
+    visit (rvl < RV_HEARD). FAIL = it heard one, with too many channels for chance to explain it. VOID = the counter
+    unread (a build before #173), no later visit in the over, or a hearing chance explains (few channels)."""
+    if rvl is None:
+        return None, "rv-later not read on the RX (a build before #173, or the counter unread)"
+    if not visits:
+        return None, "the over held no later rendezvous visit (keyed under one period, %d ms)" % RV_PERIOD_MS
+    if rvl < RV_HEARD:
+        return True, "it heard no later rendezvous visit (rv-later=%d over %d later visit(s))" % (rvl, visits)
+    if n is None:
+        return None, "it heard a later visit (rv-later=%d) but the plan size was not read: chance not ruled out" % rvl
+    p = chance_rejoin(n, visits)
+    if p >= CHANCE_MAX:
+        return None, ("it heard a later visit (rv-later=%d), but with N=%d channels a wrong clock lands on the sender's "
+                      "rendezvous by chance at >= 1 of %d later visit(s) %.0f %% of the time (use N >= %d)"
+                      % (rvl, n, visits, 100 * p, min_channels(visits)))
+    return False, ("it heard later rendezvous visits with its clock off (rv-later=%d over %d visit(s); chance with N=%d: "
+                   "%.1f %%)" % (rvl, visits, n, 100 * p))
+
+
+def pass_rv_verdict(rvl, visits):
+    """The pass arm's rendezvous evidence -> (ok, why). The shared-clock RX must hear a later visit: the mechanism the
+    clock exists for (R-P6). rvl None (a build before #173) or an over with no later visit -> not judged (ok)."""
+    if rvl is None:
+        return True, "rv-later not reported (a build before #173): rendezvous not judged"
+    if not visits:
+        return True, "no later visit in the over: rendezvous not judged"
+    ok = rvl >= RV_HEARD
+    return ok, "rv-later=%d over %d later visit(s)%s" % (rvl, visits, "" if ok else " — it heard NO later visit")
 
 
 def run(ctx, args):
@@ -145,12 +291,17 @@ def _run(ctx, args):
     # ── identical hop plan on BOTH (the auto-armed plans differ; a shared sequence needs a shared set)
     cmds = [c.strip() for c in plan.split(";") if c.strip()] if plan else ["hop range %s %s %s" % (base, step, n)]
     ctx.log("── set an IDENTICAL hop plan on both: %s ──" % " ; ".join(cmds))
+    hop_n = {}
+    import _common as C
     for sid in ids:
         for c in cmds:
             r = B.mon(sid, c, read_secs=8) or ""
             ctx.log("  %s %s -> %s" % (sid, c, " ".join(r.split())[:90] or "(no reply)"))
+        if not C.plan_local(ctx, sid, cmds):    # #111: a paired master holds a `plan` edit as a draft
+            return 1
         h = B.mon(sid, "hop", read_secs=6) or ""
         m = HOPLINE.search(h)
+        hop_n[sid] = int(m.group(2)) if m else None   # the burst control's chance of a coincident rendezvous
         ctx.log("  %s hop: %s N=%s" % (sid, m.group(1) if m else "?", m.group(2) if m else "?"))
     import _common as C
     if not C.link_check(ctx, B.TX_ID):           # run()'s txapc=link cap was looked up before the plan above was set
@@ -187,6 +338,9 @@ def _run(ctx, args):
         ctx.log("  %s rtc=%s s" % (sid, rr[sid]))
     skew = abs(rr[B.TX_ID] - rr[B.RX_ID]) if -1 not in rr.values() else 999
     ctx.log("  RTC skew = %d s (need < 8 s dwell; %s)" % (skew, "OK" if skew < 8 else "TOO HIGH"))
+
+    # the burst-FH counters before the call (read here, never while `dmr2 rx` holds the RX's port)
+    bfh0 = {sid: bfh_ctr(B.mon(sid, "hop burst", read_secs=6) or "") for sid in (B.TX_ID, B.RX_ID)}
 
     # ── the call — NO hopclear. The RX must follow the hopping TX from cold. ──
     rxwin = min(B.RX_LISTEN_MAX_S, secs + rxpad)
@@ -324,13 +478,20 @@ def _run(ctx, args):
                 # a channel the TX never used. "delivered" cannot say whether those frames DECODED or were the SCT
                 # clocking a dead channel in state 2; matched/muted can
                 ctx.log("  %s %s" % (nm, " ".join(l.split())[:220]))
+    bfh1 = {sid: bfh_ctr(B.mon(sid, "hop burst", read_secs=6) or "") for sid in (B.TX_ID, B.RX_ID)}
+    tx_bfh = bfh_delta(bfh0[B.TX_ID], bfh1[B.TX_ID], "tx")
+    rx_bfh = bfh_delta(bfh0[B.RX_ID], bfh1[B.RX_ID], "rx"); rx_fail = bfh_delta(bfh0[B.RX_ID], bfh1[B.RX_ID], "fail")
+    rx_rvl = bfh_delta(bfh0[B.RX_ID], bfh1[B.RX_ID], "rvl")   # later rendezvous bursts the RX heard (#173)
     ctx.log("  RX delivered=%d  TX hops=%d  RX hops=%d  RX PLL nolock=%s  lockstep=%s"
             % (rxd, tx_hops, rx_hops, rx_nolock, lockstep))
+    ctx.log("  burst FH (this call): TX burst retunes=%s  RX burst retunes=%s  RX failed retunes=%s  RX rv-later=%s%s"
+            % (tx_bfh, rx_bfh, rx_fail, rx_rvl,
+               "  (a counter unread: judged as slow FH)" if None in (tx_bfh, rx_bfh, rx_fail) else ""))
 
-    # PASS requires the RX to have (a) received (delivered>0), (b) actually HOPPED mid-call (rx_hops>0
-    # — else it never followed, it just camped on one channel), (c) with every hop LOCKED (nolock==0),
-    # and (d) clocks within a dwell. On a call > dwell the RX MUST hop to keep delivering.
-    followed = (rxd > 0) and (rx_hops > 0) and (rx_nolock == 0)
+    # PASS requires the RX to have (a) received (delivered>0), (b) actually HOPPED mid-call (else it never followed,
+    # it just camped on one channel), (c) with every hop landed, and (d) clocks within a dwell. On a burst-FH call
+    # (b)/(c) are its burst retunes; on slow FH its dwell hops, every one LOCKED (follow_verdict).
+    followed, fmode, fwhy = follow_verdict(rxd, rx_hops, rx_nolock, tx_bfh, rx_bfh, rx_fail)
     ctx.log("")
 
     if txoff:
@@ -392,6 +553,20 @@ def _run(ctx, args):
             ctx.record(kind="fhrejoin_control", relayed=rel, sub_frames=(rxd if dv else None), rx_answered=None,
                        void=True)
             return 1
+        if fmode == "burst":
+            # burst FH: the call is keyed on itself, the rendezvous on the clock (burst_control_verdict); the RX's
+            # segments stay in the log above as context, they are not the test
+            ctl_ok, why = burst_control_verdict(rx_rvl, hop_n.get(B.RX_ID), later_visits(txm.group(3)))
+            ctx.log("  RX segments (context, not the test): %s" % segments_note(call_segments(rx)))
+            if ctl_ok is None:
+                ctx.log("  ⇒ CONTROL VOID — burst FH: %s." % why)
+                ctx.record(kind="fhrejoin_control", relayed=rel, sub_frames=rxd, rx_answered=None, void=True)
+                return 1
+            ctx.log("  ⇒ CONTROL %s — RTC skew=%ds (> dwell), burst FH: %s (delivered=%d of %d relayed)."
+                    % ("PASS (the skewed clock missed every later rendezvous)" if ctl_ok
+                       else "FAIL", skew, why, rxd, rel))
+            ctx.record(kind="fhrejoin_control", relayed=rel, sub_frames=rxd, rx_answered=(rxd > 0))
+            return 0 if ctl_ok else 1
         ctl_ok = (rxd < max(50, rel // 4))
         ctx.log("  ⇒ CONTROL %s — RTC skew=%ds (> dwell), same seed+plan: RX %s follow "
                 "(delivered=%d [want < max(50, relayed/4)], RX hops=%d, lockstep=%s [RSSI-based, ignore])."
@@ -402,11 +577,102 @@ def _run(ctx, args):
                    sub_frames=rxd, rx_answered=(rxd > 0))
         return 0 if ctl_ok else 1
 
-    ok = followed and (skew < 8)
-    if rxd > 0 and rx_hops == 0:
+    rv_ok, rv_why = (True, "") if fmode != "burst" else pass_rv_verdict(rx_rvl, later_visits(txm.group(3)) if txm else 0)
+    if rv_why:
+        fwhy = "%s, %s" % (fwhy, rv_why)
+    ok = followed and (skew < 8) and rv_ok
+    if rxd > 0 and fmode == "slow" and rx_hops == 0:
         ctx.log("  ⚠ delivered=%d but RX hops=0 on a call > dwell — it camped, did not follow (or FH block absent)." % rxd)
-    ctx.log("  ⇒ %s — FH-armed RX, NO hopclear: delivered=%d, RX hops=%d, PLL nolock=%s, lockstep=%s, skew=%ds."
-            % ("PASS — FOLLOWED the hopping TX" if ok else "CHECK", rxd, rx_hops, rx_nolock, lockstep, skew))
+    ctx.log("  ⇒ %s — FH-armed RX, NO hopclear (%s FH): delivered=%d, %s, lockstep=%s, skew=%ds."
+            % ("PASS — FOLLOWED the hopping TX" if ok else "CHECK", fmode, rxd, fwhy, lockstep, skew))
     ctx.record(kind="fhrejoin", relayed=(txm and int(txm.group(2))) or 0,
                sub_frames=rxd, rx_answered=(rxd > 0))
     return 0 if ok else 1
+
+
+def _selftest():
+    """The follow verdict and the burst-FH counter parser on real lines, each planted fault refused."""
+    ok = True
+    def check(name, got, want):
+        nonlocal ok
+        ok &= (got == want); print("  %-60s -> %s  %s" % (name, got, "ok" if got == want else "WRONG"))
+    hb = ("burst FH: ON  every 1 burst(s)  conceal on  (the channel's; channel: every 1)  [active on encrypted calls]\n"
+          "  since boot: tx-hops=751 rx-hops=752 fw-hops=0 skipped=0 parks=2 tx-late=0 tx-offcad=0 tx-wheel=0 fail=3 xband=0"
+          " concealed=0 rehunts=1 relatch=249 slotlost-rehunts=0\n")
+    check("hop burst counters parse (tx, rx, fail; not fw-hops)", bfh_ctr(hb), {"tx": 751, "rx": 752, "fail": 3, "rvl": None})
+    check("no counter line -> None", bfh_ctr("burst FH: off  every 1 burst(s)\n"), None)
+    check("truncated line -> None", bfh_ctr("  since boot: tx-hops=751 rx-hops="), None)
+    a, b = {"tx": 10, "rx": 5, "fail": 1}, {"tx": 310, "rx": 300, "fail": 1}
+    check("delta tx", bfh_delta(a, b, "tx"), 300)
+    check("delta with an unread side -> None", bfh_delta(None, b, "tx"), None)
+    # the follow verdict: (rxd, rx_hops, rx_nolock, tx_bfh, rx_bfh, rx_fail) -> followed
+    for name, v, want in (
+            # 2026-12-11 05:27Z on d2b9128d: burst FH, 306 delivered, 4 dwell hops 3 'nolock' — the case the old rule failed
+            ("burst FH followed (the 12-11 run)",          (306, 4, 3, 300, 290, 0), True),
+            ("burst FH, a failed RX retune",               (306, 4, 0, 300, 290, 2), False),
+            ("burst FH, RX made no burst retune (camped)", (306, 4, 0, 300, 0, 0),   False),
+            ("burst FH, nothing delivered",                (0, 4, 0, 300, 290, 0),   False),
+            ("burst counters unread -> slow rule (no upgrade)", (306, 4, 3, None, None, None), False),
+            ("RX counters unread on a burst call -> slow rule", (306, 4, 3, 300, None, None), False),
+            # 2026-10-18 slow-FH runs (a0b4561b): 503 / hops 7 / nolock 0 PASS; 504 / hops 7 / nolock 1 CHECK
+            ("slow FH followed (10-18)",                   (503, 7, 0, 0, 0, 0),     True),
+            ("slow FH, one dwell hop unlocked (10-18)",    (504, 7, 1, 0, 0, 0),     False),
+            ("slow FH, camped (no dwell hop)",             (503, 0, 0, 0, 0, 0),     False),
+            ("slow FH, nolock unread (-1)",                (503, 7, -1, 0, 0, 0),    False)):
+        check(name, follow_verdict(*v)[0], want)
+    # the burst-FH skew control, on the 2026-12-11 07:32Z control's own RX lines (d2b9128d)
+    real = ("RX [call ended: PM=82 re-hunt rx-delivered=100 rx-reinjected=99 decrypt=300/300 synced=1]\n"
+            "RX .. [call ended: PM=82 re-hunt rx-delivered=127 rx-reinjected=120 decrypt=0/81 synced=0]\n"
+            "RX [call ended: PM=82 re-hunt rx-delivered=135 rx-reinjected=122 decrypt=0/24 synced=0]\n"
+            "RX .. [call ended: PM=82 re-hunt rx-delivered=160 rx-reinjected=141 decrypt=0/75 synced=0]\n"
+            "RX [call ended: PM=82 re-hunt rx-delivered=169 rx-reinjected=144 decrypt=0/27 synced=0]\n")
+    segs = call_segments(real)
+    check("segment lines parse (5, first 100 / 300 of 300)", (len(segs), segs[0]), (5, (100, 300, 300, 1)))
+    check("segments note (context line)", segments_note(segs), "5 segment(s), first 100 delivered / 300 decrypted, 0 decrypted after it")
+    check("segments note, none", segments_note([]), "none read")
+    # the burst-FH skew control judged by the RX's later-rendezvous bursts (rv-later delta, #173, operator 2026-12-11)
+    check("later visits of an 18014 ms over (5.76, 11.52, 17.28 s)", later_visits(18014), 3)
+    check("later visits: exactly one period is still only the first visit", later_visits(RV_PERIOD_MS), 0)
+    check("later visits: one period + 1 ms", later_visits(RV_PERIOD_MS + 1), 1)
+    check("RV_HEARD = half a visit", RV_HEARD, 12)
+    check("control: heard no later visit -> PASS", burst_control_verdict(0, 64, 3)[0], True)
+    check("control: a burst or two at a visit's edge -> still PASS", burst_control_verdict(RV_HEARD - 1, 64, 3)[0], True)
+    check("control: heard later visits on N=64 -> FAIL", burst_control_verdict(48, 64, 3)[0], False)
+    check("control: heard later visits on N=4 -> VOID (58 % chance)", burst_control_verdict(48, 4, 3)[0], None)
+    check("control: heard one, plan size unread -> VOID, never FAIL", burst_control_verdict(48, None, 3)[0], None)
+    check("control: rv-later unread (a build before #173) -> VOID", burst_control_verdict(None, 64, 3)[0], None)
+    check("control: no later visit in the over -> VOID", burst_control_verdict(0, 64, 0)[0], None)
+    check("pass arm: heard the later visits", pass_rv_verdict(60, 3)[0], True)
+    check("pass arm: heard NO later visit -> not a follow", pass_rv_verdict(0, 3)[0], False)
+    check("pass arm: rv-later unread (old build) -> not judged", pass_rv_verdict(None, 3)[0], True)
+    check("pass arm: no later visit in the over -> not judged", pass_rv_verdict(0, 0)[0], True)
+    check("chance N=4 over 3 visits", round(chance_rejoin(4, 3), 3), 0.578)
+    check("smallest plan for 3 visits under 5 %", min_channels(3), 59)
+    hb2 = ("  since boot: tx-hops=751 rx-hops=752 fw-hops=0 skipped=0 parks=1 tx-late=0 tx-offcad=0 tx-wheel=0 fail=3 xband=0 "
+           "concealed=0 rehunts=2 relatch=9 slotlost-rehunts=0 callend-rearms=1 rearm-echoes=0 rx-lat-max-us=812 rv-later=61\n"
+           "  free-wheel: gaps bridged, bursts lost: 1:0\n")
+    check("rv-later parses off the counter line", bfh_ctr(hb2), {"tx": 751, "rx": 752, "fail": 3, "rvl": 61})
+    check("a line without rv-later (before #173) -> rvl None, the rest read", bfh_ctr(hb2.replace(" rv-later=61", "")),
+          {"tx": 751, "rx": 752, "fail": 3, "rvl": None})
+    check("rv-later only off the counter line (another line's never read)",
+          bfh_ctr("  since boot: tx-hops=751 rx-hops=752 fail=3\n  note: rv-later=5\n"),
+          {"tx": 751, "rx": 752, "fail": 3, "rvl": None})
+    check("rv-later delta", bfh_delta(bfh_ctr(hb2.replace("=61", "=1")), bfh_ctr(hb2), "rvl"), 60)
+    check("rv-later delta with one side before #173 -> None, never 0",
+          bfh_delta(bfh_ctr(hb2.replace(" rv-later=61", "")), bfh_ctr(hb2), "rvl"), None)
+    # the mirror: RV_EVERY_SF against the header it copies (in the tree; the lab copy has no crypto-core)
+    tree = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..")
+    if os.path.isdir(os.path.join(tree, "crypto-core")):
+        dh = open(os.path.join(tree, "crypto-core", "derive.h")).read()
+        for name, mine in (("AESFH_BFH_RV_EVERY", RV_EVERY_SF), ("AESFH_BFH_RV_LEN", RV_LEN_SF)):
+            mh = re.search(r"#define\s+%s\s+(\d+)u?\b" % name, dh)
+            check("%s mirrored from crypto-core/derive.h" % name, int(mh.group(1)) if mh else None, mine)
+    else:
+        print("  (no crypto-core beside this copy: the RV_EVERY_SF mirror is checked by `make`, not here)")
+    print("fhrejoin selftest: %s" % ("PASS" if ok else "FAILED"))
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    if "--selftest" in sys.argv:
+        sys.exit(_selftest())

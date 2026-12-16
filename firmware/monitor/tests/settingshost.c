@@ -61,6 +61,14 @@ static void t_ids_covered(void)
             CK(set_bounds((uint8_t)id) == 0, "SET_VOLUME must have NO tree control (the knob owns it)");
             continue;
         }
+        /* SET_BFH_CLPARK (Hopping > Carrier Park) was retired 2026-12-14 (#70): its id stays so the prefs layout keeps
+         * every id after it, but nothing may set it — no row, no bounds (settingsstorehost t_clpark_retired: menu_set
+         * refuses it, a stored value is skipped). The Makefile's SETTINGS_RETIRED_MUT puts the row back in a copy of
+         * menu.inc.c, and that build must FAIL here. */
+        if (id == SET_BFH_CLPARK) {
+            CK(set_bounds((uint8_t)id) == 0, "★ #70 the retired Carrier Park id has NO control (no row, no bounds)");
+            continue;
+        }
         /* SET_CLEAR_RX reuses the slot of a retired pairing-code setting (a row, an apply, persisted); the pairing code has
          * no path but the wizard's ACT_PAIR_JOIN — a 6-digit value through this id is out of range. */
         if (id == SET_CLEAR_RX) {

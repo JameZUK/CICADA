@@ -276,7 +276,7 @@ def main():
            or "dmr_tx_unkey_wait(&g_sct_rdy43, rdy0, DWT_CYCCNT, DMR_UNKEY_TERM_WAIT_MS)" not in fn.group(1) \
            or not re.search(r"while\(\*\(const volatile uint32_t \*\)ctr == base && \(DWT_CYCCNT - t0\) / CYCLES_PER_MS < bound_ms\)\{", lp.group(1)) \
            or not re.search(r"#define DMR_UNKEY_TERM_WAIT_MS 410u\b", d) or not re.search(r"tx_relay_service\(", lp.group(1)) \
-           or not re.search(r"\bfh_hop_tick\(g_dmr_rly\);", lp.group(1)):
+           or not re.search(r"\bfh_hop_tick\(0\);", lp.group(1)):
             print("check_burst_route FAILED: the voice un-key no longer waits for the SCT to take its terminator while relaying "
                   "(snapshot g_sct_rdy43 BEFORE the send; dmr_tx_drain_to_terminator for g_dmr_tx_armed == 1, bounded by "
                   "stock's 10 + 100 x 4 = DMR_UNKEY_TERM_WAIT_MS 410u) — #358: the queued frames and the terminator are cut "
@@ -573,7 +573,7 @@ def selftest():
          "if(g_dmr_tx_armed == 1u && g_tx_active) g_unk_hang_relays = (uint32_t)dmr_tx_drain_to_terminator(rdy0);",
          "if(g_dmr_tx_armed == 1u && g_tx_active) g_unk_hang_relays = (uint32_t)dmr_tx_pump(4);"),
         ("the terminator wait stops following the hop schedule", "mode_dmr.inc.c",
-         "        if(tx_relay_service(fr, g)) got++;\n        fh_hop_tick(g_dmr_rly);", "        if(tx_relay_service(fr, g)) got++;\n        (void)0;"),
+         "        if(tx_relay_service(fr, g)) got++;\n        fh_hop_tick(0);", "        if(tx_relay_service(fr, g)) got++;\n        (void)0;"),
         ("the wait runs with the PA already dropped", "mode_dmr.inc.c",
          "if(g_dmr_tx_armed == 1u && g_tx_active) g_unk_hang_relays", "if(g_dmr_tx_armed == 1u) g_unk_hang_relays"),
         ("the data over keeps the voice relay FIFO", "mode_dmr.inc.c",
@@ -632,8 +632,8 @@ def selftest():
         ("the bound grows past stock's 10 + 100 x 4", "mode_dmr.inc.c",
          "#define DMR_UNKEY_TERM_WAIT_MS 410u", "#define DMR_UNKEY_TERM_WAIT_MS 4100u"),
         ("the wait stops relaying (the queued frames are dropped again)", "mode_dmr.inc.c",
-         "        if(tx_relay_service(fr, g)) got++;\n        fh_hop_tick(g_dmr_rly);",
-         "        (void)fr; (void)g;\n        fh_hop_tick(g_dmr_rly);"),
+         "        if(tx_relay_service(fr, g)) got++;\n        fh_hop_tick(0);",
+         "        (void)fr; (void)g;\n        fh_hop_tick(0);"),
         ("the data arm marks itself as voice", "mode_dmr.inc.c",
          "    g_dmr_tx_armed = 2u;", "    g_dmr_tx_armed = 1u;"),
         # RULE 7: 0x43 into both consumers again.

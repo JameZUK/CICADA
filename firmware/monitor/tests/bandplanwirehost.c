@@ -33,14 +33,14 @@ static uint32_t hop_net(void){ return g_host_net; }
 static uint8_t  g_bpw_pair_adopt;
 static uint32_t g_bpw_othernet;
 static uint32_t bpw_le32(const uint8_t *p){ return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24); }
-static uint32_t blob_of(uint8_t *out, uint32_t max)          /* bp_blob's bytes: the net, then bp_serialise */
+static uint32_t blob_of(uint8_t *out, uint32_t max)          /* bp_blob's bytes: the net, then bp_serialise_of */
 {
     if (max < 4u) return 0u;
     const uint32_t net = hop_net(); out[0] = (uint8_t)net; out[1] = (uint8_t)(net >> 8); out[2] = (uint8_t)(net >> 16); out[3] = (uint8_t)(net >> 24);
-    return 4u + bp_serialise(out + 4u, max - 4u);
+    return 4u + bp_serialise_of(&g_bp, out + 4u, max - 4u);
 }
 
-static int bpw_deserialise(const uint8_t *b, unsigned n)
+static int bpw_deserialise(const uint8_t *b, unsigned n, bandplan_t *out)
 {
 #ifndef BPW_FAULT_NET_UNCHECKED
     if (n < 4u || (!g_bpw_pair_adopt && bpw_le32(b) != hop_net())) { g_bpw_othernet++; return 0; }
@@ -70,7 +70,16 @@ static int bpw_deserialise(const uint8_t *b, unsigned n)
         cand.r[i].on       = 1u;
         if (bp_range_check(&cand.r[i]) != BP_OK) return 0;
     }
-    g_bp = cand; return 1;
+    *out = cand;
+    return 1;
+}
+/* What the receive path does with a plan that deserialised (bpw_rx_ctl, the channel in use's case): it becomes the hop set;
+ * a refused one leaves the hop set as it was (#179: the parse never writes g_bp). */
+static int bpw_take(const uint8_t *b, unsigned n)
+{
+    bandplan_t c;
+    if (!bpw_deserialise(b, n, &c)) return 0;
+    g_bp = c; return 1;
 }
 
 /* ── 1. the whole point: a plan survives serialise -> chunk -> reassemble -> deserialise ───────── */
@@ -87,7 +96,7 @@ static void t_round_trip(void)
     uint8_t blob[BPW_BLOB_MAX]; uint32_t bn = blob_of(blob, sizeof blob);
     CK(bn == 34, "the net + three ranges = 34 B, got %u", bn);
 
-    /* Chunk it exactly as bpw_push does, then reassemble exactly as bpw_rx_ctl does. */
+    /* Chunk it exactly as bpw_push_of does, then reassemble exactly as bpw_rx_ctl does. */
     uint8_t rx[BPW_BLOB_MAX]; uint32_t have = 0, off = 0;
     while (off < bn) {
         uint32_t n = bn - off; if (n > BPW_CHUNK_MAX) n = BPW_CHUNK_MAX;
@@ -97,7 +106,7 @@ static void t_round_trip(void)
     CK(have == bn, "reassembled %u of %u", have, bn);
 
     memset(&g_bp, 0, sizeof g_bp);
-    CK(bpw_deserialise(rx, have), "★ the reassembled blob must deserialise");
+    CK(bpw_take(rx, have), "★ the reassembled blob must deserialise");
     CK(bp_total() == n_before, "★ channel count survives: %u vs %u", bp_total(), n_before);
     CK(bp_freq_hz(0) == f0 && bp_freq_hz(100) == fmid && bp_freq_hz(bp_total()-1u) == flast,
        "★ the FREQUENCIES survive, not just the count");
@@ -117,25 +126,25 @@ static void t_refusals(void)
 
     uint8_t b[BPW_BLOB_MAX];
     memcpy(b, good, gn);
-    CK(!bpw_deserialise(b, gn - 1u), "★ a length that is not the net + a multiple of 10 is refused");
-    CK(!bpw_deserialise(b, 3u), "★ a blob shorter than the net is refused");
-    CK(!bpw_deserialise(b, BPW_BLOB_MAX + 10u), "★ a blob longer than the plan can hold is refused");
+    CK(!bpw_take(b, gn - 1u), "★ a length that is not the net + a multiple of 10 is refused");
+    CK(!bpw_take(b, 3u), "★ a blob shorter than the net is refused");
+    CK(!bpw_take(b, BPW_BLOB_MAX + 10u), "★ a blob longer than the plan can hold is refused");
 
     /* The one that matters: an authentic blob from a build whose band windows differed. It must be refused whole — a
      * hopset that is half a peer's is the exact divergence this feature prevents. */
     memcpy(b, good, gn);
     b[4] = 0x60; b[5] = 0xEA; b[6] = 0x00; b[7] = 0x00;      /* base -> 60000 kHz, out of band (after the 4-byte net) */
     g_bp = save;
-    CK(!bpw_deserialise(b, gn), "★ an out-of-band range is refused");
+    CK(!bpw_take(b, gn), "★ an out-of-band range is refused");
     CK(bp_total() == 40 && bp_freq_hz(0) == 145000000u,
        "★ and the REFUSAL left the live plan untouched (N=%u f0=%u)", bp_total(), bp_freq_hz(0));
     /* another channel's plan: refused whole and counted — unless it is a pairing handover (the joiner is enrolled) */
     memcpy(b, good, gn); g_host_net += 16u;                  /* we are on another channel (25 kHz up) */
     const uint32_t on0 = g_bpw_othernet; g_bp = save; g_bp.r[0].count = 7u;
-    CK(!bpw_deserialise(b, gn) && g_bpw_othernet == on0 + 1u && g_bp.r[0].count == 7u,
+    CK(!bpw_take(b, gn) && g_bpw_othernet == on0 + 1u && g_bp.r[0].count == 7u,
        "★ a plan for another channel net is refused whole, and counted (other-net +%u)", g_bpw_othernet - on0);
     g_bpw_pair_adopt = 1u;
-    CK(bpw_deserialise(b, gn) && g_bp.r[0].count == 40u, "★ ...but a PAIRING handover is taken whatever the joiner's channel");
+    CK(bpw_take(b, gn) && g_bp.r[0].count == 40u, "★ ...but a PAIRING handover is taken whatever the joiner's channel");
     g_bpw_pair_adopt = 0u; g_host_net -= 16u;
 }
 
@@ -187,14 +196,14 @@ static void t_flags(void)
     /* the format every older build sends and expects: the net, then 10 B a range — no flags byte */
     CK(nl == 24u && (nl - 4u) % 10u == 0u, "★ a Live plan's blob is the OLD format (24 B), got %u", nl);
     memset(&g_bp, 0, sizeof g_bp);
-    CK(bpw_deserialise(live, nl) && g_bp.flags == 0u && g_bp.n == 2u, "★ a Live (old-format) blob is adopted as Live");
+    CK(bpw_take(live, nl) && g_bp.flags == 0u && g_bp.n == 2u, "★ a Live (old-format) blob is adopted as Live");
 
     g_bp.flags = BP_F_OVERS;
     uint8_t over[BPW_BLOB_MAX]; uint32_t no = blob_of(over, sizeof over);
     CK(no == nl + 1u && over[4] == BP_F_OVERS, "★ a Per-Over blob is the net, 0x01, then the ranges (%u B)", no);
     CK((no - 4u) % 10u == 1u, "an older build's `n %% 10` rule REFUSES it whole (never misreads it as ranges)");
     memset(&g_bp, 0, sizeof g_bp);
-    CK(bpw_deserialise(over, no), "★ the Per-Over blob deserialises");
+    CK(bpw_take(over, no), "★ the Per-Over blob deserialises");
     CK(g_bp.flags == BP_F_OVERS && g_bp.n == 2u && bp_total() == 120u, "★ ...as Per Over, with both ranges (flags %u, n %u)", g_bp.flags, g_bp.n);
     uint8_t again[BPW_BLOB_MAX]; uint32_t na = blob_of(again, sizeof again);
     CK(na == no && memcmp(again, over, no) == 0, "★ re-serialising a Per-Over plan is byte-identical");
@@ -202,9 +211,9 @@ static void t_flags(void)
     /* a flags byte that says nothing, or a bit this build does not know: refused whole, the live plan untouched */
     uint8_t bad[BPW_BLOB_MAX]; memcpy(bad, over, no);
     g_bp.n = 1u; g_bp.flags = 0u;
-    bad[4] = 0x00u; CK(!bpw_deserialise(bad, no) && g_bp.n == 1u, "★ a ZERO flags byte is refused (Live has no byte at all)");
-    bad[4] = 0x02u; CK(!bpw_deserialise(bad, no) && g_bp.n == 1u, "★ an UNKNOWN flag is refused, not ignored");
-    g_host_net++; CK(!bpw_deserialise(over, no) && g_bp.n == 1u, "★ a Per-Over blob from another channel's net is refused");
+    bad[4] = 0x00u; CK(!bpw_take(bad, no) && g_bp.n == 1u, "★ a ZERO flags byte is refused (Live has no byte at all)");
+    bad[4] = 0x02u; CK(!bpw_take(bad, no) && g_bp.n == 1u, "★ an UNKNOWN flag is refused, not ignored");
+    g_host_net++; CK(!bpw_take(over, no) && g_bp.n == 1u, "★ a Per-Over blob from another channel's net is refused");
     g_host_net--;
 }
 

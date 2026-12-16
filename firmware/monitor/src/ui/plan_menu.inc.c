@@ -18,7 +18,7 @@
  *   * A refused edit is said, and the rows go back to the plan as it is (the range checker names the reason).
  *
  * Note: included after bandplan_store.inc.c (plan_edit, plan_save_bumped, bp_is_master) and bandplan_wire.inc.c
- * (bpw_push). */
+ * (bpw_net_request). */
 #define MON_UNIT_PLANMENU 1
 
 #define PLAN_MENU_SAVE_MS 2000u
@@ -43,7 +43,9 @@ static uint8_t  g_pm_sel;          /* the range the rows show, 0-based */
 static uint8_t  g_pm_dirty;        /* edited since the last save */
 static uint32_t g_pm_dirty_ms;     /* when the last edit landed */
 
-static unsigned pm_sel(void) { return (g_pm_sel < g_bp.n) ? g_pm_sel : (g_bp.n ? g_bp.n - 1u : 0u); }
+/* The page shows and edits plan_shown() (plan_edit.inc.c): on a master in a net that is its unsent draft (#111), else
+ * the live plan. */
+static unsigned pm_sel(void) { const unsigned n = plan_shown()->n; return (g_pm_sel < n) ? g_pm_sel : (n ? n - 1u : 0u); }
 
 /* the reason a refusal gives, in the notice line's 26 columns (bp_why is the console's longer sentence) */
 static const char *pm_short(int e)
@@ -65,15 +67,16 @@ static const char *pm_short(int e)
 static int plan_menu_read(uint8_t id, uint32_t *out)
 {
     const unsigned i = pm_sel();
+    const bandplan_t *p = plan_shown();
     if (id == SET_PLAN_SEL) { *out = i + 1u; return 1; }
-    if (id == SET_FH_BAND)  { *out = (g_bp.flags & BP_F_OVERS) ? FHB_MODE_OVERS : FHB_MODE_LIVE; return 1; }
-    if (i >= g_bp.n) return 0;                              /* no ranges: the rows are dead (plan_menu_dead) */
+    if (id == SET_FH_BAND)  { *out = (p->flags & BP_F_OVERS) ? FHB_MODE_OVERS : FHB_MODE_LIVE; return 1; }
+    if (i >= p->n) return 0;                                /* no ranges: the rows are dead (plan_menu_dead) */
     switch (id) {
-    case SET_PLAN_BASE:  *out = g_bp.r[i].base_kHz;        return 1;
-    case SET_PLAN_COUNT: *out = g_bp.r[i].count;           return 1;
-    case SET_PLAN_ON:    *out = g_bp.r[i].on ? 1u : 0u;    return 1;
+    case SET_PLAN_BASE:  *out = p->r[i].base_kHz;          return 1;
+    case SET_PLAN_COUNT: *out = p->r[i].count;             return 1;
+    case SET_PLAN_ON:    *out = p->r[i].on ? 1u : 0u;      return 1;
     case SET_PLAN_STEP: { unsigned k = 0;
-        while (k < PLAN_STEP_N && PLAN_STEP_HZ[k] != g_bp.r[i].step_Hz) k++;
+        while (k < PLAN_STEP_N && PLAN_STEP_HZ[k] != p->r[i].step_Hz) k++;
         *out = k;                                           return 1; }   /* PLAN_STEP_N = "Other" */
     default: return 0;
     }
@@ -110,9 +113,9 @@ static const char *plan_menu_dead(uint8_t id)
     /* only a VHF+UHF plan has a band to change — asked of the plan's switched-on ranges, the thing this page edits.
      * Not fh_two_bands() (the live hopset's per-band count): that can read "one-band" for a VHF+UHF plan just after a
      * boot and just after a push, which would show a master ONE BAND on a two-band plan. */
-    if (id == SET_FH_BAND && bp_bands_on() != BP_BANDS_ALL) return "ONE BAND";
+    if (id == SET_FH_BAND && bp_bands_on_of(plan_shown()) != BP_BANDS_ALL) return "ONE BAND";
 #endif
-    if (g_bp.n == 0u && id != ACT_PLAN_ADD) return "-";
+    if (plan_shown()->n == 0u && id != ACT_PLAN_ADD) return "-";
     return 0;
 }
 
@@ -122,8 +125,9 @@ static int plan_menu_apply(uint8_t id, uint32_t v)
     const unsigned i = pm_sel();
     int e = BP_OK;
     if (id == SET_PLAN_SEL) {                               /* looking is always allowed; past either end it stops there */
-        if (!g_bp.n) { pm_resync(); return 0; }
-        g_pm_sel = (uint8_t)((v < 1u ? 1u : v > g_bp.n ? g_bp.n : v) - 1u); pm_resync(); return 1;
+        const unsigned n = plan_shown()->n;
+        if (!n) { pm_resync(); return 0; }
+        g_pm_sel = (uint8_t)((v < 1u ? 1u : v > n ? n : v) - 1u); pm_resync(); return 1;
     }
     if (plan_menu_dead(id) || PLAN_MENU_REFUSED()) {
         ui_notify(UI_WARN, PLAN_MENU_REFUSED() ? "PLAN: PAIRING UNDECIDED" : "PLAN: MASTER ONLY");
@@ -131,7 +135,7 @@ static int plan_menu_apply(uint8_t id, uint32_t v)
     }
     switch (id) {
     case SET_PLAN_BASE: case SET_PLAN_STEP: case SET_PLAN_COUNT: {
-        bp_range_t r = g_bp.r[i];
+        bp_range_t r = plan_shown()->r[i];
         if (id == SET_PLAN_BASE)  r.base_kHz = v;
         if (id == SET_PLAN_COUNT) r.count = (uint16_t)(v > 0xFFFFu ? 0u : v);
         if (id == SET_PLAN_STEP) { if (v >= PLAN_STEP_N) { pm_resync(); return 1; } r.step_Hz = PLAN_STEP_HZ[v]; }   /* Other: no change */
@@ -142,14 +146,14 @@ static int plan_menu_apply(uint8_t id, uint32_t v)
         /* a new 1-channel range on the channel in use, 25 kHz — the user moves it from there */
         bp_range_t r = { g_chan_khz ? g_chan_khz : g_cur_khz, 25000u, 1u, 1u, 0u };
         e = plan_edit(PLAN_ED_ADD, 0, &r);
-        if (e == BP_OK) g_pm_sel = (uint8_t)(g_bp.n - 1u);
+        if (e == BP_OK) g_pm_sel = (uint8_t)(plan_shown()->n - 1u);
         break; }
     case ACT_PLAN_DEL:  e = plan_edit(PLAN_ED_DEL, i, 0); break;
     case ACT_PLAN_PUSH: {
         if (PLAN_MENU_BUSY()) { ui_notify(UI_WARN, "PLAN: AFTER THE CALL"); return 0; }
         if (g_pm_dirty) { int s = plan_save_bumped(); if (s != PLAN_SAVE_OK) { ui_notify(UI_WARN, "PLAN NOT SAVED"); return 0; }
                           g_pm_dirty = 0u; }   /* the version a peer is sent is the version stored */
-        /* Requested, never keyed here: this runs from settings_drain() — no bus, no bracket. A direct bpw_push() from
+        /* Requested, never keyed here: this runs from settings_drain() — no bus, no bracket. A direct push (bpw_push_of) from
          * here can lose the SCT mid-push and deliver the chunks with no advert (dropped by the peer). bpw_service sends
          * advert + chunks in the bracket and says PLAN SENT / SEND FAILED. */
         if (!PLAN_MENU_NET_SEND()) { ui_notify(UI_WARN, "PLAN: NOT PAIRED"); return 0; }
@@ -157,9 +161,13 @@ static int plan_menu_apply(uint8_t id, uint32_t v)
     default: return 0;
     }
     if (e != BP_OK) { ui_notify(UI_WARN, pm_short(e)); pm_resync(); return 0; }
+    /* an edit of the live plan is saved once the edits settle (plan_menu_service); a draft is saved by its Send to Net,
+     * under the version it is sent with (#111) — a save now would bump the version the draft was taken from */
+    if (!plan_draft_held()) {
 #ifndef PLANM_FAULT_EDIT_UNSAVED    /* R-C3: planmenuhost t_saved FAILS */
-    g_pm_dirty = 1u; g_pm_dirty_ms = PLAN_MENU_NOW_MS();
+        g_pm_dirty = 1u; g_pm_dirty_ms = PLAN_MENU_NOW_MS();
 #endif
+    }
     pm_resync();
     return 1;
 }
@@ -167,6 +175,11 @@ static int plan_menu_apply(uint8_t id, uint32_t v)
 /* ── the save, once the edits have settled (settings_drain calls this every pass) ──────────────────────────────────────── */
 static void plan_menu_service(void)
 {
+    /* a draft whose plan was replaced under it — an adopted plan, a new term, mastership or the net gone — is no longer an
+     * edit of the plan the net hops (#111): dropped, said, and the rows show the plan in use again */
+#ifndef PLANM_FAULT_STALE_SILENT    /* R-C3: planmenuhost t_draft_stale FAILS (the draft vanishes unsaid) */
+    if (g_bp_draft.on && !plan_draft_held()) { g_bp_draft.on = 0u; ui_notify(UI_WARN, "PLAN NOT SENT: DROPPED"); pm_resync(); }
+#endif
     if (!g_pm_dirty || (uint32_t)(PLAN_MENU_NOW_MS() - g_pm_dirty_ms) < PLAN_MENU_SAVE_MS || PLAN_MENU_BUSY()) return;
     int s = plan_save_bumped();
     if (s == PLAN_SAVE_OK) { g_pm_dirty = 0u; return; }
@@ -183,6 +196,10 @@ static void plan_menu_service(void)
  * channel left (chan_select's own "CHANNEL NOT SAVED" convention). */
 static void plan_menu_leave(void)
 {
+    /* an unsent draft (#111) is an edit of the channel being left: it goes with it, and is said */
+#ifndef PLANM_FAULT_LEAVE_KEEPS_DRAFT   /* R-C3: planmenuhost t_draft_leave FAILS (the draft comes back with the channel) */
+    if (plan_draft_drop()) ui_notify(UI_WARN, "PLAN NOT SENT: DROPPED");
+#endif
     if (!g_pm_dirty) return;
 #ifndef PLANM_FAULT_LEAVE_NO_SAVE   /* R-C3: planmenuhost t_leave FAILS */
     const int s = plan_save_bumped();
@@ -197,4 +214,7 @@ static void plan_menu_leave(void)
  * caller may run it. */
 static void plan_menu_entered(void) { g_pm_sel = 0u; pm_resync(); }
 
-static unsigned plan_menu_count(void) { return g_bp.n; }   /* the Range row's "2 of 3" (menu_render.inc.c) */
+static unsigned plan_menu_count(void) { return plan_shown()->n; }   /* the Range row's "2 of 3" (menu_render.inc.c) */
+/* the Send to Net row's "Not sent" (menu_render.inc.c): edits held for the net (#111). Read by the painter: a read of
+ * what the console thread set, no side effect. */
+static int plan_menu_unsent(void) { return plan_draft_held(); }

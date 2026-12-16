@@ -28,7 +28,7 @@ READING THE OUTPUT
     the fallback carried the call; that is a legitimate pass, but it is a DIFFERENT result from
     private=N and the two must never be conflated.
 
-Args: what=call|pb|ts|tsnet|tsauto|tsstage|plan|ping|tsramp|tsback|arq|flag|conover|apclock|aplaw|tsair|bulk|voice|all (default all)
+Args: what=call|pb|ts|tsnet|tsauto|tsstage|plan|plannet|ping|tsramp|tsback|arq|flag|conover|apclock|aplaw|tsair|bulk|voice|all (default all)
         bulk [levels=p6,vlow n=3 pair=tx,rx seeds=0 airings=2 len=1584] = #129: a 1,584-B blob aired `airings` times per trial,
           both directions between the two radios of pair= (any bench tags, e.g. tx,m3), each level (p<n> = n/8 of Very
           Low) and each pattern seed; blocks lost per airing and WHICH units are missing (#139), complete within the
@@ -54,7 +54,20 @@ Args: what=call|pb|ts|tsnet|tsauto|tsstage|plan|ping|tsramp|tsback|arq|flag|cono
         tsstage = each radio asks 3x alternating, logs both radios' per-stage stamps
         tsnet = the master moves ahead, the slave follows; tsauto [boot=1 [hackrf=1 hsecs=60 lna= vga=]] = the same
           with NOBODY asking; hackrf=1 records the boot window on air
-        plan [plan_edit=0 = push the master's CURRENT plan unchanged: a restore]
+        plan [plan_edit=0 = push the master's CURRENT plan unchanged: a restore]. An edit run ends by putting EVERY member
+          back on the master's plan as read before the test (_plan_net_set: the master re-enters it, every member back on
+          one channel, Send to Net, up to 3 sends, every member's plan + version checked). The edit's own send airs on the
+          bench channel (the preflight clears FH) unless plan='plan load stored' puts the whole net on its hop plan first:
+          then it airs while the net HOPS, as on a hand radio. rx alone is judged; every member's plan after the send + what
+          it heard of it is logged beside rx (`MEMBER m2 HAS THE MASTER'S PLAN  heard adv +1 chunk +1 applied +1`), with
+          the receive logs on a miss (#178)
+        plannet ranges=400000/40000/2000,136000/25000/1520 band=live = the same, for the plan given (base_kHz/step_Hz/count,
+          DECIMAL; `/off` after a range that is off): set the whole net's plan from the master — the repair for a net left
+          split. cap1=<APC, HEX> (#175): send 1 airs with the master's DAC capped there (`rf apccap`; 00 = PA drive off,
+          which still LEAKS on this bench), so each member loses the advert or the chunk at random — the case a Send to
+          Net's chunk naming its own plan is for. Sends 2-4 are not capped, so the net is still set. After a send some
+          member did not wholly hear (adv +0 or chunk +0), every radio's receive log since the push is logged, the
+          master's first (#176): which overs the one that missed was passed, beside those that heard the same airing
         voice = the RX-state CONTROL arm, a 4 s voice key
       settle=6 (seconds to wait for the far end)
       n=5 (ping: Radio Checks per direction; a detuned-peer NO REPLY control runs first and last). Each radio's `ctl`
@@ -70,8 +83,13 @@ Args: what=call|pb|ts|tsnet|tsauto|tsstage|plan|ping|tsramp|tsback|arq|flag|cono
            it was AIRED, and on which channel. Gain = the responder's (benchlib.gain_for).
       pwr=<vlow|low|mid|high|turbo> (fix BOTH radios' data-burst level for the run; restored to auto)
       freq=<kHz DECIMAL> (run with BOTH radios on this channel, verified; restored to 440000, verified)
-      tape=1 (ping: record BOTH radios' HPI wire across each check and log the decoded frame timelines)
-      plan='<cmd>;<cmd>' (an FH plan / `hop band` on BOTH radios first, slave time-aligned over the air)
+      tape=1 (ping: record BOTH radios' HPI wire across each check and log the decoded frame timelines;
+             plannet: rx's SCT wire, `sct tape rxbad` — frozen just after its first over with bursts but no header — saved
+             as rx_tape.txt whatever the outcome (#171); decode: tape_decode.py)
+      tape=<member,…> (plannet: those members' SCT wire instead — role tags as benchctl names them (rx, m2, m3; never tx,
+             the master that airs), each saved as <tag>_tape.txt however the sends end (#171: m2 heard no burst of the
+             chunk after a decoded advert, a case rx's tape cannot show))
+      plan='<cmd>;<cmd>' (an FH plan / `hop band` on EVERY member first, each member's clock aligned over the air to the master)
       txapc=<vlow|low|...>|link|<hex> (cap BOTH radios' APC for the run; `link` = each radio's own measured level;
                restored after).
                txapc_who=tx|rx|both (cap only that radio: sweep ONE leg; default both).
@@ -124,7 +142,13 @@ def _ts_req(sid, read_secs=14):
     return ts_req_check(sid, B.mon(sid, "rtc sync req", read_secs=read_secs))
 
 
-KEEP_TIMESYNC = True   # exercises time sync itself (ts/tsnet/tsauto/tsair/apclock...)
+# Time sync runs on through the modes that exercise it (ts/tsnet/tsauto/tsair/apclock...). The plan modes only key the
+# master's Send to Net, and every radio's background ask/reply airs on that same channel: 2026-12-10 19:50Z (s_p111c
+# plannet) m2 keyed a time ask 1.7 s before send 1's advert, m3 answered it, and the master's own answer aired between send 1 and
+# send 2 (its `ctl` history ... 2/35/10 2/35/12 1/29/41 1/29/10 ...). A plan run therefore pauses it on every radio, as
+# every recipe that does not exercise time sync does (benchctl.ts_quiet; the teardown resumes it).
+TS_PAUSED_WHATS = ("plan", "plannet")
+KEEP_TIMESYNC = lambda args: args.get("what", "all") not in TS_PAUSED_WHATS
 
 # THE CALL PHASE USES EACH RADIO'S OWN NET INDEX (`call me role`): encrypted control refuses an index that is not this
 # radio's own (granted, or in a net of two its v3 role — two radios on one index mint the same (type, idx, counter): a
@@ -202,6 +226,176 @@ SYNC  = re.compile(r"slot-found=(\d+)\s+trans=(\d+)\s+rx-events=(\d+)\s+last-ev=
 #   msgs     whole messages reassembled + authenticated
 CTLB_RX = re.compile(r"burst:\s*parked=(\d+)\s+drop=(\d+)\s+trunc=(\d+)\s+notours=(\d+)\s+msgs=(\d+)")
 PLAN_BODY    = re.compile(r"(ranges=\d+\s+hopset\s+N=\d+.*?)\s+digest=", re.S)
+# #111: a net master's edit is a DRAFT until `plan push` (Send to Net) airs it; `plan show` prints it LAST, in tokens of its
+# own, and counts the drafts sent (bandplan_store.inc.c plan_show)
+PLAN_DRAFT   = re.compile(r"DRAFT NOT SENT: draft-n=(\d+) draft-N=(\d+)")
+PLAN_DSENT   = re.compile(r"drafts-sent=(\d+)")
+# The edit test's restore target: the LIVE plan the master held before the test, read from its `plan show` — the header
+# (`ranges=N  hopset N=…  VALID|INVALID …  band=live|overs`, printed first) and its `[i]` range lines. A held draft prints
+# `draft i:` lines (bandplan_store.inc.c plan_show_ranges), so it can never be read as the live plan.
+PLAN_HDR     = re.compile(r"ranges=(\d+)\s+hopset\s+N=\d+\s+(?:VALID|INVALID)[^\n]*?band=(live|overs)")
+PLAN_RANGE   = re.compile(r"^\s*\[(\d+)\]\s+(ON|off)\s+(\d+)\.\.\d+\s+kHz\s+@(\d+)\s+Hz\s+x(\d+)", re.M)
+PLAN_VER     = re.compile(r"plan v(\d+)\.(\d+)")
+
+
+def plan_ranges(text):
+    """Pure (--selftest): one `plan show` -> (band, ((on, base_kHz, step_Hz, count), ...)) for the LIVE plan, or None when
+    the header is missing or the `[i]` lines are not exactly 0..ranges-1 (a truncated read is no plan, never a short one)."""
+    h = PLAN_HDR.search(text or "")
+    if not h:
+        return None
+    rows = PLAN_RANGE.findall(text[h.end():])
+    if [int(r[0]) for r in rows] != list(range(int(h.group(1)))):
+        return None
+    return h.group(2), tuple((r[1] == "ON", int(r[2]), int(r[3]), int(r[4])) for r in rows)
+
+
+def plan_restore_cmds(spec):
+    """Pure (--selftest): the master's console edits that rebuild `spec` (plan_ranges' result) from nothing — every range
+    added (`plan add` takes DECIMAL), each one that was off switched off, and the band change set explicitly."""
+    band, rows = spec
+    return (["plan clear"] + ["plan add %d %d %d" % (b, s, c) for _, b, s, c in rows]
+            + ["plan off %d" % i for i, r in enumerate(rows) if not r[0]] + ["hop band %s" % band])
+
+
+def plan_spec(ranges, band):
+    """Pure (--selftest): `what=plannet`'s ranges= / band= -> plan_ranges' shape, or None when either does not parse."""
+    if band not in ("live", "overs") or not ranges:
+        return None
+    rows = []
+    for part in ranges.split(","):
+        f = part.strip().split("/")
+        if len(f) not in (3, 4) or (len(f) == 4 and f[3] != "off") or not all(x.isdigit() and int(x) > 0 for x in f[:3]):
+            return None
+        rows.append((len(f) == 3, int(f[0]), int(f[1]), int(f[2])))
+    return band, tuple(rows)
+
+
+def plan_spec_arg(spec):
+    """Pure (--selftest): plan_spec's inverse — the ranges= that sets `spec` again."""
+    return ",".join("%d/%d/%d%s" % (b, s, c, "" if on else "/off") for on, b, s, c in spec[1])
+
+
+def plan_spec_str(spec):
+    """One plan, for the log: `band=live [0] ON 400000 kHz @40000 Hz x2000 ...`."""
+    return "band=%s %s" % (spec[0], " ".join("[%d] %s %d kHz @%d Hz x%d" % (i, "ON" if on else "off", b, s, c)
+                                              for i, (on, b, s, c) in enumerate(spec[1])))
+
+
+# Every member is required to hold the master's plan (2026-12-11). From 2026-12-10 m2 was only REPORTED (operator: "A/B on
+# tx, rx, m3"): it had missed the master's Send to Net on 8 airings running, the call-end re-arm defect (#171). With #171
+# validated on hardware, m2 took every restore send of s_p111g first time, and the report-only list was removed with it
+# (R-S4: a throwaway knob does not outlive its task).
+
+
+def plan_net_verdict(reads, want):
+    """Pure (--selftest): reads = {serial: `plan show`}, want = plan_ranges' result -> (ok, {serial: (version, matches,
+    draft held)}). ok only when EVERY member read, every one holds `want` exactly, none holds an unsent draft, and all are at
+    ONE version: equal ranges at two versions are two digests (the slave-ahead split), and members that agree with each
+    other on the wrong plan (the test plan) are not restored."""
+    st = {}
+    for sid, t in reads.items():
+        v = PLAN_VER.search(t or "")
+        st[sid] = ("%s.%s" % v.groups() if v else None, plan_ranges(t) == want, PLAN_DRAFT.search(t or "") is not None)
+    ok = (bool(st) and all(v and m and not d for v, m, d in st.values()) and len({v for v, _, _ in st.values()}) == 1)
+    return ok, st
+
+
+# THE MEMBER'S SIDE OF A SEND TO NET (#175): `plan show`'s sync line — the adverts and chunks this radio HEARD, the plans it
+# applied and, on a #175 build, the chunks that named their own plan because the advert was missed. _plan_net_sends logs
+# every member's DELTA per send (R-M1), so which half of a Send reached a member, and which half installed the plan, is in
+# run.log. The wire cannot say it: wire.log keeps a reply over 512 B as its first 48 bytes (mon_client _WireLog) and
+# `plan show` is ~830 B, so only a radio whose reply arrives in pieces (the Pi's) could be read there.
+PLAN_SYNC  = re.compile(r"sync: adv tx=\d+/rx=(\d+)\s+chunk tx=\d+/rx=(\d+)\s+applied=(\d+)[^\n]*")
+PLAN_NAMED = re.compile(r"\bnamed=(\d+)")
+
+
+def cap1_arg(v):
+    """Pure (--selftest): plannet's cap1= -> (ok, APC or None). Absent/empty = no cap; else 1-2 HEX digits (the console's
+    own `rf apccap` notation, R-M5). Anything else is refused, never read as no cap."""
+    if v is None or v == "":
+        return True, None
+    return (True, int(v, 16)) if re.fullmatch(r"[0-9A-Fa-f]{1,2}", v) else (False, None)
+
+
+def plan_sync(text):
+    """Pure (--selftest): one `plan show` -> (adverts heard, chunks heard, plans applied, chunks that named their plan) from
+    its sync line — named None on a build before #175 — or None when the line is not there: a truncated or failed read is
+    no reading, never zeros."""
+    m = PLAN_SYNC.search(text or "")
+    if not m:
+        return None
+    n = PLAN_NAMED.search(m.group(0))                       # on the sync line only
+    return int(m.group(1)), int(m.group(2)), int(m.group(3)), (int(n.group(1)) if n else None)
+
+
+def plan_sync_delta(before, after):
+    """Pure (--selftest): two plan_sync readings of ONE member -> `adv +1 chunk +1 applied +1 named +0` (`named ?` when
+    either build does not count it), or `unread` when either reading is missing — never a delta against nothing."""
+    if before is None or after is None:
+        return "unread"
+    d = "adv %+d chunk %+d applied %+d" % tuple(a - b for a, b in zip(after[:3], before[:3]))
+    return d + (" named ?" if before[3] is None or after[3] is None else " named %+d" % (after[3] - before[3]))
+
+
+def plan_sync_missed(before, after):
+    """Pure (--selftest): two plan_sync readings of ONE member across one send -> True when the member heard no advert or
+    no chunk of it. A missing reading is no evidence of a miss (False), never a miss."""
+    if before is None or after is None:
+        return False
+    return after[0] <= before[0] or after[1] <= before[1]
+
+
+def plan_member_state(text, body_master):
+    """Pure (--selftest): one member's `plan show` after a send + the master's plan content (PLAN_BODY, whitespace-folded)
+    -> 'HAS' (the same content), 'OTHER' (another plan) or 'UNREAD' (either side did not read whole). The edit test judges
+    rx; this reports every member beside it, so a send that reached rx and stranded another member is seen (#178). An
+    unread side is never 'HAS' (R-C5)."""
+    m = PLAN_BODY.search(text or "")
+    if not m or not body_master:
+        return "UNREAD"
+    return "HAS" if " ".join(m.group(1).split()) == body_master else "OTHER"
+
+
+def channel_apart(f, ta, tb):
+    """Pure (--selftest): a radio's live channel f against the master's, read just before (ta) and just after (tb) it
+    -> True (apart), False (together) or None (not judged). On a hopping net the reads are seconds apart and an 8 s dwell
+    edge can fall between them: s_h178a HOP-1 (2026-12-12) flagged m2/m3 "not on TX's channel" from reads either side
+    of the 15:16:48 edge. A master that moved between its two reads means the read straddled an edge, so it is not
+    judged; an unanswered read is not judged either. Never a false 'apart' (R-C5)."""
+    if f is None or ta is None or tb is None or ta != tb:
+        return None
+    return f != ta
+
+
+CHAN_NOTE = {False: "", True: "   ⛔ NOT ON TX's CHANNEL", None: "   (not judged: a read missing or across a dwell edge)"}
+
+
+# One receive-log entry (ctl_msg.inc.c rxo_print): its age in seconds before the read, "(open)" for the over still being
+# received, its kind, and the rest of its line. Ages print as whole.centiseconds (rxo_put_s).
+RXO_ENTRY = re.compile(r"(?m)^[ \t]*-[ \t]*(\d+)\.(\d\d) (\(open\) )?(OVER|MSG|LOST|TX) (.*?)[ \t\r]*$")
+_RXO_ZERO = re.compile(r" (?:slot|bulk|flag|drop)=0\b")
+
+
+def rxlog_window(text, secs):
+    """Pure (--selftest): one `ctl rxlog` reply + a window in seconds -> its entries no older than the window, oldest first,
+    one string each (an over's zero slot / bulk / flag / drop counts dropped; an over that brought no burst, header or
+    block — a carrier blip — shortened to `blip`), or None when the reply has no `rx log:` head: an unread log is never
+    an empty window."""
+    if not text or "rx log:" not in text:
+        return None
+    out = []
+    for m in RXO_ENTRY.finditer(text):
+        age = int(m.group(1)) + int(m.group(2)) / 100.0
+        if age > secs:
+            continue
+        kind, rest = m.group(4), m.group(5)
+        if kind == "OVER":
+            rest = _RXO_ZERO.sub("", rest)
+            if re.search(r"\blc=0 hdr=0 blk=0\b", rest):
+                kind, rest = "blip", re.sub(r"\blc=0 hdr=0 blk=0 ", "", rest)
+        out.append((age, "-%.2f %s%s %s" % (age, m.group(3) or "", kind, rest)))
+    return [s for _, s in sorted(out, key=lambda e: -e[0])]
 PB_RX   = re.compile(r"adverts tx=\d+ rx=(\d+)")
 PB_N    = re.compile(r"pb roster (\d+)/")
 TS_SRV  = re.compile(r"served=(\d+)")
@@ -1788,18 +1982,28 @@ def _phase_flag(ctx, settle):
 
 def _phase_plan(ctx, settle, edit=True):
     """The plan-sync phase (body: _phase_plan_body). An EDIT run restores the net in a finally: a signal or a raise
-    after `plan clear` / `plan add` must not skip the restore and leave the split (see _restore_net) it exists to
-    repair."""
+    after `plan clear` / `plan add` must not skip the restore and leave the split it exists to repair. The restore target
+    is the master's LIVE plan read HERE, before anything is edited: since #111 a sent draft is SAVED on the master, so its
+    stored plan is the test plan by the time the restore runs and cannot be the way back."""
     ok = None
+    want = None
+    if edit:
+        import benchctl as B
+        want = plan_ranges(B.mon(B.TX_ID, "plan show", read_secs=20) or "")
+        if want is None:
+            ctx.log("   ⛔ NOT RUN: the master's plan did not read whole (header + every range) — without it the edit test"
+                    " could not put the net back. Nothing edited, nothing keyed.")
+            return False
+        ctx.log("   restore target (the master's plan before the test): %s" % plan_spec_str(want))
     try:
         ok = _phase_plan_body(ctx, settle, edit)
     except BaseException as e:
-        # a STOP signal (benchctl already ran make_safe) must not run a restore that KEYS THE PA for ~3 min: with
-        #   benchctl's own teardown that outruns STOP_TEARDOWN_S, and a SIGKILL between `plan save` and `plan push`
-        #   leaves the split. Reload the stored plan on both radios (no keying) and say the net needs the full restore.
+        # a STOP signal (benchctl already ran make_safe) must not run a restore that KEYS THE PA for minutes: with
+        #   benchctl's own teardown that outruns STOP_TEARDOWN_S. Reload the stored plan on both radios (no keying) and
+        #   say the net needs the full restore.
         if type(e).__name__ == "BenchSignal" and edit:
             # the keyed restore is skipped FIRST: a radio that dropped off USB (the likely STOP) raises BenchError out
-            #   of B.mon here, before `edit = False`, and the finally would run the ~3 min keyed restore anyway
+            #   of B.mon here, before `edit = False`, and the finally would run the keyed restore anyway
             edit = False
             import benchctl as B
             for sid in (B.TX_ID, B.RX_ID):
@@ -1808,11 +2012,11 @@ def _phase_plan(ctx, settle, edit=True):
                 except Exception as e2:
                     r = "UNREAD (%s)" % e2
                 ctx.log("   STOPPED: %s plan load stored -> %s" % (sid, r[:80]))
-            ctx.log("   ⚠ VOID: the run was stopped during the plan edit — the net was NOT re-pushed; run `ctlqual` (or a "
-                    "pairing) before trusting the two plans agree")
+            ctx.log("   ⚠ VOID: the run was stopped during the plan edit — the net was NOT re-sent; run `ctlqual what=plannet"
+                    " ranges=%s band=%s` before trusting the members agree" % (plan_spec_arg(want), want[0]))
         raise
     finally:
-        if edit and not _plan_net_restore(ctx, settle):
+        if edit and not _plan_net_set(ctx, settle, want, "restoring the net to the master's plan before the test"):
             ok = False
     return ok
 
@@ -1875,9 +2079,31 @@ def _phase_plan_body(ctx, settle, edit=True):
         ctx.log("     TX edits its plan      -> N=%d  %s" % (want_n, " ".join(ed.split())[:70]))
     tx_plan = B.mon(B.TX_ID, "plan show", read_secs=20) or ""
     bt2 = PLAN_BODY.search(tx_plan)
-    body_tx = " ".join(bt2.group(1).split()) if bt2 else body_tx
+    # #111: a paired master's edit is a DRAFT: the live plan (the one it hops, the one the slave holds) stays as it was
+    #   until `plan push` airs the draft on it; only then does the master switch. Edited live at once, the master left
+    #   the slave's hop set before its push and the push aired where the slave was not listening.
+    dr = PLAN_DRAFT.search(tx_plan) if edit else None
+    ds0 = PLAN_DSENT.search(tx_plan)
+    ds0 = int(ds0.group(1)) if ds0 else None
+    body_live = " ".join(bt2.group(1).split()) if bt2 else None
+    if dr:
+        ctx.log("     TX holds the edit as a DRAFT (draft-n=%s draft-N=%s, drafts-sent=%s); live plan %s"
+                % (dr.group(1), dr.group(2), ds0, "UNCHANGED" if body_live == body_tx else "CHANGED"))
+        if body_live != body_tx or int(dr.group(2)) != want_n:
+            ctx.log("     ⛔ the draft is not what was edited, or the edit reached the LIVE plan before the send"
+                    " (#111): live %s, draft-N=%s, want N=%d" % (body_live, dr.group(2), want_n))
+            return False
+        # body_tx stays the master's LIVE plan; it is read again after the push, when the draft should have become it
+    else:
+        if edit:
+            ctx.log("     TX holds NO draft — the edit went live at once (a lone master, or a build before #111)")
+        body_tx = body_live if body_live else body_tx
     ctx.log("     TX plan content NOW    %s" % body_tx)
 
+    # #178: every member, not rx alone — Send to Net is for the whole net, and this is the one test that sends while it hops
+    tags = {s_: t_ for t_, s_ in B.bench_ids()}
+    others = [s_ for _, s_ in B.bench_ids() if s_ not in (B.TX_ID, B.RX_ID)]
+    sync0 = {s_: plan_sync(B.mon(s_, "plan show", read_secs=20) or "") for s_ in [B.RX_ID] + others}
     ap_before = _read(B.RX_ID, "plan", BPW_APPLIED)
     rj_before = _read(B.RX_ID, "plan", BPW_REJECTED)
     ar_before = _read(B.RX_ID, "plan", BPW_ADVRX)
@@ -1894,11 +2120,21 @@ def _phase_plan_body(ctx, settle, edit=True):
     se = SCT_EC.search(B.mon(B.TX_ID, "dmr2 stat", read_secs=20) or "")
     sct0 = (int(se.group(1)), se.group(2)) if se else None
     snap0 = _rx_snap()
+    # #178: on a hopping net the send reaches only the members on the master's channel at that instant. Each radio's
+    # read sits between two of TX's, so a dwell edge between the reads is seen (channel_apart), not called "apart".
     ftx0 = _read(B.TX_ID, "cfg", LIVEFRQ)
     frx0 = _read(B.RX_ID, "cfg", LIVEFRQ)
-    ctx.log("     LIVE freq BEFORE       TX=%s kHz   RX=%s kHz%s"
-            % (ftx0, frx0, "" if ftx0 == frx0 else "   ⛔ ALREADY APART"))
+    ftx_ = _read(B.TX_ID, "cfg", LIVEFRQ)
+    rx_apart0 = channel_apart(frx0, ftx0, ftx_)
+    ctx.log("     LIVE freq BEFORE       TX=%s kHz   RX=%s kHz%s" % (ftx0, frx0, CHAN_NOTE[rx_apart0]))
+    for s_ in others:
+        f_ = _read(s_, "cfg", LIVEFRQ)
+        ftb = _read(B.TX_ID, "cfg", LIVEFRQ)
+        ctx.log("     LIVE freq BEFORE       %s=%s kHz   (TX %s -> %s)%s"
+                % (tags.get(s_, s_), f_, ftx_, ftb, CHAN_NOTE[channel_apart(f_, ftx_, ftb)]))
+        ftx_ = ftb
 
+    t_push = time.time()   # #178: a member's receive log after a miss is windowed from here
     if True:   # EVERY push needs its advert (chunks without one are dropped by the slave: no g_bpw_ver)
         # The slave takes CFG_CHUNKs only for a version an ADVERT announced (bpw_rx_ctl: ver != g_bpw_ver -> ignored):
         # a bare push is heard + authenticated and applies 0 for exactly that reason. Advert first.
@@ -1949,11 +2185,14 @@ def _phase_plan_body(ctx, settle, edit=True):
             ctx.log("     SCT errcode 0x%s       (not decoded: %s)" % (sct1[1], e))
     snap1 = _rx_snap()
     _rx_report(ctx, snap0, snap1)
+    # The pushed plan hops too, so RX's read sits between two of TX's here as well: s_r179a HOP-5 (2026-12-13) printed
+    # "TX=440125 RX=440000 APART" from a bare compare, with RX holding the master's plan and the net set after it.
     ftx1 = _read(B.TX_ID, "cfg", LIVEFRQ)
     frx1 = _read(B.RX_ID, "cfg", LIVEFRQ)
+    ftx2 = _read(B.TX_ID, "cfg", LIVEFRQ)
     ctx.log("     LIVE freq AFTER        TX=%s kHz   RX=%s kHz%s"
-            % (ftx1, frx1, "" if ftx1 == frx1 else "   ⛔ APART"))
-    if ftx0 is not None and frx0 is not None and ftx0 != frx0:
+            % (ftx1, frx1, CHAN_NOTE[channel_apart(frx1, ftx1, ftx2)]))
+    if rx_apart0 is True:
         ctx.log("     ⇒ THE TWO ENDS WERE ON DIFFERENT CHANNELS WHEN THE PUSH WENT OUT (%s vs %s kHz)."
                 " ctlb_tx_message airs on the sender's g_cur_khz, so the receiver could not have"
                 " heard it. parked=0 is then EXPECTED and says nothing about the burst path."
@@ -1966,7 +2205,34 @@ def _phase_plan_body(ctx, settle, edit=True):
     ba = PLAN_BODY.search(rx_plan_after)
     body_rx1 = " ".join(ba.group(1).split()) if ba else None
     ctx.log("     RX plan content AFTER  %s" % body_rx1)
+    if dr:
+        # #111: after the airing the master SWITCHED: the draft is its live plan, no draft is held, one more was sent
+        tx_after = B.mon(B.TX_ID, "plan show", read_secs=20) or ""
+        bt3, ds1 = PLAN_BODY.search(tx_after), PLAN_DSENT.search(tx_after)
+        body_tx = " ".join(bt3.group(1).split()) if bt3 else None
+        ds1 = int(ds1.group(1)) if ds1 else None
+        held = PLAN_DRAFT.search(tx_after) is not None
+        switched = (not held and body_tx is not None and re.search(r"\bN=%d\b" % want_n, body_tx) is not None
+                    and ds0 is not None and ds1 == ds0 + 1)
+        ctx.log("     TX plan content AFTER  %s   (draft held=%s, drafts-sent %s->%s)" % (body_tx, held, ds0, ds1))
+        if not switched:
+            ctx.log("     ⛔ the master did NOT switch to the draft it sent (#111) — held=%s, drafts-sent %s->%s"
+                    % (held, ds0, ds1))
+            return False
+        ctx.log("     ⇒ #111: the master held the edit until the push aired it, then switched to it")
 
+    # #178: what EVERY member holds after the send, and what it heard of it (rx is judged below; the rest are reported). With
+    #   plan_edit=0 the members already held this content, so only `heard` says whether they took the send.
+    mmiss = []
+    for s_ in [B.RX_ID] + others:
+        txt = rx_plan_after if s_ == B.RX_ID else (B.mon(s_, "plan show", read_secs=20) or "")
+        st_ = plan_member_state(txt, body_tx)
+        ctx.log("     MEMBER %s %s  heard %s" % (tags.get(s_, s_), {"HAS": "HAS THE MASTER'S PLAN", "OTHER": "OTHER PLAN — MISSED",
+                "UNREAD": "UNREAD"}[st_], plan_sync_delta(sync0.get(s_), plan_sync(txt))))
+        if st_ == "OTHER" or (edit and st_ != "HAS"):
+            mmiss.append(s_)
+    if mmiss:
+        _plan_send_rxlogs(ctx, 1, t_push, [B.TX_ID, B.RX_ID] + others, tags, mmiss, head="the edit's send")
     # CONTENT, not the digest. bandplan_store computes the digest over bp_version() too, so two
     #   radios holding the SAME hopset at different save counts have DIFFERENT digests by design.
     same = (body_tx is not None and body_tx == body_rx1)
@@ -2020,42 +2286,227 @@ def _phase_plan_body(ctx, settle, edit=True):
     return ok
 
 
-def _plan_net_restore(ctx, settle):
-    """Put the NET back after an edit test. The slave adopted (and SAVED) the edited plan at the master's forced term;
-    the teardown reloads only the MASTER's stored plan (its old term and ranges), so the pair would end on different
-    plans with the slave AHEAD: the master's later edits refused by the slave's anti-rollback, FH dead, and nothing
-    reconciling it with Plan Advert off. So: the master reloads its stored ranges, forces a newer term, saves it, and
-    pushes; both radios end on the stored ranges at one saved version. It TRANSMITS (R-B5)."""
+# The data level of each Send to Net airing in _plan_net_set: None = the run's own (Auto, or the run's pwr=), else a
+# `ctl pwr` level on the master for that airing only. A member that already holds the plan ignores later airings, so each
+# airing only has to reach the members still behind — and the bench has a member that loses at each end of the range:
+#   TOO STRONG at Low: 2026-12-10 19:21-19:22Z (control 3810604c, CONTROL-FIRST 2/3) all three restore airings at Auto =
+#     Low (`ctl` history 2/35/10, 2/35/12): rx lost one message of each pair while m2 and m3 took it; at 19:50Z rx took
+#     its first Very Low airing (send 2). Low is where this bench has recorded close-range overload (#215, #242) — that it
+#     is the cause HERE is not proven.
+#   TOO WEAK at Very Low: 2026-12-10 19:50-19:52Z (s_p111c plannet) m2 on 440.000 heard both Very Low airings with EVERY
+#     block flagged failed by the chip and no header (9/9, 18/18, `ctl rxlog`), and took the advert of both Auto = Low ones
+#     (it lost their chunk). tx -> m3 is the bench's weak path as well (#143).
+# So: the product's level first (18:54Z, 19:15Z: all four on their first send at it), then Very Low, then Mid (above
+# Auto's Low), then the run's own again — never one level twice running.
+PLAN_SET_LEVELS = (None, "vlow", "mid", None)
+PLAN_SET_SENDS = len(PLAN_SET_LEVELS)   # Send to Net airings before the net is called NOT set; each follows all members back onto one channel
+_RUN_PWR = [None]                        # the run's own `ctl pwr` (pwr=, set in run()); None = Auto. What a send's level change puts back
+
+
+def plan_set_level(k):
+    """The data level of _plan_net_set's send k (1-based): None = the run's own level, else a `ctl pwr` level name."""
+    return PLAN_SET_LEVELS[(k - 1) % len(PLAN_SET_LEVELS)]
+
+
+def _plan_send_level(ctx, lvl, tag):
+    """Put the master's data level for one Send to Net airing: `ctl pwr <lvl>`, or back to the run's own (lvl None).
+    Echo-checked; the reply names the mode (FIXED / AUTO). -> True when the master answered as asked."""
     import benchctl as B
-    ctx.log("   restoring the net to the master's stored plan — KEYS THE PA")
-    # every step is CHECKED: with no / an invalid stored record `plan load stored` leaves the edited TEST plan in RAM
-    #   ("RAM plan unchanged"), and force+save+push would then persist the test plan on BOTH radios for good, reported
-    #   as "net restored" because the contents matched
-    need = (("plan load stored", "plan loaded from flash"), ("plan force", "MASTER"), ("plan save", "plan saved"), ("plan advert", None))
-    for cmd, want in need:
-        r = B.mon(B.TX_ID, cmd, read_secs=45 if cmd == "plan advert" else 12, idle_gap=10 if cmd == "plan advert" else 3.0) or ""
-        ctx.log("     TX `%s`%s %s" % (cmd, " " * max(1, 20 - len(cmd)), " ".join(r.split())[:80]))
-        if want and want not in r:
-            ctx.log("     ⛔ VOID: `%s` did not answer %r — the net is NOT restored (nothing more saved or pushed)" % (cmd, want))
+    want = lvl or _RUN_PWR[0]
+    r = " ".join((B.mon(B.TX_ID, "ctl pwr %s" % (want or "auto"), read_secs=6) or "").split())
+    ok = ("FIXED" in r) if want else ("AUTO" in r)
+    ctx.log("     %s: TX ctl pwr %s -> %s" % (tag, want or "auto", r[:70] if ok else "⚠ " + (r[:70] or "(no console answer)")))
+    return ok
+
+
+def _plan_net_set(ctx, settle, want, why, tape_sids=(), base=None, cap1=None):
+    """THE ONE way this recipe puts the WHOLE NET on a plan (the edit test's restore, and `what=plannet`): the master takes
+    mastership, re-enters `want` (plan_restore_cmds — a DRAFT on a #111 master, live at once on an older build) and saves
+    it where a save is its own step (an older build; a #111 master refuses: its Send saves). Then, up to PLAN_SET_SENDS
+    times: EVERY member back onto one channel (benchctl.fh_clear_home — FH off in RAM, retuned to the bench channel),
+    `plan push` (Send to Net: the advert and the chunks) at the send's data level (plan_set_level: the run's own, Very Low,
+    Mid, the run's own; put back after each airing), and every member's `plan show` judged by plan_net_verdict, with what
+    each one HEARD of that send logged beside it (`send k/n heard:`, plan_sync_delta — #175).
+    Every member on one channel is what makes this work on BOTH builds: an older master re-lands onto its edit at once
+    (plan_edit: g_hop_mode = 1 + a re-land), so its push aired off the slaves' channel — #111's own defect, and why all
+    three control-build restores of 2026-12-10 failed (`plan load stored` re-armed the master's FH; the slave sat on the
+    bench channel). The teardown then reloads each radio's STORED plan, which is now `want` on every member.
+    It TRANSMITS (R-B5)."""
+    import benchctl as B
+    import _common as C
+    ctx.log("   %s — KEYS THE PA" % why)
+    ctx.log("     target: %s" % plan_spec_str(want))
+    steps = [("plan force", ("MASTER",))] + [(c, {"plan clear": ("plan cleared",), "plan add": ("added as slot",),
+                                                  "hop band": ("band change edited",)}.get(" ".join(c.split()[:2]), ()))
+                                             for c in plan_restore_cmds(want)]
+    steps.append(("plan save", ("plan saved", "DRAFT for the net")))
+    for cmd, wants in steps:
+        r = B.mon(B.TX_ID, cmd, read_secs=12) or ""
+        ctx.log("     TX `%s`%s %s" % (cmd, " " * max(1, 24 - len(cmd)), " ".join(r.split())[:80]))
+        if wants and not any(w in r for w in wants):
+            ctx.log("     ⛔ VOID: `%s` did not answer %s — the net is NOT set (nothing sent)"
+                    % (cmd, " or ".join(repr(w) for w in wants)))
             return False
-    time.sleep(settle)
-    B.mon(B.TX_ID, "plan push", read_secs=45, idle_gap=10)
-    time.sleep(settle)
-    ts_ = B.mon(B.TX_ID, "plan show", read_secs=20) or ""
-    rs_ = B.mon(B.RX_ID, "plan show", read_secs=20) or ""
-    bt, br = PLAN_BODY.search(ts_), PLAN_BODY.search(rs_)
-    btx = " ".join(bt.group(1).split()) if bt else None
-    brx = " ".join(br.group(1).split()) if br else None
-    # ...and the VERSION: equal contents at different versions is the slave-ahead split this repairs
-    vt, vr = re.search(r"plan v(\d+)\.(\d+)", ts_), re.search(r"plan v(\d+)\.(\d+)", rs_)
-    vtx = vt.groups() if vt else None
-    vrx = vr.groups() if vr else None
-    if btx is None or btx != brx or vtx is None or vtx != vrx:
-        ctx.log("     ⛔ NET NOT RESTORED: TX v%s %s vs RX v%s %s — the radios are left on different plans"
-                % (".".join(vtx) if vtx else "?", btx, ".".join(vrx) if vrx else "?", brx))
+    members = C.members()
+    tags = {s_: t_ for t_, s_ in B.bench_ids()}
+    if not tape_sids:
+        return _plan_net_sends(ctx, settle, want, members, tags, base, cap1)
+    # tape_sids (plannet tape=, #171): those members' SCT wire across the sends, frozen just after a member's first over
+    # with bursts but no header (the chunk lost right after a decoded advert) — the shared helpers joinota/pairota use
+    # (R-S5). Each is saved on its own: one member's failed dump must not lose the others'.
+    def _save(sid):
+        lbl = tags.get(sid, sid)
+        C.save_rx_tape(ctx, "%s_tape.txt" % lbl, "%s (sct tape rxbad)" % lbl, sid=sid)
+    return taped_call(lambda: [C.arm_rx_tape(ctx, sid, tags.get(sid, sid)) for sid in tape_sids],
+                      lambda: each_logged(tape_sids, _save,
+                                          lambda sid, e: ctx.log("     ⛔ %s tape NOT saved: %s" % (tags.get(sid, sid), e))),
+                      lambda: _plan_net_sends(ctx, settle, want, members, tags, base, cap1))
+
+
+def each_logged(items, fn, log):
+    """Pure (--selftest): fn(item) for every item; one that raises is logged (log(item, exc)) and the rest still run — a
+    member whose tape dump fails must not lose the other members' tapes (#171). Returns how many raised."""
+    bad = 0
+    for it in items:
+        try:
+            fn(it)
+        except Exception as e:          # noqa: BLE001 — logged, and the next item still runs
+            log(it, e); bad += 1
+    return bad
+
+
+def tape_members(spec, tags):
+    """Pure (--selftest): plannet's tape= -> the serials to tape. "0"/"" none; "1" rx (the default receiver); else a comma
+    list of role tags as benchctl names them. None for a bad spec: an unknown tag, a repeat, or tx (the master airs the
+    sends; its tape would hold its own transmit traffic, not a reception)."""
+    spec = (spec or "").strip()
+    if spec in ("", "0"):
+        return []
+    want = ["rx"] if spec == "1" else [w.strip() for w in spec.split(",")]
+    by_tag = {t: s for s, t in tags.items()}
+    if len(set(want)) != len(want) or any(w == "tx" or w not in by_tag for w in want):
+        return None
+    return [by_tag[w] for w in want]
+
+
+def taped_call(arm, save, fn):
+    """Pure (--selftest): arm a tape, run fn, and save the tape however fn ends — a run that raised or went VOID is the
+    one the tape is for (#171)."""
+    arm()
+    try:
+        return fn()
+    finally:
+        save()
+
+
+def _plan_send_rxlogs(ctx, k, t_push, members, tags, missed, head=None):
+    """#176: a send that some member did not wholly hear -> every radio's receive log (`ctl rxlog`) since the push, the
+    master's first (its own overs: type, bursts, key / un-key / re-arm), then each member's — the one that missed beside
+    the ones that heard the same airing. The log is read here because later airings (the next sends, the run's restore)
+    and a carrier blip every few seconds push a send out of its 48 entries well before the run ends. A radio whose log
+    does not read is said, never left out — and a read that fails is only an instrument lost: it never ends the run."""
+    import benchctl as B
+    ctx.log("     %s rxlog — %s missed the advert or the chunk; each radio's receive log since the push:"
+            % (head or "send %d/%d" % (k, PLAN_SET_SENDS), ", ".join(tags.get(s_, s_) for s_ in missed)))
+    for s_ in [B.TX_ID] + [m for m in members if m != B.TX_ID]:
+        try:
+            r = B.mon(s_, "ctl rxlog", read_secs=15, idle_gap=4.0) or ""
+        except Exception as e:      # a dropped port (#127): say it, and go on to the next radio and the next send
+            ctx.log("       %s rxlog: NOT READ (%s)" % (tags.get(s_, s_), " ".join(str(e).split())[:60]))
+            continue
+        ents = rxlog_window(r, time.time() - t_push + 2.0)
+        ctx.log("       %s rxlog: %s" % (tags.get(s_, s_), "UNREAD (no `rx log:` head in the reply)" if ents is None
+                                         else " | ".join(ents) or "(no entry since the push)"))
+
+
+def _plan_net_sends(ctx, settle, want, members, tags, base=None, cap1=None):
+    """_plan_net_set's send loop (split out so a tape armed around it is saved however it ends). base = {serial: `plan show`}
+    read before the edit (plannet's BEFORE reads); a member without one is read here — the first send's sync deltas are
+    taken against it. cap1 = the master's APC cap for send 1 only (plannet cap1=), put back after that airing."""
+    import benchctl as B
+    st = {}
+    last = {s_: plan_sync((base or {}).get(s_)) for s_ in members}
+    for s_ in members:
+        if last[s_] is None:
+            last[s_] = plan_sync(B.mon(s_, "plan show", read_secs=20) or "")
+    for k in range(1, PLAN_SET_SENDS + 1):
+        for s_ in members:
+            if not B.fh_clear_home(B.RadioMon(s_), ctx.log, "plan-set " + tags.get(s_, s_), s_):
+                ctx.log("     ⛔ VOID: %s would not come back onto one channel — the net is NOT set" % tags.get(s_, s_))
+                return False
+        lvl = plan_set_level(k)
+        lvl_name = lvl or "the run's level (%s)" % (_RUN_PWR[0] or "Auto")
+        # a level that did not take is said and the send goes anyway: it is one more airing at the run's level
+        if lvl and not _plan_send_level(ctx, lvl, "send %d/%d" % (k, PLAN_SET_SENDS)):
+            lvl_name = "the run's level — ctl pwr %s did NOT take" % lvl
+        capped = cap1 is not None and k == 1
+        try:
+            if capped:
+                r = B.mon(B.TX_ID, "rf apccap %s" % BL.hexarg(cap1), read_secs=6) or ""  # RAW-APC-OK: plannet cap1= starves send 1 on purpose (#175), not a power level
+                took = ("cap=0x%02x" % cap1) in r.lower()
+                ctx.log("     send 1/%d: TX rf apccap %s -> %s" % (PLAN_SET_SENDS, BL.apc_fmt(cap1),
+                        "capped for this send" if took else "⚠ did NOT take — this send is NOT capped: " + " ".join(r.split())[:60]))
+            t_push = time.time()   # #176: the receive logs read after a miss are windowed from here
+            pu = B.mon(B.TX_ID, "plan push", read_secs=45, idle_gap=10) or ""
+            ctx.log("     send %d/%d at %s: TX `plan push` %s" % (k, PLAN_SET_SENDS, lvl_name,
+                                                                  " ".join(pu.split())[:60] or "(no console answer)"))
+            time.sleep(settle)     # the service keys the request: the level is put back only once it has aired
+        finally:
+            if lvl:
+                _plan_send_level(ctx, None, "send %d/%d" % (k, PLAN_SET_SENDS))
+            if capped:
+                _cap_restore(ctx, B.TX_ID, "send 1/%d" % PLAN_SET_SENDS)     # the run's own cap (txapc=) or none
+        reads = {s_: B.mon(s_, "plan show", read_secs=20) or "" for s_ in members}
+        ok, st = plan_net_verdict(reads, want)
+        ctx.log("     send %d/%d: %s" % (k, PLAN_SET_SENDS, "  ".join(
+            "%s v%s %s%s" % (tags.get(s_, s_), v or "?", "ok" if m else "OTHER PLAN", " +DRAFT" if d else "")
+            for s_, (v, m, d) in st.items())))
+        now = {s_: plan_sync(reads[s_]) for s_ in members}
+        ctx.log("     send %d/%d heard: %s" % (k, PLAN_SET_SENDS, "  ".join(          # the master airs; it hears nothing
+            "%s %s" % (tags.get(s_, s_), plan_sync_delta(last[s_], now[s_])) for s_ in members if s_ != B.TX_ID)))
+        missed = [s_ for s_ in members if s_ != B.TX_ID and plan_sync_missed(last[s_], now[s_])]
+        if missed:
+            _plan_send_rxlogs(ctx, k, t_push, members, tags, missed)
+        last = now                     # an unread member reads `unread` next send too: never a delta across two sends
+        if ok:
+            ctx.log("     net set: all %d members hold v%s %s"
+                    % (len(st), next(iter(st.values()))[0], plan_spec_str(want)))
+            return True
+    ctx.log("     ⛔ NET NOT SET after %d sends — the members are left on different plans (above); the next run's preflight"
+            " will say so" % PLAN_SET_SENDS)
+    return False
+
+
+def _phase_plannet(ctx, settle, ranges, band, tape="0", cap1=""):
+    """`what=plannet`: put the whole net on the plan given (ranges= base_kHz/step_Hz/count[/off],… band=live|overs) the
+    product's way — the master edits, Send to Net airs it — through _plan_net_set, the edit test's own restore. The repair
+    for a net left split by an interrupted run (#111)."""
+    want = plan_spec(ranges, band)
+    if want is None:
+        ctx.log("   => NOT RUN — ranges= must be base_kHz/step_Hz/count[/off] joined by commas (DECIMAL) and band= live or"
+                " overs (got ranges=%r band=%r): nothing keyed" % (ranges, band))
         return False
-    ctx.log("     net restored: both radios hold v%s %s" % (".".join(vtx), btx))
-    return True
+    import benchctl as B
+    import _common as C
+    tags = {s_: t_ for t_, s_ in B.bench_ids()}
+    cap_ok, cap = cap1_arg(cap1)
+    if not cap_ok:
+        ctx.log("   => NOT RUN — cap1= must be an APC in HEX, 1-2 digits (got %r): nothing keyed" % cap1)
+        return False
+    sids = tape_members(tape, tags)
+    if sids is None:
+        ctx.log("   => NOT RUN — tape= must be 0, 1 (rx) or a comma list of this bench's receiving members %s (got %r):"
+                " nothing keyed" % (sorted(t for t in tags.values() if t != "tx"), tape))
+        return False
+    ctx.log("── PLAN NET: the master sets the net's plan (edit + Send to Net) ──")
+    before = {}
+    for s_ in C.members():
+        t = before[s_] = B.mon(s_, "plan show", read_secs=20) or ""
+        v, cur = PLAN_VER.search(t), plan_ranges(t)
+        ctx.log("     %s BEFORE v%s %s" % (tags.get(s_, s_), ".".join(v.groups()) if v else "?",
+                                          plan_spec_str(cur) if cur else "(unread)"))
+    return _plan_net_set(ctx, settle, want, "setting the net's plan from the master", tape_sids=sids, base=before,
+                         cap1=cap)
 
 
 def run(ctx, args):
@@ -2082,6 +2533,10 @@ def run(ctx, args):
 
     def _phase_plan_e(c, st):          # carries plan_edit= (0 = push the current plan unchanged, the restore)
         return _phase_plan(c, st, edit=args.get("plan_edit", "1") not in ("0", ""))
+
+    def _phase_plannet_r(c, st):       # carries ranges= / band=; named so the results line reads `_phase_plannet_r`
+        return _phase_plannet(c, st, args.get("ranges", ""), args.get("band", "live"), args.get("tape", "0"),
+                              args.get("cap1", ""))
 
     def _phase_tsback_s(c, st):        # carries secs=; named so the results line reads `_phase_tsback_s`
         return _phase_tsback(c, st, int(args.get("secs", "540")))
@@ -2110,6 +2565,7 @@ def run(ctx, args):
     phases = {"call": [_phase_call], "pb": [_phase_pb], "ts": [_phase_ts], "tsnet": [_phase_tsnet], "tsstage": [_phase_tsstage],
               "tsauto": [_phase_tsauto_a],
               "plan": [_phase_plan_e], "voice": [_phase_voice],
+              "plannet": [_phase_plannet_r],                           # #111: set the whole net's plan from the master
               "ping": [_phase_ping_n],
               "tsramp": [_phase_tsramp], "arq": [_phase_arq],        # the ramps, provoked
               "tsback": [_phase_tsback_s],                             # the no-reply backoff doubles
@@ -2122,7 +2578,7 @@ def run(ctx, args):
               "rxctx": [_phase_rxctx_l],                               # #145: the joiner's state vs what it hears
               "all": [_phase_call, _phase_pb, _phase_ts, _phase_plan]}.get(what)
     if phases is None:
-        ctx.log("what= must be call, pb, ts, tsnet, tsstage, tsauto, plan, ping, tsramp, tsback, arq, flag, conover, apclock, aplaw, tsair, bulk, voice (the control arm) or all "
+        ctx.log("what= must be call, pb, ts, tsnet, tsstage, tsauto, plan, plannet, ping, tsramp, tsback, arq, flag, conover, apclock, aplaw, tsair, bulk, voice (the control arm) or all "
                 "(got %r)" % what)
         return 1
 
@@ -2159,20 +2615,25 @@ def run(ctx, args):
     # on every exit path: an A/B on frequency with the SAME traffic (a radio's relock misses can run 1/1/2/7 on one
     # channel and 2/0/0/0 on another in the same levels).
     # plan='<cmd>;<cmd>…': the SAME phases under an FH plan / band-change setting (e.g. a two-band plan + `hop band
-    # overs`) on BOTH radios, then the slave's clock aligned over the air; control traffic under Between overs is the
+    # overs`) on EVERY member, then each member's clock aligned over the air; control traffic under Between overs is the
     # question (an idle searcher sits on the other candidate half the time). Teardown reloads the stored plan.
+    # #178: every member, not tx + rx: the others sat FH-cleared on the bench channel (the preflight's), so a send the
+    #   net heard while hopping could never reach them — `plan='plan load stored'` is the whole net hopping its plan.
     if args.get("plan"):
         _FH_PLAN[0] = True
-        for sid in (B.TX_ID, B.RX_ID):
+        for sid in B.bench_serials():
             for _c in [c.strip() for c in args["plan"].split(";") if c.strip()]:
                 r = B.mon(sid, _c, read_secs=8)
                 ctx.log("  %s %s -> %s" % (sid, _c, " ".join((r or "").split())[:70]))
-        C.align_time_ota(ctx)
+        for sid in B.bench_serials():
+            if sid != B.TX_ID:
+                C.align_time_ota(ctx, slave=sid)
     run_khz = int(args["freq"]) if args.get("freq") else None
     if run_khz:
         for sid in (B.TX_ID, B.RX_ID):
             _retune_verified(ctx, sid, run_khz, "freq=")
     pwr = args.get("pwr")
+    _RUN_PWR[0] = pwr or None       # what _plan_net_set's per-send level change puts back
     if pwr:
         for sid in (B.TX_ID, B.RX_ID):
             r = B.mon(sid, "ctl pwr %s" % pwr, read_secs=6) or ""
@@ -2925,6 +3386,156 @@ def _run_phases(ctx, phases, settle):
     return 0 if len(good) == len(results) else 1
 
 
+def _cap1_sends_selftest(two):
+    """--selftest helper: drive _plan_net_sends against a fake benchctl that records every console command. rx misses
+    send 1 (an older version), so the loop needs send 2. -> True when the cap order holds in every case."""
+    global B, BL
+    held = sys.modules.get("benchctl"), B, time.sleep, BL
+    ok = True
+    if BL is None:              # the build host: the real benchlib from the repository (hexarg / apc_fmt), never a copy
+        sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "tools"))
+        import benchlib as BL
+
+    class Fake:
+        TX_ID = "tx"
+
+        def __init__(self, raise_push=False):
+            self.cmds, self.pushes, self.raise_push = [], 0, raise_push
+
+        def fh_clear_home(self, *_a):
+            return True
+
+        def RadioMon(self, sid):
+            return sid
+
+        def mon(self, sid, cmd, **_kw):
+            self.cmds.append((sid, cmd))
+            if cmd == "plan push":
+                self.pushes += 1
+                if self.raise_push:
+                    raise RuntimeError("the port dropped")
+                return "plan send requested"
+            if cmd.startswith(cap_):
+                return "apc cap=0x%02x" % int(cmd.split()[-1], 16)
+            if cmd == "plan show":
+                v = "v217.1" if self.pushes >= 2 or sid == "tx" else "v216.1"
+                return two.replace("v102.0", v)
+            if cmd.startswith("ctl pwr"):
+                return "data level FIXED" if "auto" not in cmd else "data level AUTO"
+            return ""
+
+    class Ctx:
+        def log(self, *_a):
+            pass
+    want = plan_ranges(two)
+    cap_ = "rf apccap"   # RAW-APC-OK: the fake bench below RECOGNISES the command (and checks its order); it sends nothing
+    try:
+        time.sleep = lambda _s: None
+        for cap1, raise_push in ((0x00, False), (None, False), (0x00, True)):
+            f = Fake(raise_push)
+            sys.modules["benchctl"] = B = f
+            try:
+                _plan_net_sends(Ctx(), 0, want, ["tx", "rx"], {"tx": "tx", "rx": "rx"}, None, cap1)
+            except RuntimeError:
+                pass
+            seq = [c for sid, c in f.cmds if sid == "tx" and (c == "plan push" or c.startswith(cap_))]
+            if cap1 is None:
+                good = seq == ["plan push", "plan push"]
+            elif raise_push:
+                good = seq == [cap_ + " 0x0", "plan push", cap_ + " 0xff"]
+            else:
+                good = seq == [cap_ + " 0x0", "plan push", cap_ + " 0xff", "plan push"]
+            if not good:
+                print("  _plan_net_sends cap1=%r%s: master's sequence %r" % (cap1, " (push raises)" if raise_push else "",
+                                                                          seq)); ok = False
+    finally:
+        if held[0] is None:
+            sys.modules.pop("benchctl", None)
+        else:
+            sys.modules["benchctl"] = held[0]
+        B, time.sleep, BL = held[1], held[2], held[3]
+    return ok
+
+
+def _rxlog_sends_selftest(two):
+    """--selftest helper (#176): drive _plan_net_sends against a fake benchctl in which rx misses the chunk of send 1 (and
+    takes send 2) — once with its log read dropping the port — hears all of send 1, or cannot be read. -> True when the receive logs are read after, and only after, a
+    send some member did not wholly hear: every radio's, the master's first, before the next push, and only the entries
+    inside the send's window are logged."""
+    global B
+    held = sys.modules.get("benchctl"), B, time.sleep
+    ok = True
+    sync = "  sync: adv tx=0/rx=%d  chunk tx=0/rx=%d  applied=0 rejected=0 other-net=0 named=0  pair-handover=0\n"
+    rxlog = ("rx log: 9 entries, recording\n  -99.00 MSG type=10 len=40 src=9c rows=5 par=0 -> ok hdr+0.25s\n"
+             "  -1.00 OVER 1.40s lc=16 slot=0 hdr=1 blk=9 bulk=0 flag=0 drop=0 cc=1 cl=1\n")
+
+    class Fake:
+        TX_ID = "tx"
+
+        def __init__(self, case):
+            self.cmds, self.pushes, self.case = [], 0, case
+
+        def fh_clear_home(self, *_a):
+            return True
+
+        def RadioMon(self, sid):
+            return sid
+
+        def mon(self, sid, cmd, **_kw):
+            self.cmds.append((sid, cmd))
+            if cmd == "plan push":
+                self.pushes += 1
+                return "plan send requested"
+            if cmd == "ctl rxlog":
+                if self.case == "raise" and sid == "rx":
+                    raise RuntimeError("the port dropped")
+                return rxlog
+            if cmd == "plan show":
+                if sid == "tx":
+                    return two.replace("v102.0", "v217.1") + sync % (0, 0)
+                p = self.pushes
+                if self.case == "unread" and p == 1:
+                    return ""
+                got = p >= 2 or (p == 1 and self.case == "clean")
+                adv, chunk = 4 + p, 3 + (p if self.case not in ("chunk", "raise") else max(0, p - 1))
+                return two.replace("v102.0", "v217.1" if got else "v216.1") + sync % (adv, chunk)
+            return "data level AUTO" if cmd.startswith("ctl pwr") else ""
+
+    class Ctx:
+        def __init__(self):
+            self.lines = []
+
+        def log(self, s, *_a):
+            self.lines.append(s)
+    want = plan_ranges(two)
+    try:
+        time.sleep = lambda _s: None
+        for case, expect in (("chunk", ["plan push", ("tx", "ctl rxlog"), ("rx", "ctl rxlog"), "plan push"]),
+                             ("raise", ["plan push", ("tx", "ctl rxlog"), ("rx", "ctl rxlog"), "plan push"]),
+                             ("clean", ["plan push"]), ("unread", ["plan push", "plan push"])):
+            f, cx = Fake(case), Ctx()
+            sys.modules["benchctl"] = B = f
+            try:
+                _plan_net_sends(cx, 0, want, ["tx", "rx"], {"tx": "tx", "rx": "rx"}, None, None)
+            except RuntimeError as e:
+                cx.lines.append("RAISED OUT OF THE LOOP: %s" % e)
+            seq = [c if c == "plan push" else (sid, c) for sid, c in f.cmds if c in ("plan push", "ctl rxlog")]
+            logged = [l for l in cx.lines if "rxlog:" in l]
+            good = seq == expect and (case != "chunk" or (len(logged) == 2 and all("-1.00 OVER" in l for l in logged)
+                                                           and not any("-99.00" in l for l in logged)))
+            good = good and (case != "raise" or (any("rx rxlog: NOT READ" in l for l in cx.lines)
+                                                 and not any("RAISED" in l for l in cx.lines)))
+            if not good:
+                print("  _plan_net_sends rxlog (%s): commands %r, logged %r" % (case, seq, logged)); ok = False
+    finally:
+        if held[0] is None:
+            sys.modules.pop("benchctl", None)
+        else:
+            sys.modules["benchctl"] = held[0]
+        B, time.sleep = held[1], held[2]
+    return ok
+
+
 def selftest():
     """The tsnet verdict on synthetic observations (each leg failing in turn must not PASS), the `rtc sync`
     parser on the firmware's own line shapes, and the TS_TRIM_MS mirror against timesync_policy.inc.c."""
@@ -3272,6 +3883,150 @@ def selftest():
         print("  turnaround_gaps: misread the master's log: %r (want [0.0, 0.06, 1.34])" % (g,)); ok = False
     if turnaround_gaps("-10.00 TX 1.00s type=50 bursts=13/13") or turnaround_gaps(None):
         print("  turnaround_gaps: a TX with no long over before it must give nothing"); ok = False
+    # #111: the edit test's restore target and its all-member verdict. A member's `plan show` as the console prints it (the
+    # 2026-12-08 con_m3 capture: ranges unindented, the spans-bands note, the digest), then a #111 master holding a draft.
+    two = ("plan v102.0  ch 17 own  slave T102  ranges=2  hopset N=3520  VALID  band=live\n"
+           "[0] ON  400000..479960 kHz  @40000 Hz  x2000  UHF\n"
+           "[1] ON  136000..173975 kHz  @25000 Hz  x1520  VHF\n"
+           "Note: THIS PLAN SPANS VHF AND UHF. A hop between the bands re-bands in the gap between\n"
+           "digest=d1e03241e9bee20e  (must MATCH on every radio in the net)  menu-row computes=2\n"
+           "  loaded=3 rejected=0 savefail=0  store=nand  drafts-sent=4\n")
+    orig = ("live", ((True, 400000, 40000, 2000), (True, 136000, 25000, 1520)))
+    if plan_ranges(two) != orig:
+        print("  plan_ranges: misread the two-band plan: %r" % (plan_ranges(two),)); ok = False
+    drafted = (two.replace("v102.0", "v215.0").replace("slave", "MASTER")
+               + "  DRAFT NOT SENT: draft-n=1 draft-N=8 band=overs — this radio hops the plan above until `plan push`\n"
+               "  draft 0: ON  440000..440175 kHz  @25000 Hz  x8  UHF\n")
+    if plan_ranges(drafted) != orig:
+        print("  plan_ranges: a held draft must not be read as the live plan: %r" % (plan_ranges(drafted),)); ok = False
+    if plan_ranges(two.replace("[1] ON  136000..173975 kHz  @25000 Hz  x1520  VHF\n", "")) is not None \
+            or plan_ranges("plan: unknown") is not None or plan_ranges(None) is not None:
+        print("  plan_ranges: a read missing a range (or no plan at all) must be None, never a shorter plan"); ok = False
+    if plan_ranges(two.replace("[1] ON ", "[1] off").replace("band=live", "band=overs")) != \
+            ("overs", ((True, 400000, 40000, 2000), (False, 136000, 25000, 1520))):
+        print("  plan_ranges: an off range / band=overs misread"); ok = False
+    if plan_restore_cmds(orig) != ["plan clear", "plan add 400000 40000 2000", "plan add 136000 25000 1520", "hop band live"]:
+        print("  plan_restore_cmds: %r" % (plan_restore_cmds(orig),)); ok = False
+    if plan_restore_cmds(("overs", ((False, 440000, 25000, 6),))) != ["plan clear", "plan add 440000 25000 6", "plan off 0",
+                                                                     "hop band overs"]:
+        print("  plan_restore_cmds: an off range must be switched off and band=overs set"); ok = False
+    if plan_spec("400000/40000/2000,136000/25000/1520", "live") != orig or plan_spec_arg(orig) != "400000/40000/2000,136000/25000/1520":
+        print("  plan_spec / plan_spec_arg: the two-band plan does not round-trip"); ok = False
+    if plan_spec(plan_spec_arg(("overs", ((False, 440000, 25000, 6),))), "overs") != ("overs", ((False, 440000, 25000, 6),)):
+        print("  plan_spec: an off range does not round-trip"); ok = False
+    if any(plan_spec(r, b) is not None for r, b in (("400000/40000", "live"), ("400000/40000/2000/on", "live"),
+                                                    ("400000/40000/0", "live"), ("", "live"), ("400000/40000/2000", "both"),
+                                                    ("d400000/40000/2000", "live"))):
+        print("  plan_spec: a malformed ranges= / band= must be refused"); ok = False
+    # the restore's level schedule: the product's level first, Very Low among the rest, never the same level twice running
+    sched = [plan_set_level(k) for k in range(1, PLAN_SET_SENDS + 1)]
+    if sched[0] is not None:
+        print("  plan_set_level: send 1 must go at the run's own level (Auto), got %r" % (sched[0],)); ok = False
+    if "vlow" not in sched or PLAN_SET_SENDS < 3:
+        print("  plan_set_level: the restore needs >= 3 sends with Very Low among them, got %r" % (sched,)); ok = False
+    if not any(l in ("mid", "high", "turbo") for l in sched):
+        print("  plan_set_level: no send above Auto's Low — a member too weak for Low is never reached: %r" % (sched,)); ok = False
+    # the run's time sync: paused for the plan modes (background asks air on the Send to Net's channel), kept for the rest
+    for wh, keep in (("plan", False), ("plannet", False), ("ts", True), ("tsnet", True), ("tsauto", True), ("all", True),
+                     (None, True)):
+        kt = KEEP_TIMESYNC   # read as benchctl reads it: a constant, or a function of the run's args
+        got = bool(kt({} if wh is None else {"what": wh}) if callable(kt) else kt)
+        if got != keep:
+            print("  KEEP_TIMESYNC: what=%s must %s time sync, got keep=%s" % (wh, "keep" if keep else "pause", got)); ok = False
+    if any(a == b for a, b in zip(sched, sched[1:])):
+        print("  plan_set_level: two sends running at one level — a level-dependent loss defeats both: %r" % (sched,)); ok = False
+    # plannet tape=1 (#171): armed before the sends, saved after them — on a normal return AND when they raise
+    seen = []
+    if taped_call(lambda: seen.append("arm"), lambda: seen.append("save"), lambda: seen.append("send") or 7) != 7 \
+            or seen != ["arm", "send", "save"]:
+        print("  taped_call: must arm, send, save in that order and return the sends' result (got %r)" % (seen,)); ok = False
+    seen = []
+    try:
+        taped_call(lambda: seen.append("arm"), lambda: seen.append("save"), lambda: 1 // 0)
+        print("  taped_call: an exception in the sends must propagate"); ok = False
+    except ZeroDivisionError:
+        pass
+    if seen != ["arm", "save"]:
+        print("  taped_call: the tape must be saved when the sends raise (got %r)" % (seen,)); ok = False
+    # plannet tape= (#171): 1 = rx; a member list in its order; never tx (the master airs), no unknown or repeated tag
+    tm = {"S1": "tx", "S2": "rx", "S3": "m2", "S4": "m3"}
+    for spec, want in (("0", []), ("", []), ("1", ["S2"]), ("rx,m2", ["S2", "S3"]), ("m2", ["S3"]), ("m3, rx", ["S4", "S2"]),
+                       ("tx", None), ("rx,tx", None), ("m9", None), ("m2,m2", None), ("yes", None)):
+        if tape_members(spec, tm) != want:
+            print("  tape_members(%r): want %r, got %r" % (spec, want, tape_members(spec, tm))); ok = False
+    done, logged = [], []
+    if each_logged(["a", "b", "c"], lambda i: done.append(i) if i != "b" else 1 // 0, lambda i, e: logged.append(i)) != 1 \
+            or done != ["a", "c"] or logged != ["b"]:
+        print("  each_logged: a raising item must be logged and the rest still run (done %r, logged %r)" % (done, logged))
+        ok = False
+    m4 = {"tx": two.replace("v102.0", "v217.1"), "rx": two.replace("v102.0", "v217.1"),
+          "m2": two.replace("v102.0", "v217.1"), "m3": two.replace("v102.0", "v217.1")}
+    if not plan_net_verdict(m4, orig)[0]:
+        print("  plan_net_verdict: four members on the plan at one version must pass"); ok = False
+    for why, mut in (("a member one version behind", {"m3": two.replace("v102.0", "v216.1")}),
+                     ("a member on the test plan", {"m2": two.replace("v102.0", "v217.1").replace("[1] ON ", "[1] off")}),
+                     ("the master still holding a draft", {"tx": drafted.replace("v215.0", "v217.1")}),
+                     ("a member that did not answer", {"rx": ""})):
+        if plan_net_verdict(dict(m4, **mut), orig)[0]:
+            print("  plan_net_verdict: %s must FAIL" % why); ok = False
+    if plan_net_verdict(m4, plan_spec("440000/25000/8", "live"))[0] or plan_net_verdict({}, orig)[0]:
+        print("  plan_net_verdict: members agreeing on the WRONG plan (or no members) must FAIL"); ok = False
+    # plan_sync / plan_sync_delta (#175): the sync line of a #175 build and of one before it; named= read on that line only
+    sync_new = ("plan v278.1  ch 17 own  slave T277\r\n  sync: adv tx=0/rx=3  chunk tx=0/rx=4  applied=2 rejected=0"
+                " other-net=1 named=1  pair-handover=0\r\n  rtc sync: applied=9 named=7\r\n")
+    sync_old = sync_new.replace(" named=1", "")
+    for t, want_ in ((sync_new, (3, 4, 2, 1)), (sync_old, (3, 4, 2, None)),
+                     (sync_new.replace("chunk tx=0/rx=4  applied=2", "chunk tx=0/"), None),   # cut mid-line: no reading
+                     ("", None), (None, None)):
+        if plan_sync(t) != want_:
+            print("  plan_sync(%r...): want %r, got %r" % ((t or "")[60:110], want_, plan_sync(t))); ok = False
+    after = plan_sync(sync_new.replace("rx=4", "rx=5").replace("applied=2", "applied=3").replace("named=1", "named=2"))
+    for b4, af, want_ in ((plan_sync(sync_new), after, "adv +0 chunk +1 applied +1 named +1"),
+                          (plan_sync(sync_old), after, "adv +0 chunk +1 applied +1 named ?"),
+                          (plan_sync(sync_new), plan_sync(sync_new), "adv +0 chunk +0 applied +0 named +0"),
+                          (None, after, "unread"), (after, None, "unread")):
+        if plan_sync_delta(b4, af) != want_:
+            print("  plan_sync_delta: want %r, got %r" % (want_, plan_sync_delta(b4, af))); ok = False
+    # _plan_net_sends with cap1= against a fake bench (#175): the cap lands on the master once, BEFORE send 1's push, and
+    # its own cap is put back after that airing and before send 2's — also when the push raises; cap1=None never caps
+    ok &= _cap1_sends_selftest(two)
+    # #176: a send a member did not wholly hear (and only that) reads every radio's receive log, windowed to the send
+    for b_, a_, want_m in (((4, 3, 0, 0), (5, 3, 0, 0), True), ((4, 3, 0, 0), (4, 4, 0, 0), True),
+                           ((4, 3, 0, 0), (5, 4, 1, 0), False), (None, (5, 4, 1, 0), False), ((4, 3, 0, 0), None, False)):
+        if plan_sync_missed(b_, a_) != want_m:
+            print("  plan_sync_missed(%r, %r) != %r" % (b_, a_, want_m)); ok = False
+    # #178: a member's plan after the edit's send — the same content, another plan, or unread (never HAS on a missing side)
+    pm = "plan v3.2 ranges=1  hopset N=6 [on 440000 kHz +25000 Hz x6]  digest=1a2b3c4d\n"
+    body_m = " ".join(PLAN_BODY.search(pm).group(1).split())
+    for t_, bm_, want_s in ((pm, body_m, "HAS"), (pm.replace("N=6", "N=8").replace("x6", "x8"), body_m, "OTHER"),
+                            (pm, None, "UNREAD"), ("", body_m, "UNREAD"), ("", None, "UNREAD"),
+                            (pm.replace(" digest=", " "), body_m, "UNREAD")):
+        if plan_member_state(t_, bm_) != want_s:
+            print("  plan_member_state(%r, %r) != %r" % (t_[:40], bm_, want_s)); ok = False
+    # #178: a radio's channel against TX's read either side of it — a dwell edge between the reads is never "apart"
+    for f_, ta_, tb_, want_a in ((440000, 440000, 440000, False), (404320, 462640, 462640, True),
+                                 (404320, 462640, 404320, None), (462640, 462640, 404320, None),
+                                 (None, 440000, 440000, None), (440000, None, 440000, None), (440000, 440000, None, None)):
+        if channel_apart(f_, ta_, tb_) is not want_a:
+            print("  channel_apart(%r, %r, %r) is not %r" % (f_, ta_, tb_, want_a)); ok = False
+    rl = ("rx log: 7 entries, recording\n  -30.10 OVER 1.40s lc=16 slot=0 hdr=1 blk=9 bulk=0 flag=0 drop=0 cc=1 cl=1\n"
+          "  -9.86 OVER 0.06s lc=0 slot=0 hdr=0 blk=0 bulk=0 flag=0 drop=0 cc=1 cl=1\n"
+          "  -12.00 TX 1.34s type=10 bursts=15/15 key=160ms unkey=224ms rearm=40ms\n"
+          "  -8.00 OVER 1.15s lc=17 slot=0 hdr=0 blk=11 bulk=0 flag=3 drop=0 cc=1 cl=1\n"
+          "  -7.50 MSG type=12 len=64 src=9c rows=11 par=1 -> ok hdr+0.32s pre\n"
+          "  -0.50 (open) OVER 0.06s lc=0 slot=0 hdr=0 blk=0 bulk=0 flag=0 drop=0 cc=1 cl=0\n")
+    want_w = ["-12.00 TX 1.34s type=10 bursts=15/15 key=160ms unkey=224ms rearm=40ms", "-9.86 blip 0.06s cc=1 cl=1",
+              "-8.00 OVER 1.15s lc=17 hdr=0 blk=11 flag=3 cc=1 cl=1",
+              "-7.50 MSG type=12 len=64 src=9c rows=11 par=1 -> ok hdr+0.32s pre", "-0.50 (open) blip 0.06s cc=1 cl=0"]
+    for t_, secs, w_ in ((rl, 20.0, want_w), (rl, 0.4, []), ("plan show\n", 20.0, None), ("", 20.0, None)):
+        if rxlog_window(t_, secs) != w_:
+            print("  rxlog_window(%r…, %s) = %r" % (t_[:20], secs, rxlog_window(t_, secs))); ok = False
+    ok &= _rxlog_sends_selftest(two)
+    for v, want_ in ((None, (True, None)), ("", (True, None)), ("00", (True, 0)), ("0", (True, 0)), ("3f", (True, 0x3F)),
+                     ("FF", (True, 0xFF)), ("100", (False, None)), ("x", (False, None)), ("d16", (False, None)),
+                     ("-1", (False, None)), (" 0", (False, None))):
+        if cap1_arg(v) != want_:
+            print("  cap1_arg(%r): want %r, got %r" % (v, want_, cap1_arg(v))); ok = False
     print("ctlqual selftest:", "PASS" if ok else "FAIL")
     return 0 if ok else 1
 

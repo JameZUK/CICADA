@@ -51,6 +51,7 @@ enum {
     E_RTC_WRITE      = 0x0701,   /* RTC config-mode write did not complete (LWOFF never cleared)    */
     E_HW_CONVERGE    = 0x0901,   /* engine gave up: a field never converged after stock's 100 tries  */
     E_BOOT_STEP      = 0x0801,   /* a boot step reported failure; ui.inc.c holds which (About)     */
+    E_FH_NOCHAN      = 0x0A01,   /* the dwell tick found no channel in its hop set (#179): kept its own */
 };
 typedef struct { uint16_t code; const char *name; } fault_def_t;
 static const fault_def_t g_fault_defs[] = {
@@ -77,6 +78,7 @@ static const fault_def_t g_fault_defs[] = {
     { E_RTC_WRITE,     "RTC write did not complete — the clock may not have been set" },
     { E_BOOT_STEP,     "a BOOT STEP failed — see About > Boot Errors for which" },
     { E_HW_CONVERGE,   "engine gave up converging a field — the device kept refusing it" },
+    { E_FH_NOCHAN,     "hop set changed under the dwell tick — no channel; it kept its own (firmware defect)" },
 };
 #define FAULT_NDEF ((int)(sizeof(g_fault_defs)/sizeof(g_fault_defs[0])))
 

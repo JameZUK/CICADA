@@ -10,6 +10,9 @@ A code is only traceable if three things hold, and none of them is enforced by t
      point of a stable code is that a log from months ago still means one thing;
   3. every fault_note() call names an E_* constant rather than a bare literal — a magic number at the
      raise site is invisible to a grep for the name, which is exactly how an operator traces it.
+  4. every code has a row on the user's page (docs/user/troubleshooting.md, `| E-XXXX |`), and every row there names
+     a code that exists — the radio puts E-XXXX on its screen, and that page is where its owner looks it up. A new
+     code was added on 2026-12-13 (E-0A01, #179) and its row had to be remembered by hand; this makes it mechanical.
 
 The raise sites are spread across audio/sct/rf/main, and the table lives in devcheck.inc.c, so adding a fault in one
 file and forgetting the other is the natural mistake.
@@ -25,6 +28,8 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 MON = fwsrc.MON
 DEF_FILE = "devcheck.inc.c"
+USER_DOC = os.path.join(HERE, "..", "docs", "user", "troubleshooting.md")
+DOC_ROW = re.compile(r"^\|\s*E-([0-9A-Fa-f]{4})\s*\|", re.M)
 
 ENUM = re.compile(r"^\s*(E_[A-Z0-9_]+)\s*=\s*(0x[0-9A-Fa-f]+)\s*,", re.M)
 ROW = re.compile(r"\{\s*(E_[A-Z0-9_]+)\s*,\s*\"")
@@ -104,12 +109,23 @@ def analyse(mon):
     return codes, rows, calls
 
 
-def check(mon):
+def check(mon, doc=None):
     got = analyse(mon)
     if got is None:
         return None
     codes, rows, calls = got
     bad = []
+    if doc is not None:
+        if not os.path.exists(doc):
+            bad.append("%s is missing — the page a radio's owner reads an E-code on" % doc)
+        else:
+            listed = set(int(m.group(1), 16) for m in DOC_ROW.finditer(open(doc, errors="replace").read()))
+            for name, val in sorted(codes.items(), key=lambda kv: kv[1]):
+                if val not in listed:
+                    bad.append("%s (E-%04X) has no row on the user's troubleshooting page — the radio shows the code "
+                               "and its owner cannot look it up" % (name, val))
+            for val in sorted(listed - set(codes.values())):
+                bad.append("the user's troubleshooting page lists E-%04X, which the firmware does not define" % val)
     for name in sorted(codes):
         if name not in rows:
             bad.append("%s is defined but has NO row in g_fault_defs — `fault` would print "
@@ -133,7 +149,7 @@ def check(mon):
 
 
 def main():
-    r = check(MON)
+    r = check(MON, USER_DOC)
     if r is None:
         print("check_fault_codes: devcheck.inc.c absent — skipping")
         return 0
@@ -143,7 +159,7 @@ def main():
         for b in bad:
             print("    %s" % b)
         return 1
-    print("fault codes: %d defined, all in the table, no duplicates, %d raise site(s) all named"
+    print("fault codes: %d defined, all in the table and on the user's page, no duplicates, %d raise site(s) all named"
           % (len(codes), len(calls)))
     return 0
 
@@ -163,30 +179,42 @@ def selftest():
                 '    { E_B, "b" },\n'
                 '};\n')
         user = 'void f(void){ fault_note(E_A, 1, 2, 0); }\n'
-        def write(defs, use):
+        page = '| Code | Meaning |\n|---|---|\n| E-0101 | a |\n| E-0102 | b |\n'
+        doc = os.path.join(d, "troubleshooting.md")
+        def write(defs, use, pg=page):
             open(os.path.join(d, DEF_FILE), "w").write(defs)
             open(os.path.join(d, "user.inc.c"), "w").write(use)
+            open(doc, "w").write(pg)
+        # Each case names the RULE it must trip (a substring of its message), not just "something failed": a case that
+        # fails through a different rule proves nothing about its own (the duplicate case once failed only because
+        # its page row named a code that was no longer defined).
         cases = [
-            ("clean",              base, user, 0),
-            ("code with no row",   base.replace('    { E_B, "b" },\n', ""), user, 1),
-            ("duplicate number",   base.replace("E_B = 0x0102", "E_B = 0x0101"), user, 1),
-            ("bare literal raise", base, 'void f(void){ fault_note(0x0101, 1, 2, 0); }\n', 1),
-            ("undefined code",     base, 'void f(void){ fault_note(E_ZZZ, 1, 2, 0); }\n', 1),
+            ("clean",              base, user, page, None),
+            ("code with no row",   base.replace('    { E_B, "b" },\n', ""), user, page, "NO row in g_fault_defs"),
+            ("duplicate number",   base.replace("E_B = 0x0102", "E_B = 0x0101"), user,
+             page.replace('| E-0102 | b |\n', ''), "DUPLICATE"),
+            ("bare literal raise", base, 'void f(void){ fault_note(0x0101, 1, 2, 0); }\n', page, "bare value"),
+            ("undefined code",     base, 'void f(void){ fault_note(E_ZZZ, 1, 2, 0); }\n', page, "undefined code"),
             # prose describing the mechanism is NOT a raise site. Without strip_comments this case fails, which is
             # exactly how documenting the interlock would break the build.
             ("comment mentions it", base,
              '/* the ISR latches; fault_note(0x0501, ...) happens in the foreground */\n'
-             'void f(void){ fault_note(E_A, 1, 2, 0); }\n', 0),
+             'void f(void){ fault_note(E_A, 1, 2, 0); }\n', page, None),
             ("commented-out raise", base,
-             '// fault_note(0x0101, 1, 2, 0);\nvoid f(void){ fault_note(E_A, 1, 2, 0); }\n', 0),
+             '// fault_note(0x0101, 1, 2, 0);\nvoid f(void){ fault_note(E_A, 1, 2, 0); }\n', page, None),
+            # rule 4: the user's page
+            ("code not on the page", base, user, page.replace('| E-0102 | b |\n', ''), "has no row on the user"),
+            ("page names no code",   base, user, page + '| E-0199 | gone |\n', "does not define"),
+            ("code in prose only",   base, user, page.replace('| E-0102 | b |\n', 'See E-0102 below.\n'),
+             "has no row on the user"),
         ]
-        for what, defs, use, want in cases:
-            write(defs, use)
-            bad, _, _ = check(d)
-            got = 1 if bad else 0
-            mark = "ok" if got == want else "<<< WRONG"
+        for what, defs, use, pg, want in cases:
+            write(defs, use, pg)
+            bad, _, _ = check(d, doc)
+            good = (not bad) if want is None else (len(bad) == 1 and want in bad[0])
+            mark = "ok" if good else "<<< WRONG"
             print("  %-20s -> %s  %s" % (what, (bad[0][:58] if bad else "clean"), mark))
-            ok &= (got == want)
+            ok &= good
     finally:
         shutil.rmtree(d, ignore_errors=True)
     print("SELFTEST", "PASSED" if ok else "FAILED")

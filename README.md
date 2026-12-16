@@ -10,7 +10,7 @@
 
 <p align="center"><img src="assets/cicada-logo-horizontal.svg" alt="CICADA" width="560"></p>
 
-<!-- status-reviewed: 2026-12-09 -->
+<!-- status-reviewed: 2026-12-16 -->
 
 # CICADA
 
@@ -69,7 +69,7 @@ figure, with its conditions, is in **[bench results](docs/bench/results.md)**.
 | Encrypted voice | about 98 % of voice frames decrypt bit-exact (n = 12 overs); a wrong key decodes 0 % |
 | Talking from the PTT button | 18 of 18 overs decoded, taking turns in both directions |
 | Slow hopping (every 8 s) | every frame decoded in one over each way; 98.5–98.7 % across 60 s overs with about 7 hops |
-| Burst hopping (every 60 ms) | VHF 98.7–99.3 %, UHF 95.4–99.3 % in 240 s overs (n = 2 per direction) |
+| Burst hopping (every 60 ms) | VHF 98.7–99.3 %, UHF 95.4–99.3 % in 240 s overs (n = 2 per direction); a 0.3 s fade mid-call costs 0.06–0.5 s of it (n = 6 overs; 1.3.0: 3.4–8.9 s) |
 | Cross-band hopping (VHF and UHF) | slow 95.8–98.5 % (n = 4), burst 88.0–95.1 % (n = 5) |
 | Pairing over the air (hybrid post-quantum) | 15 of 15 completed on the release builds, 57–81 s from code to PAIRED; 16 of 16 on earlier builds; a wrong code is refused (n = 2) |
 | Nets of more than two radios | two radios joined a running net; four radios on one key, encrypted voice in all 12 directions: fixed channel median 96.8 % (n = 36 overs), burst hopping median 97.5 % (n = 35 overs); one time slot and one IV give each radio its own key (n = 3 slots); joining over a weak path 12 of 12 (1.2.0: 7 of 9) |

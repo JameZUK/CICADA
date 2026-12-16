@@ -135,6 +135,10 @@ static void     radio_rx_sync_note(void) { g_sh_sync_n++; }
  * hooks: a header driven into lc77_note must reach it, or the payment is unwired. */
 static unsigned g_sh_owed_n;
 static void     radio_rx_owed_arm_lc(void) { g_sh_owed_n++; }
+/* mode_dmr.inc.c's call-start hook for burst FH (#200: a voice header / PI on our slot makes a presumed return a new
+ * call). Counting: the checks below drive the real lc77_note and assert which bursts reach it. */
+static unsigned g_sh_cstart_n;
+static void     bfh_rx_call_start_lc(void) { g_sh_cstart_n++; }
 static uint32_t radio_term_seen(void)     { return g_sh_term_n; }
 
 /* the one NEW_EVENT route lives in voice.inc.c (not in this harness). Recording, not inert: the check below drives the real
@@ -444,7 +448,7 @@ int main(void)
      * compiler ties the two ends together. Here they meet at runtime — rename HW_OP_TERM's value and this fails, whichever
      * side moved. */
     { uint8_t f[16];
-      lc77_census_reset(); g_sh_term_n = 0; g_sh_sync_n = 0; g_sh_owed_n = 0;
+      lc77_census_reset(); g_sh_term_n = 0; g_sh_sync_n = 0; g_sh_owed_n = 0; g_sh_cstart_n = 0;
 
       int n = hw_burst_build(HW_OP_TERM, f);
       printf("  terminator burst:");
@@ -463,11 +467,16 @@ int main(void)
       /* a call start reaches the owed-crypto-arm hook: both case-1 voice-LC bursts (0x01 repeat, 0x11 header — one predicate,
        * aesfh_lc_is_voice_header) and a PI header (case 0); the terminator (case 2) and a data header do not */
       ok("#445 the two voice-LC bursts reach the owed-crypto-arm hook, the terminator does not", g_sh_owed_n == 2);
+      /* #200: a call's START is only the header (0x01) and, below, the PI. On receive 0x11 is a running call's embedded LC
+       * (timeline `L01 L00 D L11`): a faded call's return delivers it, and taking it for a start undid the return 3 of 3 */
+      ok("#200 only the voice LC header reaches the burst-FH call-start hook: not the embedded LC 0x11, not the terminator",
+         g_sh_cstart_n == 1);
 
       /* a burst lc77_note rejects outright must not reach the hook either */
       { uint8_t bad[12]; for(int k = 0; k < 12; k++) bad[k] = f[k]; bad[0] = 0x44;
         lc77_note(bad, 12); }
       ok("a rejected burst never reaches the hook", g_sh_term_n == 1 && g_lc77_rej == 1);
+      ok("#200 nor the call-start hook", g_sh_cstart_n == 1);
       /* every accepted LC burst is the RX service's carrier evidence (the terminator, the filler, the voice header: 3), a
        * rejected one is not; and SLOT_FOUND (0x7f) through the inbound router is, once per frame */
       ok("#439 each accepted LC burst reaches the carrier-evidence hook, a rejected one does not", g_sh_sync_n == 3);
@@ -476,8 +485,10 @@ int main(void)
       /* (after the carrier-evidence counts: these are accepted LC bursts too) */
       { uint8_t pi[12]; for(int k = 0; k < 12; k++) pi[k] = f[k]; pi[1] = 0x00u; lc77_note(pi, 12); }
       ok("#445 a PI header (case 0) reaches the owed-crypto-arm hook", g_sh_owed_n == 3);
+      ok("#200 and the call-start hook", g_sh_cstart_n == 2);
       { uint8_t dh[12]; for(int k = 0; k < 12; k++) dh[k] = f[k]; dh[1] = 0x06u; lc77_note(dh, 12); }
       ok("#445 a data header (case 6) does not", g_sh_owed_n == 3);
+      ok("#200 nor does it start a call", g_sh_cstart_n == 2);
       printf("  lc77 census after: seen=%u ok=%u rej=%u term=%u\n",
              g_lc77_seen, g_lc77_ok, g_lc77_rej, g_sh_term_n);
       collect();

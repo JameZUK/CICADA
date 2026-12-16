@@ -145,7 +145,6 @@ static uint8_t  g_rx_nibguard = 1u, g_rx_nibguard_ovr = 0xFFu;   /* mode_dmr.inc
 static uint8_t  g_ptt_busy = 1u, g_ptt_busy_ovr = 0xFFu;         /* panel.inc.c stubs: Busy Hold + its bench override */
 static uint8_t  g_talk_permit = 1u, g_talk_permit_ovr = 0xFFu;   /* panel.inc.c stubs: Talk Permit + its bench override */
 static uint8_t  g_tx_leadin = 1u, g_tx_leadin_ovr = 0xFFu;       /* rtc_hop.inc.c stubs: TX Lead-in (default Full) + its bench override */
-static uint8_t  g_bfh_clpark = 1u, g_bfh_clpark_ovr = 0xFFu;     /* rtc_hop.inc.c stubs: Carrier Park + its bench override */
 static int      g_hop_mode;                             /* rtc_hop.inc.c stub: 1 = the plan is the hopset (bpc_select arms it) */
 static uint8_t  g_bfh_ovr = 0xFFu;                      /* rtc_hop.inc.c stub: the bench override (BFH_OVR_NONE = none) */
 static unsigned g_sa_live_calls;                        /* rf_subaudio_live stub: counts the live RCDT applies */
@@ -208,6 +207,12 @@ static uint8_t g_menu_view;
  * copies and drops through it) */
 #include "chanrec.h"
 static unsigned g_boot_notes; static void ui_boot_note(const char *w, const char *v, uint8_t fg) { (void)w; (void)v; (void)fg; g_boot_notes++; }
+/* #179: the hop set changes under g_bus (re-entrant on the radio): a depth and a count of takes here, so a test can see
+ * the span was taken — and closed (depth back to 0) — around a hop-set change */
+typedef struct { int n; unsigned takes; } k_mutex;
+static k_mutex g_bus;
+static void k_mutex_lock(k_mutex *m)   { m->n++; m->takes++; }
+static void k_mutex_unlock(k_mutex *m) { m->n--; }
 #include "bandplan_chan.inc.c"
 
 #include "settings_store.inc.c"
@@ -977,16 +982,15 @@ static void t_bfh_conceal(void)
     g_bfh_conceal = 0u;
 }
 
-/* Garble Mute + Busy Hold (and Carrier Park): radio-wide prefs settings, default On; a value write, live at once; a reboot
+/* Garble Mute + Busy Hold: radio-wide prefs settings, default On; a value write, live at once; a reboot
  * restores it; the bench override (`dmr2 nibguard` / `ptt busy`) is never read into the shadow or saved. */
 static void t_b2_switches(void)
 {
     struct { int id; uint8_t *set, *ovr; const char *name; } T[] = {
         { SET_RX_NIBGUARD, &g_rx_nibguard, &g_rx_nibguard_ovr, "Garble Mute" },
         { SET_PTT_BUSY,    &g_ptt_busy,    &g_ptt_busy_ovr,    "Busy Hold" },
-        { SET_BFH_CLPARK,  &g_bfh_clpark,  &g_bfh_clpark_ovr,  "Carrier Park" },
     };
-    for (unsigned i = 0; i < 3u; i++) {
+    for (unsigned i = 0; i < sizeof T / sizeof T[0]; i++) {
         reset_all(); *T[i].set = 1u; *T[i].ovr = BFH_OVR_NONE;
         CK(T[i].id < (int)PREFS_N_IDS && settings_persistable(T[i].id), "★ B2 %s is a stored prefs id", T[i].name);
         { uint32_t v = 9u; CK(settings_read_one(T[i].id, &v) && v == 1u, "★ %s: the default reads On (1), got %u", T[i].name, v); }
@@ -1005,6 +1009,34 @@ static void t_b2_switches(void)
         CK(menu_set(T[i].id, 2u) == 0, "★ %s: a value past Off/On is refused", T[i].name);
         *T[i].set = 1u;
     }
+}
+
+/* Hopping > Carrier Park, RETIRED 2026-12-14 (#70): its id keeps its prefs slot (the layout and PREFS_VER unchanged)
+ * but has no row, no read and is not stored. A record saved before the retirement carries the hand radios' On (1)
+ * there: it must load exactly as one holding 0 — nothing applied for it, nothing counted against it — and the next
+ * save must write 0, so no firmware can ever read an old choice back. */
+static void t_clpark_retired(void)
+{
+    prefs_cfg_t c, t; unsigned r[2], u[2];
+    reset_all();
+    CK(SET_BFH_CLPARK < PREFS_N_IDS, "the retired id keeps its slot inside the record");
+    CK(!settings_persistable(SET_BFH_CLPARK), "★ #70 Carrier Park is retired: not a stored prefs id");
+    CK(menu_set(SET_BFH_CLPARK, 0u) == 0 && menu_set(SET_BFH_CLPARK, 1u) == 0, "★ #70 Carrier Park has no row: menu_set refuses it");
+    { uint32_t v = 9u; CK(!settings_read_one(SET_BFH_CLPARK, &v), "★ #70 Carrier Park has no read"); }
+    for (unsigned k = 0; k < 2u; k++) {          /* k = the value an old record holds in the retired slot */
+        reset_all();
+        memset(&c, 0, sizeof c); c.magic = PREFS_MAGIC; c.ver = PREFS_VER;
+        c.val[SET_PTT_BUSY] = 0u; c.val[SET_BFH_CLPARK] = k; c.crc = prefs_crc(&c);
+        hnv_inject(NVO_PREFS, PREFS_VER, &c, sizeof c);
+        g_ptt_busy = 1u; g_setap_unimpl = 0u;
+        prefs_load();
+        r[k] = g_prefs_rejected; u[k] = g_setap_unimpl;
+        CK(g_prefs_loaded == 1u && g_ptt_busy == 0u, "the record loads (Busy Hold Off applied), slot = %u", k);
+    }
+    CK(r[1] == r[0] && u[1] == u[0], "★★ #70 an old record's Carrier Park On loads exactly as 0 (rejected %u vs %u, "
+       "unimplemented %u vs %u)", r[1], r[0], u[1], u[0]);
+    CK(prefs_save() == 1 && prefs_stored(&t) && t.val[SET_BFH_CLPARK] == 0u,
+       "★★ #70 the next save writes 0 in the retired slot, got %u", t.val[SET_BFH_CLPARK]);
 }
 
 /* TX Lead-in — a radio-wide prefs setting (bfh.h: 0 Off, 1 Full = default), and the resolver of whether an over holds its
@@ -1368,8 +1400,11 @@ static void t_plan_per_channel(void)
        "edit slot 7's plan: 433 added, 440 switched off, 446 on");
     g_bp_term = 6u; g_bp_seq = 0u;
     CK(bpc_put(g_bpc_slot, &g_bp, g_bp_term, g_bp_seq), "store it as slot 7's own");
+    const unsigned tk0 = g_bus.takes;
     CK(chan_select(8) == 1 && !g_bpc_own && g_bp_term == 5u && g_bp.n == 2 && g_bp.r[0].base_kHz == 440000u && g_bp.r[0].on,
        "★ another channel hops ITS plan, the base copy (own %u v%u.%u)", g_bpc_own, g_bp_term, g_bp_seq);
+    CK(g_bus.n == 0 && g_bus.takes > tk0, "★ #179 a channel select installs its plan under g_bus and lets it go (depth %d, takes +%u)",
+       g_bus.n, g_bus.takes - tk0);
     CK(chan_select(7) == 1 && g_bpc_own && g_bp_term == 6u && g_bp_seq == 0u && g_bp.n == 3 && g_bp.r[2].base_kHz == 433000u,
        "★ ...and back: slot 7's OWN plan and version (own %u v%u.%u n %u)", g_bpc_own, g_bp_term, g_bp_seq, g_bp.n);
     CK(!g_bp.r[0].on && g_bp.r[1].on && g_bp.r[2].on && bp_total() == 7u, "★ the switched-off range comes back OFF (N %u)", bp_total());
@@ -1790,7 +1825,7 @@ int main(void)
     t_enc_save_in_call();
     t_sync_rowless_not_rejected();
     t_bfh_conceal();
-    t_b2_switches();
+    t_b2_switches(); t_clpark_retired();
     t_talk_permit();
     t_tx_leadin();
     t_enh_sound(); t_mic_gate();
@@ -1799,6 +1834,7 @@ int main(void)
     t_chan_migrate(); t_chan_slot_for_net(); t_chan_select(); t_chan_edit_writeback(); t_chan_subaudio(); t_chan_txfreq(); t_chan_burstfh(); t_chan_fh(); t_plan_v1_upgrade(); t_plan_edit_left(); t_plan_base_copy(); t_plan_per_channel(); t_plan_wipe(); t_chan_getset(); t_chan_save_slot(); t_chan_debounce_ms(); t_chan_ptt_profile(); t_chan_leave_writeback(); t_chan_takeover(); t_chan_knob(); t_chan_knob_menu();
     t_chan_new_del_name(); t_chan_refusals(); t_chan_wipe_and_wear(); t_chan_console(); t_chan_bench_not_written();
     t_pb_store(); t_pb_heard_hours(); t_pb_label_and_caller(); t_pb_pair_and_advert(); t_pb_join_waits_for_initiator();
+    CK(g_bus.n == 0, "★ #179 every g_bus span closed (depth %d)", g_bus.n);
     if (fails) { printf("settingsstorehost: %d FAILED\n", fails); return 1; }
     printf("settingsstorehost: all checks passed\n");
     return 0;

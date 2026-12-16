@@ -164,13 +164,11 @@ static int settings_read_one(uint8_t id, uint32_t *out)
 #ifndef PREFS_FAULT_SWITCH_READS_LIVE    /* R-C3: settingsstorehost t_b2_switches FAILS with it */
     case SET_RX_NIBGUARD: *out = g_rx_nibguard ? 1u : 0u;        return 1;
     case SET_PTT_BUSY:    *out = g_ptt_busy ? 1u : 0u;           return 1;
-    case SET_BFH_CLPARK:  *out = g_bfh_clpark ? 1u : 0u;         return 1;
     case SET_TALK_PERMIT: *out = g_talk_permit;                  return 1;
     case SET_TX_LEADIN:   *out = g_tx_leadin;                    return 1;   /* the setting, not `hw slotgate` */
 #else
     case SET_RX_NIBGUARD: *out = bfh_flag_of(g_rx_nibguard, g_rx_nibguard_ovr); return 1;
     case SET_PTT_BUSY:    *out = bfh_flag_of(g_ptt_busy, g_ptt_busy_ovr);       return 1;
-    case SET_BFH_CLPARK:  *out = bfh_flag_of(g_bfh_clpark, g_bfh_clpark_ovr);   return 1;
     case SET_TALK_PERMIT: *out = bfh_value_of(g_talk_permit, g_talk_permit_ovr); return 1;
     case SET_TX_LEADIN:   *out = bfh_value_of(g_tx_leadin, g_tx_leadin_ovr);     return 1;
 #endif
@@ -254,8 +252,12 @@ static int settings_persistable(uint8_t id)
     case SET_ECHO_REPLIES: return 1;      /* a user choice (Keys & PTT > Range Replies); replay is a variable write */
 #endif
 #ifndef PREFS_FAULT_SWITCH_NOT_STORED    /* R-C3: settingsstorehost t_b2_switches FAILS with it */
-    case SET_RX_NIBGUARD: case SET_PTT_BUSY: case SET_BFH_CLPARK: case SET_TALK_PERMIT: case SET_TX_LEADIN:
+    case SET_RX_NIBGUARD: case SET_PTT_BUSY: case SET_TALK_PERMIT: case SET_TX_LEADIN:
                           return 1;   /* user choices; replay is a variable write */
+#endif
+    /* SET_BFH_CLPARK (Hopping > Carrier Park) was retired 2026-12-14 (#70): not stored, so the default's 0 below */
+#ifdef PREFS_FAULT_RETIRED_STORED        /* R-C3: settingsstorehost t_clpark_retired FAILS with it */
+    case SET_BFH_CLPARK: return 1;
 #endif
     case SET_PLAN_SEL: case SET_PLAN_BASE: case SET_PLAN_STEP: case SET_PLAN_COUNT: case SET_PLAN_ON:
                          return 0;        /* views of the band plan: it stores itself (NVO_BPS) */

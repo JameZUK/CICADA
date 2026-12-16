@@ -5,6 +5,90 @@ This file lists what each release of CICADA contains, newest first. Versions fol
 one of them was measured into dummy loads or attenuators, with the radios inside a shielded box, and says nothing about on-air behaviour (see the
 [disclaimer](DISCLAIMER.md)).
 
+## 1.3.1 — 2026-12-16 — hopping calls that fade
+
+Fixes for hopping calls and for Send to Net. A burst-hopping call that fades for a moment is now followed and picked up
+again, instead of being lost until the next meeting-channel visit or the next press; a press right at a channel change
+keys on the new channel; Busy Hold no longer holds a press made just after the radio's own channel change; and Send to
+Net reaches radios that lost part of it. **Hopping > Carrier Park is removed.** Nothing has to be paired again, and the
+over-the-air formats are 1.3.0's apart from one addition a 1.3.0 radio skips, so radios can be updated one at a time.
+
+- **A press right at a hopping channel change keys on the new channel.** While hopping, a radio changes channel every
+  8 seconds. A press in the moment around that change could key on the channel the radio was just leaving, and when
+  the change crossed between VHF and UHF it stayed on the old band for the whole of the over's first 1.9 s. The
+  receiving radio, already on the new channel, then missed the end of the over (the call hung on for 2 s) or heard none
+  of it. The press now moves the radio to the new channel first, then keys there. Bench, presses timed 10 to 40 ms
+  before the change: keyed on the right channel 18 times in 18 (before, 16 in 36), the end of the over heard 18 in 18
+  (before, 25 in 36), the over heard 18 in 18 (before, 32 in 36). Presses away from the change are unaffected.
+- **A press just after the radio's own channel change keys at once.** While hopping, a radio changes channel every
+  8 seconds, and for about 0.3 s afterwards the change itself looked like another radio's signal arriving. With
+  **Busy Hold** on, a press in that moment was taken as a press into someone else's call: `Channel busy`, the busy tone,
+  and the radio keyed up to 1.4 s late or, on a short press, not at all. Busy Hold now counts a call only once the radio
+  has confirmed it, as stock's Busy Lock does, so these presses key at once. Bench, presses timed 30 to 170 ms after the
+  radio's own channel change: held 0 times in 9 (before, 17 in 18). A press into another radio's call is still held:
+  11 times in 11 that the radio was receiving that call (before, 24 in 24). **Known cost:** a press in the first ~0.12 s
+  of another radio's call, before the radio has confirmed it, is not held. Stock behaves the same.
+- **A burst-hopping call that fades part-way is followed, not dropped.** When the signal faded for a moment mid-call (a
+  handheld at the edge of range), the receiving radio let the call go at once and waited for the transmitting radio's
+  next visit to the meeting channel, which comes for 1.44 s in every 5.76 s, so even a short fade cost several seconds
+  of the call. The receiver now keeps following the call's hops for 2 seconds after it last heard it and picks the call
+  up again the moment the signal returns. A call that has really ended still ends at once when its end is heard, or
+  after the 2 seconds when the end was lost too. **Hopping > Carrier Park is removed**: it chose the old behaviour, and
+  a radio that had it saved now follows the call too. Bench, with a test build whose transmitter vanishes for a set
+  time 8 s into each 20 s over: a 0.3 s fade cost 0.06 to 0.5 s of the call (before, 3.4 to 8.9 s), a 1.5 s fade cost
+  1.5 s (before, 3.1 to 8.9 s). A fade longer than 2 s is picked up at the call's next meeting-channel visit, and the
+  receiver now remembers where the faded call had got to, so it needs one superframe of the visit to lock back on
+  instead of two. Bench, the transmitter vanishing for 2.9 to 3.6 s: a call that came back 1.08 s into a 1.44 s visit
+  was picked up in that visit 3 times in 4 (before, 0 in 10: it waited about 4.5 s for the next one), and one that came
+  back 0.72 s in had its sound back about 0.4 s sooner (muted 2 to 9 frames, before 25 to 38). The fourth came back in
+  a visit with the 8-second channel change inside it: the receiver stayed on the old meeting channel while the
+  transmitter moved on. A call picked up again now moves with the transmitter. Bench, with that channel change placed
+  inside the visit on purpose: the call was picked up in the visit 6 times in 6 (before, 0 in 12) and kept to the
+  visit's end 5 times in 6. With no fade, and for a new over after a lost end, nothing changed.
+  **Known cost:** when the end of an over is lost and a radio keys again within those 2 seconds, the receiver is still
+  following the old call when the new one starts on the meeting channel, so it misses the new over's start, or all of
+  a short one. Bench, the end lost 0.5 or 0.8 s before the release and the same radio keying again 0.6 or 1.5 s later:
+  the second over was heard whole 2 times in 12 (partly 7, not at all 3), against 18 in 18 before. The two whole ones
+  started after the 2 seconds had run out.
+- **A paired master's plan edit waits for Send to Net.** Before, an edit on the master took effect at once: the master
+  started hopping the new plan while the other radios still hopped the old one, so its Send to Net went out on
+  channels nobody was listening on and the net split. Now the edit is held as a draft, the master keeps hopping the
+  plan the net has, and the Hop Plan page's Send to Net row reads `Not sent`. Send to Net transmits the draft on the
+  net's current channels and only then switches the master to it and saves it. Leaving the page, changing channel or
+  receiving another plan drops the draft and says so. A radio that is not paired works as before. Bench: with the
+  edit held, Send to Net reached the other radio in 6 of 6 tests (before, 1 of 6).
+- **A receiver that misses the end of one transmission catches the next one.** When a radio lost the end of an over
+  while the next over was already starting, its receiver sat idle for up to about half a second, long enough to lose
+  the start of that over: the second message of a Send to Net, or the first words of a quick reply. It now re-arms its
+  receiver after every lost call, as the stock firmware does. Bench: the next over's start was caught in 7 of 8 cases
+  (before, 0 of 11), and radios took a hop plan from 12 of 18 Send to Net transmissions (before, 13 of 46).
+- **A message whose header is lost is still received.** Every data transmission opens with five short preambles that
+  name its sender and who it is for, then a header that names the message. Until now only a radio joining a net could
+  place the blocks of a message whose header it missed; every other radio threw them away, so a lost header cost a
+  whole Send to Net transmission. Every radio now names such a message from the preambles it did hear and keeps the
+  blocks whose check matches that sender. Bench: one radio named 4 messages from their preambles in 4 tests, and the
+  three receiving radios held a new plan after the first Send to Net 11 times in 12 (before, 11 in 18) — a gain not yet
+  large enough to be certain of.
+- **A radio that misses a Send to Net's announcement still takes the plan.** Send to Net sends a short announcement
+  naming the new plan, then the plan itself. A radio that heard the plan but missed the announcement threw the plan
+  away, because nothing in it said which plan it was, and kept the old one until the next Send to Net. The plan's first
+  part now names its own plan, so a radio takes it whether or not the announcement arrived. Bench, with a test build
+  that leaves the announcement out on purpose: radios that heard only the plan took it in 17 of 17 cases (before, 0 of
+  20).
+- **Send to Net sends the plan twice.** Send to Net is not acknowledged, so a radio that lost part of the plan kept the
+  old one until someone pressed Send to Net again. The plan is now sent twice, back to back, and the second copy
+  carries new repair blocks rather than a repeat, so a radio that lost blocks of the first copy completes the plan from
+  the two together. A radio that already took the plan from the first copy does not take it again. Each part of the
+  plan adds about 1.5 seconds of transmitting; the bench's plan is one part. Bench, with a test build that damages the
+  first copy on purpose: radios took the plan from the first Send to Net in 18 of 18 cases (before, 0 of 18).
+- **Fixed: a hopping master could tune to 0 kHz just after Send to Net.** The hop schedule read the number of channels
+  from the old plan and the channel itself from the new one at the instant the new plan was installed, found no
+  channel, and asked the receiver to tune to nothing (fault E-0303, "retune did not lock"). Every change to the hop
+  plan now waits for the radio's own hop step, so the step always reads one whole plan; and if the step ever finds no
+  channel it stays where it is for that moment and records the new fault E-0A01 instead of retuning. Bench, with a
+  test build that holds the hop step open while Send to Net installs the plan, so the two collide every time: the
+  master tuned to 0 kHz in 0 of 4 tests (before, 4 of 4), and every radio took the plan in all 8.
+
 ## 1.3.0 — 2026-12-09 — error-corrected data transport
 
 Every data transmission (control messages, pairing and join frames, and the post-quantum key) now carries a check on

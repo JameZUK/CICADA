@@ -67,12 +67,14 @@ static uint8_t  g_hseed[32];
 static const uint8_t *ckey(void){ return g_hseed; }
 static uint32_t g_host_net = (440000u << 4) | 1u;   /* voice.inc.c hop_net(): the selected channel's net (kHz << 4 | Cc) */
 static uint32_t hop_net(void){ return g_host_net; }
-/* bandplan_store.inc.c bp_blob: the channel net (LE), then bp_serialise — the bytes the digest covers */
-static uint32_t bp_blob(uint8_t *out, uint32_t max){
+/* bandplan_store.inc.c bp_blob_of: the channel net (LE), then bp_serialise_of — the bytes the digest covers; of a given plan
+ * (the live one, or a master's draft on its Send to Net, #111) */
+static uint32_t bp_blob_of(const bandplan_t *p, uint8_t *out, uint32_t max){
     if(max < 4u) return 0u;
     const uint32_t net = hop_net(); out[0] = (uint8_t)net; out[1] = (uint8_t)(net >> 8); out[2] = (uint8_t)(net >> 16); out[3] = (uint8_t)(net >> 24);
-    return 4u + bp_serialise(out + 4u, max - 4u);
+    return 4u + bp_serialise_of(p, out + 4u, max - 4u);
 }
+static uint32_t bp_blob(uint8_t *out, uint32_t max){ return bp_blob_of(&g_bp, out, max); }
 static uint32_t g_dmr_tg = 1, g_dmr_id = 0x100;
 static uint32_t k_ticks, g_menu_ms;
 static int      g_hop_mode;
@@ -87,10 +89,18 @@ static int  ctlb_send_arq_upto(const uint8_t *m, unsigned n, uint32_t to, uint8_
     if (g_capture) air_capture(m, n); return 1; }
 /* the group sends (the registry's pages, a grant) are recorded by type, in order */
 static uint8_t g_grp_type[16]; static unsigned g_grp_n; static uint8_t g_grp_msg[4][AESFH_CTRL_MAX]; static unsigned g_grp_len[4];
+static int g_grp_fail;   /* 1 = the group send fails (no airing) */
 static int  ctlb_tx_message(const uint8_t *m, unsigned n, uint32_t tg, uint32_t id, int g){ (void)tg;(void)id;(void)g;
+    if (g_grp_fail) return 0;
     if (g_grp_n < 4u) { memcpy(g_grp_msg[g_grp_n], m, n); g_grp_len[g_grp_n] = n; }
     if (g_grp_n < 16u) g_grp_type[g_grp_n] = m[0];
     g_grp_n++; return 1; }
+/* a one-shot message aired twice (#176, ctl_burst_tx.inc.c: same N(S), the second airing fresh parity — ctlbursttxhost proves
+ * the airings): recorded as ONE group send, marked twice, so the send order reads as before */
+static uint8_t g_grp_twice[16];
+static int  ctlb_tx_message_twice(const uint8_t *m, unsigned n, uint32_t tg, uint32_t id, int g){
+    const unsigned i = g_grp_n; const int r = ctlb_tx_message(m, n, tg, id, g);
+    if (r && i < 16u) g_grp_twice[i] = 1u; return r; }
 static int  ctlb_key_begin(void){ return 1; }
 static void ctlb_key_end(void){}
 static uint32_t g_joining_src;                           /* 0 = not in a pairing as joiner */
@@ -144,6 +154,16 @@ static void puthex32(uint32_t v){ (void)v; }
 static uint32_t seed_kcv(const uint8_t s[32]){ return dfu_crc32(s, 32u); }
 static int radio_cfg_stored_seed_differs(void){ return 0; }   /* radio_cfg.inc.c: the key in use is the stored one */
 #include "net_reg.inc.c"
+/* #179: the hop set changes under g_bus (re-entrant on the radio): a depth and a count of takes here, so a test can see
+ * the span was taken — and closed (depth back to 0) — around a hop-set change */
+typedef struct { int n; unsigned takes; } k_mutex;
+static k_mutex g_bus;
+static void k_mutex_lock(k_mutex *m)   { m->n++; m->takes++; }
+static void k_mutex_unlock(k_mutex *m) { m->n--; }
+/* the one edit + the draft (plan_edit.inc.c, real — #111): Send to Net airs a held draft and installs it after the airing */
+static uint32_t g_hop_ctr;
+static int g_rid_busy; static int rid_busy(void){ return g_rid_busy; }
+#include "plan_edit.inc.c"
 #include "bandplan_wire.inc.c"
 
 /* ---- the air: what the initiator's real bpw_advert_to/bpw_push_to emit, captured at the transport ---- */
@@ -275,9 +295,11 @@ static void t_undo_restores(void)
     side_t j = { 2, 40, 1 }; set_side(j, 0x100u, 0); g_bp.r[0].base_kHz = 445000u; g_hop_mode = 0; g_fh_last_ctr = 7u;
     bpw_pair_snapshot();
     g_joining_src = INIT_ID; g_ctlb_rx.src = INIT_ID; g_bpw_have = 0;
+    const unsigned tk0 = g_bus.takes;
     for (unsigned i = 0; i < g_air_n; i++)
         (void)bpw_rx_ctl(i == 0 ? AESFH_CT_CFG_ADVERT : AESFH_CT_CFG_CHUNK, 2u, g_air[i], g_air_len[i]);
     CK(plan_is(430000u) && g_hop_mode == 1, "C7 setup: the joiner did not adopt");
+    CK(g_bus.n == 0 && g_bus.takes > tk0, "★ #179 the adoption took g_bus and let it go (depth %d, takes +%u)", g_bus.n, g_bus.takes - tk0);
     CK(g_fh_last_ctr == 0xFFFFFFFFu, "★ #38 F5 the adoption invalidates the landing — the next tick re-lands on the new set (%u)", g_fh_last_ctr);
     bpw_pair_restore();
     CK(plan_is(445000u) && g_ms.term == 2 && g_ms.is_master && g_bp_seq == 40 && g_hop_mode == 0,
@@ -666,6 +688,7 @@ static void hearer(int term, int seq, int master)
     side_t h = { term, seq, master }; set_side(h, 0x100u, 0);
     g_bpw_pair_adopt = 0; g_bpw_pair_refused = 0; g_bpw_have = 0; g_joining_src = 0u; g_ctlb_rx.src = INIT_ID;
     g_bpw_push_due = 0; g_pend.pending = 0;
+    g_bpw_adv_seen_ver = 0u; g_bpw_adv_seen_dig = 0u;   /* a hearer that has judged no advert yet (#175) */
 }
 /* #119: a master that hears a higher term steps down AND saves it at once — what a reload (or a reboot) reads back is a
  * slave, before the new master's plan has arrived */
@@ -716,6 +739,152 @@ static void t_adopt_demotes(void)
     CK(g_ms.is_master, "#120 a plan naming no master demotes no one (master %u)", g_ms.is_master);
 }
 
+/* #111: Send to Net from a master in a net airs its DRAFT on the plan the slaves hop — under the version it then saves —
+ * and only after that airing does the master switch; a slave hearing it adopts the draft. A failed airing switches nothing
+ * and keeps the draft. A channel with no plan yet: its first plan is a draft too, and the empty-plan return still sends it.
+ * Mutants: BPW_FAULT_DRAFT_NOT_INSTALLED, BPW_FAULT_FIRST_DRAFT_STUCK. */
+static void send_ready(void)
+{
+    g_bpw_net_due = 0u; g_bpw_ho = 0; g_bpw_pair_due = 0; g_bpw_grant_due = 0; g_bpw_adv_due = 0; g_pend.pending = 0;
+    g_grp_n = 0u; g_grp_fail = 0; g_saves = 0; g_warns_n = 0; g_bpc_slot = 0;
+    memset(&g_bp_draft, 0, sizeof g_bp_draft); g_bp_drafts_sent = 0u;
+}
+static void t_send_draft(void)
+{
+    side_t m = { 3, 10, 1 };
+    send_ready(); set_side(m, INIT_ID & 0xFFFFu, 0);
+    CK(plan_edit(PLAN_ED_DEL, 5u, 0) == BP_OK, "the master deletes a range");
+    CK(g_bp.n == 6u && plan_draft_held() && plan_shown()->n == 5u, "★ #111 it is a draft: the live plan keeps 6 ranges (%u)", g_bp.n);
+    CK(bpw_net_request() == 1, "Send to Net requested");
+    const unsigned tk0 = g_bus.takes;
+    bpw_service(g_menu_ms);
+    CK(g_bus.n == 0 && g_bus.takes > tk0, "★ #179 Send to Net's install took g_bus and let it go (depth %d, takes +%u)", g_bus.n, g_bus.takes - tk0);
+    CK(g_grp_n == 3u && g_grp_type[0] == AESFH_CT_CFG_ADVERT && g_grp_type[1] == AESFH_CT_CFG_CHUNK && g_grp_type[2] == AESFH_CT_CFG_CHUNK,
+       "★ #111 the draft aired: advert + 2 chunks (%u sends)", g_grp_n);
+    CK(g_bp.n == 5u && g_bp_term == 3u && g_bp_seq == 11u && !plan_draft_held() && g_bp_drafts_sent == 1u,
+       "★ #111 ...and only then the master switched to it, as v%u.%u (want 3.11, n %u)", g_bp_term, g_bp_seq, g_bp.n);
+    CK(g_saves == 1 && g_hop_ctr == 0u && g_fh_last_ctr == 0xFFFFFFFFu && g_bpw_net_due == 0u, "★ #111 saved once and re-landed (saves %d)", g_saves);
+    /* the slave, still on the plan the master hopped until the airing, hears it */
+    unsigned n = g_grp_n; uint8_t msg[3][AESFH_CTRL_MAX]; unsigned len[3];
+    for (unsigned i = 0; i < n && i < 3u; i++) { memcpy(msg[i], g_grp_msg[i], g_grp_len[i]); len[i] = g_grp_len[i]; }
+    hearer(3, 10, 0);
+    for (unsigned i = 0; i < n && i < 3u; i++) (void)bpw_rx_ctl(i == 0 ? AESFH_CT_CFG_ADVERT : AESFH_CT_CFG_CHUNK, 2u, msg[i], len[i]);
+    CK(g_bp.n == 5u && g_bp_term == 3u && g_bp_seq == 11u,
+       "★ #111 the slave adopts the draft at the version it aired under (n %u v%u.%u)", g_bp.n, g_bp_term, g_bp_seq);
+
+    /* not firing: an airing that fails switches nothing, keeps the draft, and says so */
+    send_ready(); set_side(m, INIT_ID & 0xFFFFu, 0);
+    (void)plan_edit(PLAN_ED_DEL, 5u, 0); (void)bpw_net_request(); g_grp_fail = 1; bpw_service(g_menu_ms);
+    CK(g_bp.n == 6u && g_bp_seq == 10u && plan_draft_held() && g_saves == 0 && g_warns_n == 1u,
+       "★ #111 a failed airing leaves the master on the net's plan, the draft held (n %u seq %u saves %d warns %u)",
+       g_bp.n, g_bp_seq, g_saves, g_warns_n);
+
+    /* a pairing awaiting its answer: the send waits, still due, nothing aired */
+    send_ready(); set_side(m, INIT_ID & 0xFFFFu, 0);
+    (void)plan_edit(PLAN_ED_DEL, 5u, 0); (void)bpw_net_request(); g_pend.pending = 1; bpw_service(g_menu_ms);
+    CK(g_grp_n == 0u && g_bpw_net_due && plan_draft_held() && g_bp.n == 6u, "#111 a pending pairing holds the send (still due)");
+    g_pend.pending = 0;
+
+    /* the first plan of a channel that has none: a draft, and the empty-plan return still sends it */
+    send_ready(); set_side(m, INIT_ID & 0xFFFFu, 0); memset(&g_bp, 0, sizeof g_bp);
+    const bp_range_t r = { 440000u, 25000u, 40u, 1u, 0u };
+    CK(plan_edit(PLAN_ED_ADD, 0u, &r) == BP_OK && g_bp.n == 0u && plan_draft_held(), "the first plan is a draft");
+    (void)bpw_net_request(); bpw_service(g_menu_ms);
+    CK(g_grp_n >= 2u && g_bp.n == 1u && g_bp.r[0].base_kHz == 440000u && g_hop_mode == 1,
+       "★ #111 the first plan of an empty channel is sent and installed (sends %u, n %u, hop %d)", g_grp_n, g_bp.n, g_hop_mode);
+}
+
+/* #175: a Send to Net's first chunk names its own plan, so a member that lost the advert's over still adopts the plan from
+ * the chunks — through the advert's own handler (the net check included). The advert-and-chunks case is unchanged, and an
+ * individual push (ARQ: a peer's older advert, the pairing handover) stays advert-first: its chunks alone are still dropped.
+ * Mutants: BPW_FAULT_CHUNK_UNNAMED (the receiver ignores the announcement — what a v1.3.0 member does: it still adopts
+ * with the advert, and loses the plan without it), BPW_FAULT_NAMED_ON_ARQ (an individual push's chunks change too),
+ * BPW_FAULT_NAMED_AFTER_ADVERT (a chunk re-runs the handler for a blob whose advert was heard), BPW_FAULT_SEEN_BEFORE_NET
+ * (another net's advert counts as this blob's). */
+static void t_chunk_names_its_plan(void)
+{
+    side_t m = { 3, 10, 1 };
+    uint8_t msg[3][AESFH_CTRL_MAX]; unsigned len[3], n;
+    /* the master sends its live plan to the net: advert + chunks, the first chunk carrying the announcement */
+    send_ready(); set_side(m, INIT_ID & 0xFFFFu, 0); g_bp.r[5].base_kHz = 470000u;   /* an edit the slaves do not have */
+    CK(bpw_net_request() == 1, "Send to Net requested"); bpw_service(g_menu_ms);
+    n = g_grp_n;
+    CK(n == 3u && g_grp_type[0] == AESFH_CT_CFG_ADVERT && g_grp_type[1] == AESFH_CT_CFG_CHUNK && g_grp_type[2] == AESFH_CT_CFG_CHUNK,
+       "#175 a 6-range plan is still advert + 2 chunks to the net (%u sends)", n);
+    for (unsigned i = 0; i < n && i < 3u; i++) { memcpy(msg[i], g_grp_msg[i], g_grp_len[i]); len[i] = g_grp_len[i]; }
+
+    /* firing: the advert's over lost — the chunks alone */
+    hearer(3, 9, 0); g_bpw_ver = 0u; g_bpw_total = 0u;
+    uint32_t named0 = g_bpw_named, adv0 = g_bpw_adv_rx;
+    for (unsigned i = 1; i < n; i++) (void)bpw_rx_ctl(AESFH_CT_CFG_CHUNK, 2u, msg[i], len[i]);
+    CK(g_bp_term == 3u && g_bp_seq == 10u && g_bp.r[5].base_kHz == 470000u,
+       "★ #175 a member that lost the advert adopts the plan from the chunks (v%u.%u, r5 %u)", g_bp_term, g_bp_seq, g_bp.r[5].base_kHz);
+    CK(g_bpw_named == named0 + 1u && g_bpw_adv_rx == adv0, "★ #175 named +%u (want +1), adverts +%u (want +0)",
+       g_bpw_named - named0, g_bpw_adv_rx - adv0);
+    CK(!g_ms.is_master && g_ms.master_id == (INIT_ID & 0xFFFFu), "#175 ...and follows the master the chunk named (master %04x)", g_ms.master_id);
+
+    /* not firing: the advert heard — the chunk need not name anything */
+    hearer(3, 9, 0); g_bpw_ver = 0u; g_bpw_total = 0u; named0 = g_bpw_named;
+    for (unsigned i = 0; i < n; i++) (void)bpw_rx_ctl(i == 0 ? AESFH_CT_CFG_ADVERT : AESFH_CT_CFG_CHUNK, 2u, msg[i], len[i]);
+    CK(g_bp_seq == 10u && g_bp.r[5].base_kHz == 470000u && g_bpw_named == named0,
+       "#175 with its advert the plan is adopted as before, nothing named (seq %u, named +%u)", g_bp_seq, g_bpw_named - named0);
+    /* not firing: a member that already holds the plan hears the advert (which names no blob for it) and its chunks — the
+     * advert's handler has judged this blob, the chunk does not run it again */
+    g_bpw_ver = 0u; g_bpw_total = 0u; g_bpw_have = 0; named0 = g_bpw_named; adv0 = g_bpw_adv_rx;
+    for (unsigned i = 0; i < n; i++) (void)bpw_rx_ctl(i == 0 ? AESFH_CT_CFG_ADVERT : AESFH_CT_CFG_CHUNK, 2u, msg[i], len[i]);
+    CK(g_bp_seq == 10u && g_bpw_adv_rx == adv0 + 1u && g_bpw_named == named0,
+       "★ #175 a member holding the plan: its advert heard, the chunk named nothing (seq %u, adverts +%u, named +%u)",
+       g_bp_seq, g_bpw_adv_rx - adv0, g_bpw_named - named0);
+
+    /* the announcement is the advert's: another channel's plan, named by its chunk, is left alone */
+    hearer(3, 9, 0); g_bpw_ver = 0u; g_bpw_total = 0u;
+    const uint32_t net_keep = g_host_net; uint32_t other0 = g_bpw_othernet; g_host_net = (446000u << 4) | 1u;
+    for (unsigned i = 1; i < n; i++) (void)bpw_rx_ctl(AESFH_CT_CFG_CHUNK, 2u, msg[i], len[i]);
+    g_host_net = net_keep;
+    CK(g_bp_seq == 9u && g_bp.r[5].base_kHz != 470000u && g_bpw_othernet == other0 + 1u,
+       "★ #175 a chunk naming another channel's plan is not taken (seq %u, other-net +%u)", g_bp_seq, g_bpw_othernet - other0);
+
+    /* another net's advert for a blob of the same version (two nets' versions can be equal) does not stand in for this net's
+     * lost one: here the strongest case, the very same advert heard while on another channel net, then the chunks alone */
+    hearer(3, 9, 0); g_bpw_ver = 0u; g_bpw_total = 0u; other0 = g_bpw_othernet; named0 = g_bpw_named;
+    g_host_net = (446000u << 4) | 1u;
+    (void)bpw_rx_ctl(AESFH_CT_CFG_ADVERT, 2u, msg[0], len[0]);
+    g_host_net = net_keep;
+    for (unsigned i = 1; i < n; i++) (void)bpw_rx_ctl(AESFH_CT_CFG_CHUNK, 2u, msg[i], len[i]);
+    CK(g_bpw_othernet == other0 + 1u && g_bpw_named == named0 + 1u && g_bp_seq == 10u,
+       "★ #175 another net's advert of the same version left this net's chunk to name its plan (other-net +%u, named +%u, seq %u)",
+       g_bpw_othernet - other0, g_bpw_named - named0, g_bp_seq);
+
+    /* an individual push (ARQ, advert first and resent until ACKed) is unchanged: its chunks alone name nothing */
+    set_side(m, INIT_ID & 0xFFFFu, 0); g_bp.r[5].base_kHz = 470000u;
+    g_air_n = 0; g_capture = 1; CK(bpw_push_to(0x100u) == 1, "individual push built"); g_capture = 0;
+    hearer(3, 9, 0); g_bpw_ver = 0u; g_bpw_total = 0u; named0 = g_bpw_named;
+    for (unsigned i = 0; i < g_air_n; i++) (void)bpw_rx_ctl(AESFH_CT_CFG_CHUNK, 2u, g_air[i], g_air_len[i]);
+    CK(g_bp_seq == 9u && g_bpw_named == named0,
+       "★ #175 an individual push's chunks changed: they named a plan with no advert (seq %u, named +%u)", g_bp_seq, g_bpw_named - named0);
+}
+
+/* #176: a Send to Net's chunks are aired twice (ctlb_tx_message_twice), its advert once; an individual push (ARQ) is not.
+ * Mutant: BPW_FAULT_CHUNK_ONCE. */
+static void t_chunk_aired_twice(void)
+{
+    side_t m = { 3, 10, 1 };
+    send_ready(); set_side(m, INIT_ID & 0xFFFFu, 0); g_bp.r[5].base_kHz = 470000u;
+    g_grp_n = 0u; memset(g_grp_twice, 0, sizeof g_grp_twice);
+    CK(bpw_net_request() == 1, "Send to Net requested"); bpw_service(g_menu_ms);
+    unsigned twice = 0u, chunks = 0u; int advert_once = 1;
+    for (unsigned i = 0; i < g_grp_n && i < 16u; i++) {
+        if (g_grp_type[i] == AESFH_CT_CFG_CHUNK) { chunks++; twice += g_grp_twice[i]; }
+        if (g_grp_type[i] == AESFH_CT_CFG_ADVERT && g_grp_twice[i]) advert_once = 0;
+    }
+    CK(chunks == 2u && twice == chunks, "★ #176 every Send to Net chunk aired twice (%u of %u)", twice, chunks);
+    CK(advert_once, "#176 the advert is aired once");
+    const unsigned arq0 = g_arq_n, grp0 = g_grp_n;
+    set_side(m, INIT_ID & 0xFFFFu, 0);
+    CK(bpw_push_to(0x100u) == 1 && g_grp_n == grp0 && g_arq_n > arq0,
+       "#176 an individual push stays ARQ, nothing on the group send (%u ARQ sends, %u group)", g_arq_n - arq0, g_grp_n - grp0);
+}
+
 int main(void)
 {
     for (unsigned i = 0; i < 32; i++) g_hseed[i] = (uint8_t)(0x5A ^ i);
@@ -730,6 +899,10 @@ int main(void)
     t_reg_wire(); t_grant_carries_registry(); t_join_push(); t_reg_bcast();
     t_join_files_by_net();
     t_grant_needs_plan(); t_stepdown_saved(); t_adopt_demotes();
+    t_send_draft();
+    t_chunk_names_its_plan();
+    t_chunk_aired_twice();
+    CK(g_bus.n == 0, "★ #179 every g_bus span closed (depth %d)", g_bus.n);
     printf("bpwrxhost: %s (%d failure%s)\n", fails ? "FAIL" : "PASS", fails, fails == 1 ? "" : "s");
     return fails ? 1 : 0;
 }

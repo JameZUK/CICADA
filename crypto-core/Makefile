@@ -276,7 +276,7 @@ test_burst_fh: $(CORE) $(VOICE) voice_session.h mi.h derive.h test_burst_fh.c
 # (3) a concealment that marks without checking the nibble.
 .PHONY: test_burst_fh_faultinject
 test_burst_fh_faultinject: $(CORE) $(VOICE) voice_session.h mi.h derive.h test_burst_fh.c
-	@for d in '-DLBL_BFH="AESFH/hop/v1"' '-DAESFH_BFH_RV_LEN=3u' '-DAESFH_BFH_RV_LEN=2u' '-DAESFH_CONCEAL_NOCHECK' '-DAESFH_SKIP_NOOP' '-DAESFH_CONCEAL_ONE_SLOT' '-DAESFH_V3_NIB_TRUST_ALL' '-DAESFH_V3_NIB_TRUST_NONE'; do \
+	@for d in '-DLBL_BFH="AESFH/hop/v1"' '-DAESFH_BFH_RV_LEN=3u' '-DAESFH_BFH_RV_LEN=2u' '-DAESFH_CONCEAL_NOCHECK' '-DAESFH_SKIP_NOOP' '-DAESFH_CONCEAL_ONE_SLOT' '-DAESFH_V3_NIB_TRUST_ALL' '-DAESFH_V3_NIB_TRUST_NONE' '-DAESFH_V3_FAULT_EXPECT_IGNORED' '-DAESFH_V3_FAULT_EXPECT_TRUSTS_ANY'; do \
 		$(CC) $(CFLAGS) "$$d" $(CORE) $(VOICE) test_burst_fh.c -o test_burst_fh_fi || { echo "  FAULT-INJECT BROKEN: $$d does not compile (#38 G1)"; exit 1; }; \
 		if ./test_burst_fh_fi >/dev/null 2>&1; then \
 			echo "  FAULT-INJECT FAILED: $$d still passed — that check is not load-bearing"; rm -f test_burst_fh_fi; exit 1; \

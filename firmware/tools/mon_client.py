@@ -41,14 +41,35 @@ class _SerialSock:
     recv raises socket.timeout on a read-timeout (matching socket semantics the drain/cmd loops expect)
     instead of returning b"" (serial's default). Used for direct /dev/ttyACM* access — no socat bridge.
     Requires pyserial (pip install pyserial)."""
+    first_at = None                           # host time the last recv's FIRST byte arrived (the wire log's stamp)
+    _t = time                                 # the clock (a selftest swaps in a fake one)
+
     def __init__(self, port, baud=115200):
         import serial as _serial
         self.ser = _serial.Serial(port, baud, timeout=0.4)
     def sendall(self, b): self.ser.write(b)
     def recv(self, n):
-        r = self.ser.read(n)
+        # pyserial's read(n) returns at n bytes or at its WHOLE timeout, so a reply shorter than n came back 0.4 s after
+        # the read began, and the wire log stamped it there: a lab port's first reply logged a median 0.402 s after its
+        # command (a Pi radio's, through ssh: 0.009 s), which read as a 0.39 s clock skew between two radios that agreed
+        # to 8 ms (#201). So the first byte is read alone (it returns when it arrives, and its time is kept for the log),
+        # then the rest is collected up to the SAME deadline: what the caller gets, and when, is unchanged.
+        T = self._t
+        to = self.ser.timeout
+        end = None if to is None else T.monotonic() + to
+        r = self.ser.read(1)
         if not r: raise socket.timeout()      # mimic socket timeout so drain/cmd loops catch it
-        return bytes(r)
+        self.first_at = T.time()
+        r = bytes(r)
+        while len(r) < n:
+            k = self.ser.in_waiting
+            if k:
+                r += bytes(self.ser.read(min(k, n - len(r))))
+            elif end is None or T.monotonic() < end:
+                T.sleep(0.002)
+            else:
+                break
+        return r
     def settimeout(self, t): self.ser.timeout = t
     def close(self):
         try: self.ser.close()
@@ -159,7 +180,10 @@ class _WireLog:
     command bytes left the host, whether the radio echoed them, or what arrived when. This can.
     Enabled by MON_WIRELOG=<dir> (benchctl sets it to the run dir, so every run carries its own wire):
     appends `<UTC hh:mm:ss.mmm> <conn#> <endpoint> > or < <repr(bytes)>` to <dir>/wire.log. A chunk over
-    512 B (a dfu page) is logged as its length + head, so an image transfer cannot bloat the run dir."""
+    512 B (a dfu page) is logged as its length + head, so an image transfer cannot bloat the run dir.
+    A `<` line from a local port is stamped when its FIRST byte arrived (_SerialSock.first_at), not when the read returned
+    (up to its 0.4 s timeout later, #201), so lines of two connections can sit out of time order by up to that much: sort
+    by the stamp, never by the line order, when comparing radios."""
     _n = [0]
 
     def __init__(self, inner, endpoint, d):
@@ -182,10 +206,15 @@ class _WireLog:
             self._line(self._eof_t, "<", "<EOF> x%d more (last %s)" % (self._eofs - 1, self._eof_t))
         self._eofs = 0
 
-    def _w(self, way, b):
+    @staticmethod
+    def _at(t):
+        import datetime
+        return datetime.datetime.fromtimestamp(t, datetime.timezone.utc).strftime("%H:%M:%S.%f")[:-3]
+
+    def _w(self, way, b, at=None):
         self._eof_flush()
         body = repr(bytes(b)) if len(b) <= 512 else "%d B %r..." % (len(b), bytes(b[:48]))
-        self._line(self._now(), way, body)
+        self._line(self._now() if at is None else self._at(at), way, body)
 
     def _line(self, t, way, body):
         import os
@@ -203,7 +232,7 @@ class _WireLog:
     def recv(self, n):
         d = self.inner.recv(n)       # socket.timeout propagates unlogged: silence is not an event
         if d:
-            self._w("<", d)
+            self._w("<", d, getattr(self.inner, "first_at", None))   # stamped when it ARRIVED where the port knows (#201)
             return d
         # AN EMPTY READ IS LOGGED ONCE PER RUN. A remote (ssh) endpoint whose pipe has closed returns b''
         # at once, and the caller's poll spins on it: a DFU flash through a remote host wrote 7,662,874 `<EOF>` lines
@@ -447,8 +476,11 @@ class Mon:
     def abort(self, n=6, gap=0.35):
         """Break the monitor out of a long-running loop: BARE abort bytes, NO newline.
 
-        io_abort_requested() consumes ONE byte per call and returns true only for
-        ESC/q/Q/^C/^D. Two consequences that a plain `cmd("q")` gets wrong, both observed on the bench:
+        Inside a console command, io_abort_requested() consumes ONE byte per call and returns true only
+        for ESC/q/Q/^C/^D. Outside one (an over keyed from the prompt: the button, `ptt sim`, an echo
+        answer) it reads nothing byte by byte: it ends the over only on a stop key found anywhere in the
+        queue, taking that key and what was queued ahead of it, and leaves any other input for the prompt
+        (#166). Two consequences that a plain `cmd("q")` gets wrong, both observed on the bench:
           - `cmd()` appends "\n". In a nested loop the 'q' aborts the INNER wait and the NEWLINE is
             then what the OUTER loop's abort check reads — it is not an abort char, so the outer loop
             keeps going. The newline actively defeats the abort.
@@ -710,6 +742,64 @@ def _selftest_wirelog(old=False):
     return fails
 
 
+def _selftest_serialstamp(old=False):
+    """#201: a local port's reply is stamped when its first byte ARRIVED, not when pyserial's read gave up waiting for
+    more, and the caller still gets the same bytes at the same instant. The fake port models pyserial's read(n): it
+    returns at n bytes or at its whole timeout. old=True puts the older recv back (one read(n)) and MUST fail (R-C3)."""
+    import tempfile, os
+    clk = {"t": 1000.0}
+
+    class _T:
+        @staticmethod
+        def monotonic(): return clk["t"]
+        @staticmethod
+        def time(): return clk["t"]
+        @staticmethod
+        def sleep(s): clk["t"] += s
+
+    class _Port:                                 # 10 bytes land 10 ms after the read starts; nothing more
+        timeout = 0.4
+        def __init__(self): self.at, self.buf, self.fed = None, b"", False
+        def _feed(self):
+            if not self.fed and clk["t"] >= self.at: self.buf, self.fed = b"0123456789", True
+        @property
+        def in_waiting(self): self._feed(); return len(self.buf)
+        def read(self, n):
+            end = clk["t"] + self.timeout
+            if self.at is None: self.at = clk["t"] + 0.010
+            while len(self.buf) < n and clk["t"] < end:
+                clk["t"] = min(end, max(clk["t"] + 0.001, self.at if not self.fed else end)); self._feed()
+            out, self.buf = self.buf[:n], self.buf[n:]
+            return out
+
+    fails = 0
+    def ck(cond, what):
+        nonlocal fails
+        print("  %s  %s" % ("ok  " if cond else "FAIL", what)); fails += 0 if cond else 1
+    s = _SerialSock.__new__(_SerialSock); s.ser = _Port(); s._t = _T
+    if old:                                      # the older recv, kept here only as the fault to inject
+        def recv(n, _s=s):
+            r = _s.ser.read(n)
+            if not r: raise socket.timeout()
+            return bytes(r)
+        s.recv = recv
+    keep = _WireLog._now
+    _WireLog._now = staticmethod(lambda: _WireLog._at(clk["t"]))      # the log's own clock = the fake one
+    try:
+        with tempfile.TemporaryDirectory() as d:
+            w = _WireLog(s, "/dev/ttyTEST", d)
+            got = w.recv(4096); t_ret = clk["t"]
+            w.close()
+            lines = [l for l in open(os.path.join(d, "wire.log")).read().splitlines() if " < b'0123456789'" in l]
+    finally:
+        _WireLog._now = keep
+    ck(got == b"0123456789", "the caller gets the reply's bytes")
+    ck(abs(t_ret - 1000.4) < 0.003, "the caller gets them when it did before (the read's 0.4 s deadline)")
+    ck(len(lines) == 1 and lines[0].startswith(_WireLog._at(1000.010)),
+       "wire.log stamps the reply at its arrival (+10 ms), not at the deadline: %s" % (lines[0][:12] if lines else "no line"))
+    return fails
+
+
 def main(argv):
     if len(argv) == 2 and argv[1] == "--selftest":
         print("mon_client --selftest — reply framing, from wire-captured bytes:")
@@ -768,12 +858,18 @@ def _selftest_main():
         w = _selftest_wirelog()
         print(" fault injection (the older logger, one line per EOF, must FAIL):")
         wo = _selftest_wirelog(old=True)
-        if f == 0 and g > 0 and h > 0 and hh > 0 and hs > 0 and bw > 0 and w == 0 and wo > 0:
-            print("mon_client selftest: PASS (%d + %d + %d + %d + %d + %d injected failure(s) detected)" % (g, h, hh, hs, bw, wo))
+        print(" wire log: a local port's reply stamped at its arrival, delivered at the same instant (#201):")
+        ss = _selftest_serialstamp()
+        print(" fault injection (the older recv, one read(n) stamped at its timeout, must FAIL):")
+        so = _selftest_serialstamp(old=True)
+        if f == 0 and g > 0 and h > 0 and hh > 0 and hs > 0 and bw > 0 and w == 0 and wo > 0 and ss == 0 and so > 0:
+            print("mon_client selftest: PASS (%d + %d + %d + %d + %d + %d + %d injected failure(s) detected)"
+                  % (g, h, hh, hs, bw, wo, so))
             return 0
-        print("mon_client selftest: FAILED (real %d+%d failures, injections %s/%s/%s/%s/%s/%s)" % (f, w, "caught" if g else "NOT caught",
+        print("mon_client selftest: FAILED (real %d+%d+%d failures, injections %s/%s/%s/%s/%s/%s/%s)" % (f, w, ss,
+              "caught" if g else "NOT caught",
               "caught" if h else "NOT caught", "caught" if hh else "NOT caught", "caught" if hs else "NOT caught",
-              "caught" if bw else "NOT caught", "caught" if wo else "NOT caught")); return 1
+              "caught" if bw else "NOT caught", "caught" if wo else "NOT caught", "caught" if so else "NOT caught")); return 1
 
 
 def _main(argv):

@@ -38,6 +38,22 @@ COPY_DIRS = [("firmware", "blink"), ("crypto-core",), ("bench",), ("docs",),
 PARENTS = [(), (private_ref.PRIVATE_DIR,), ("firmware",)]
 
 
+def _copytree_present(src, dst, copy_function=shutil.copy2):
+    """shutil.copytree, except that an entry DELETED after copytree listed it is skipped instead of failing the mirror.
+    Under the parallel `make -k` other targets create and remove scratch files in the very trees mirrored here
+    (crypto-core's fault-inject loops write test_<x>_fi and its .log, then rm them): copytree listed one, it vanished,
+    and an unrelated gate's proof FAILED with "No such file" (2026-12-15, check_bandplan_wire, on
+    crypto-core/test_timesync_fi.log). A file that vanishes mid-build is a build artefact, never a tracked source. Every
+    other error - a source that still exists but could not be copied, a destination that could not be written - still
+    raises. `copy_function` is only for the selftest, which deletes a file at the moment copytree reaches it."""
+    try:
+        shutil.copytree(src, dst, copy_function=copy_function)
+    except shutil.Error as e:
+        real = [x for x in e.args[0] if not (isinstance(x, tuple) and len(x) == 3 and not os.path.lexists(x[0]))]
+        if real:
+            raise shutil.Error(real)
+
+
 def _mirror(gate_path):
     """A temp tree the gate will believe is the repo. Returns (tmpdir, gate_copy_path, mon_copy)."""
     d = tempfile.mkdtemp(prefix="gateproof_")
@@ -49,12 +65,12 @@ def _mirror(gate_path):
             shutil.copy(os.path.join(HERE, f), tools)
     mon = os.path.join(d, "firmware", "monitor")
     os.makedirs(os.path.dirname(mon), exist_ok=True)
-    shutil.copytree(MON, mon)
+    _copytree_present(MON, mon)
     for parts in COPY_DIRS:
         src, dst = os.path.join(ROOT, *parts), os.path.join(d, *parts)
         if os.path.isdir(src) and not os.path.exists(dst):
             os.makedirs(os.path.dirname(dst), exist_ok=True)
-            shutil.copytree(src, dst)
+            _copytree_present(src, dst)
     # link everything else that exists at each parent level, and copy the root-level files (README.md
     # is itself a mutation target — check_readme_fresh reads it).
     for parts in PARENTS:
@@ -246,3 +262,56 @@ def code_mutant(text, rx, repl, nth=0, scope=None, flags=0):
     s, e = lo + m.start(g), lo + m.end(g)
     assert text[s:e] == blank[s:e], "SELFTEST BROKEN: %r would cut through a comment" % rx
     return text[:s] + m.expand(repl) + text[e:]
+
+
+def _selftest():
+    """The mirror's own proof (wired into `make gateselftests`): a file deleted mid-copy is skipped, a real copy error
+    still raises, and the OLD rule (plain copytree) fails on the same vanish - so this test reproduces the field failure
+    rather than passing on a case that never fired."""
+    fails = []
+    with tempfile.TemporaryDirectory(prefix="gateproof_selftest_") as t:
+        def tree():
+            src = tempfile.mkdtemp(dir=t)
+            os.makedirs(os.path.join(src, "sub"))
+            for n in ("keep.c", "gone.log", os.path.join("sub", "bad.c")):
+                with open(os.path.join(src, n), "w") as f:
+                    f.write(n)
+            return src
+        def vanish(s, d):                 # another target removes its scratch file as copytree reaches it
+            if os.path.basename(s) == "gone.log":
+                os.remove(s)
+            return shutil.copy2(s, d)
+        def unreadable(s, d):             # a source that still exists but cannot be copied
+            if os.path.basename(s) == "bad.c":
+                raise PermissionError(13, "Permission denied", str(s))
+            return shutil.copy2(s, d)
+        src, dst = tree(), os.path.join(t, "m1")
+        try:
+            _copytree_present(src, dst, copy_function=vanish)
+            if not os.path.isfile(os.path.join(dst, "keep.c")) or not os.path.isfile(os.path.join(dst, "sub", "bad.c")):
+                fails.append("a file deleted mid-copy: the rest of the tree was not copied")
+            if os.path.exists(os.path.join(dst, "gone.log")):
+                fails.append("a file deleted mid-copy appears in the mirror")
+        except Exception as e:
+            fails.append("a file deleted mid-copy failed the mirror: %r" % (e,))
+        src, dst = tree(), os.path.join(t, "m2")
+        try:
+            _copytree_present(src, dst, copy_function=unreadable)
+            fails.append("a source that still exists but could not be copied was skipped silently")
+        except shutil.Error:
+            pass
+        src, dst = tree(), os.path.join(t, "m3")
+        try:
+            shutil.copytree(src, dst, copy_function=vanish)
+            fails.append("the old rule (plain copytree) passed the vanish: this test no longer reproduces the field failure")
+        except shutil.Error:
+            pass
+    for f in fails:
+        print("FAIL gateproof --selftest: " + f)
+    if not fails:
+        print("gateproof --selftest: ok (a file deleted mid-copy is skipped; a real copy error raises; plain copytree fails the same case)")
+    return 1 if fails else 0
+
+
+if __name__ == "__main__" and "--selftest" in sys.argv:
+    sys.exit(_selftest())

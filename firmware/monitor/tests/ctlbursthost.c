@@ -10,6 +10,8 @@
 /* every route records whether it said it was inside (inflight) while it held the park: ctlb_bulk_disarm waits on it */
 static unsigned g_probe_n, g_probe_out;
 #define CTLB_BULK_ROUTE_PROBE(b) (g_probe_n++, g_probe_out += (b)->inflight ? 0u : 1u)
+static uint32_t mon_irq_save(void){ return 0u; }              /* stub: IRQ guard (mon.h) — the preamble record is taken under it */
+static void mon_irq_restore(uint32_t s){ (void)s; }
 #include "ctl_burst.inc.c"
 
 static int fails;
@@ -653,11 +655,137 @@ static void t_v2_rank(void)
     CK(g_ctlb_v2_shelf.ns == PNS && g_ctlb_v2_shelf.held == 5u, "an expectation does not evict a pairing frame's rows");
 }
 
+/* #165: a joiner waiting on its peer places the rows of the peer's messages whose header was lost — as the ARQ's header
+ * would have named them (to this radio, a Response owed) — and nobody else's */
+static void t_v2_peer(void)
+{
+    uint8_t m[24], b[76], one[8], c[64], o[24]; ctlb_v2_rx s; unsigned put0;
+    const uint32_t P = 0x0A0B0Cu, ME = 0x00D00Du, O = 0x0E0E0Eu;
+    fill(m, 24u, 0x3Cu); fill(b, 76u, 0x5Au); fill(one, 8u, 0x81u); fill(c, 64u, 0x66u); fill(o, 24u, 0x19u);
+    ctlb_rx_init(&s); ctlb_rx_expect_peer(0u, 0u, 0u);
+    CK(!v2_air(&s, m, 24u, P, 2u, 0u, 0u, 100u, 0) && s.n_stray >= 6u && s.n_nohdr == 0u,
+       "no expectation: the peer's header-less rows are strays (%u)", s.n_stray);
+    ctlb_rx_init(&s); ctlb_rx_expect_peer(P, ME, 1000u);
+    CK(v2_air(&s, m, 24u, P, 2u, 0u, 0u, 1500u, 0) && v2_got(&s, m, 24u), "★ expected: the peer's header-less message is delivered");
+    CK(s.src == P && s.dst == ME && s.ns == 2u && s.k == 3u && !s.group && s.resp && s.how == CTLB_V2_NOHDR && s.n_nohdr == 1u,
+       "named as its header would have: src %06x dst %06x ns %u k %u group %u resp %u how %u nohdr %u",
+       (unsigned)s.src, (unsigned)s.dst, s.ns, s.k, s.group, s.resp, s.how, s.n_nohdr);
+    CK(v2_air(&s, m, 24u, P, 5u, 0u, 0x07u, 3000u, 0) && v2_got(&s, m, 24u) && s.par == 1u && s.ns == 5u,
+       "★ every data row lost: opened by a parity row and rebuilt (par %u ns %u)", s.par, s.ns);
+    CK(v2_air(&s, b, 76u, P, 6u, 0u, 0u, 4000u, 0) && v2_got(&s, b, 76u) && s.k == CTLB_V2_MAXK, "the longest message (k %u)", s.k);
+    CK(v2_air(&s, one, 8u, P, 7u, 0u, 0u, 5000u, 0) && v2_got(&s, one, 8u) && s.k == 1u, "the shortest message (k %u)", s.k);
+    {   const uint16_t n0 = s.n_nohdr;
+        CK(!v2_air(&s, m, 24u, P ^ 1u, 2u, 0u, 0u, 6000u, 0) && s.n_nohdr == n0, "another sender's rows: never placed");
+        CK(!v2_air(&s, c, 64u, P, (uint8_t)(CTLB_NS_PAIR | 3u), 0u, 0u, 7000u, 0) && s.n_nohdr == n0,
+           "the peer's pairing frame: not by this search (the CONFIRM has its own expectation)"); }
+    ctlb_rx_init(&s); ctlb_rx_expect_peer(P, ME, 0u);
+    CK(!v2_air(&s, m, 24u, P, 2u, 0u, 0u, CTLB_V2_HOLD_MS + 1u, 0) && s.n_nohdr == 0u, "an aged expectation: not used");
+    ctlb_rx_init(&s); ctlb_rx_expect_peer(P, ME, 0u); ctlb_rx_expect_peer(0u, 0u, 0u);
+    CK(!v2_air(&s, m, 24u, P, 2u, 0u, 0u, 10u, 0) && s.n_nohdr == 0u, "a cleared expectation (the wizard ended): not used");
+    ctlb_rx_init(&s); ctlb_rx_expect_peer(P, ME, 0u); ctlb_rx_drop_pair(&s);
+    CK(!v2_air(&s, m, 24u, P, 2u, 0u, 0u, 10u, 0) && s.n_nohdr == 0u, "a new pairing session drops the last one's peer");
+    /* a part-built message of another sender in the slot is shelved, not lost, and still completes */
+    ctlb_rx_init(&s); ctlb_rx_expect_peer(P, ME, 0u);
+    (void)v2_air(&s, o, 24u, O, 1u, 0u, 0x3Eu, 100u, 1);                  /* its header + 1 of 3 rows */
+    put0 = s.n_shelved;
+    CK(v2_air(&s, m, 24u, P, 2u, 0u, 0u, 200u, 0) && v2_got(&s, m, 24u) && s.n_shelved == put0 + 1u && s.n_lost == 0u,
+       "★ the peer's message opens over a part-built one, which waits on the shelf (put +%u lost %u)", s.n_shelved - put0, s.n_lost);
+    CK(v2_air(&s, o, 24u, O, 1u, 1u, 0u, 300u, 0) && v2_got(&s, o, 24u), "and the shelved one completes from its next airing");
+}
+
+/* #165: a retry of the message just delivered whose header was lost (its sender missed the ACK) — a LATER airing's rows —
+ * opens it again, so it is delivered and answered again; its own airing's parity rows, arriving after the pump delivered
+ * it at the k-th row, are only late */
+static void t_v2_again_nohdr(void)
+{
+    uint8_t m[40]; ctlb_v2_rx s; uint16_t late0, again0;
+    fill(m, 40u, 0x4Du);
+    ctlb_rx_init(&s); ctlb_rx_expect_peer(0u, 0u, 0u);
+    CK(v2_air(&s, m, 40u, 0x0B0B0Bu, 3u, 0u, 0x1E0u, 0u, 1) && v2_got(&s, m, 40u), "delivered from airing 0's five data rows");
+    late0 = s.n_late; again0 = s.n_again;
+    (void)v2_air(&s, m, 40u, 0x0B0B0Bu, 3u, 0u, 0x01Fu, 100u, 0);          /* then airing 0's parity rows and its tail */
+    CK(s.n_again == again0 && s.n_late == late0 + 4u && !s.active, "its own airing's parity rows are late (late +%u again +%u)",
+       s.n_late - late0, s.n_again - again0);
+    CK(v2_air(&s, m, 40u, 0x0B0B0Bu, 3u, 1u, 0u, 7500u, 0) && v2_got(&s, m, 40u), "★ a header-less retry (airing 1) is delivered again");
+    CK(s.n_again == again0 + 1u && s.how == CTLB_V2_AGAIN && s.resp && !s.group && s.dst == 0x111111u,
+       "opened again as it was (again +%u how %u resp %u group %u dst %06x)", s.n_again - again0, s.how, s.resp, s.group,
+       (unsigned)s.dst);
+}
+
+/* #172: an over's preambles as the sender airs them (ctl_burst_tx.inc.c: preamble i says (CTLB_PREAMBLES - i) +
+ * CTLB_V2_BLOCKS(k) bursts follow; ctlbursttxhost pins that), noted 60 ms apart from t0 — those in `drop` lost */
+static void pre_air(uint32_t dst, uint32_t src, unsigned len, int group, uint32_t t0, uint32_t drop)
+{
+    uint8_t p[CTLB_CSBK_LEN]; unsigned i; const unsigned k = (len + CTLB_BULK_UNIT - 1u) / CTLB_BULK_UNIT;
+    for (i = 0; i < CTLB_PREAMBLES; i++) {
+        if ((drop >> i) & 1u) continue;
+        ctlb_preamble_build(p, dst, src, (uint8_t)((CTLB_PREAMBLES - i) + CTLB_V2_BLOCKS(k)), group);
+        ctlb_pre_note(p, CTLB_CSBK_LEN, t0 + 60u * i);
+    }
+}
+static void pre_reset(ctlb_v2_rx *s) { ctlb_rx_init(s); ctlb_rx_expect_peer(0u, 0u, 0u); memset(&g_ctlb_pre, 0, sizeof g_ctlb_pre); }
+
+/* #172: a message whose header was lost is named by its over's preambles — sender, addressee, group, and a length
+ * bounded by the bursts-to-follow count — and delivered as its header would have opened it; nothing else is */
+static void t_v2_preamble(void)
+{
+    uint8_t m[24], b[76], one[8], o[40]; ctlb_v2_rx s;
+    const uint32_t P = 0x0A0B0Cu, G = 0x000009u, ME = 0x00D00Du, Q = 0x0E0E0Eu;
+    fill(m, 24u, 0x3Cu); fill(b, 76u, 0x5Au); fill(one, 8u, 0x81u); fill(o, 40u, 0x19u);
+    pre_reset(&s);
+    CK(!v2_air(&s, m, 24u, P, 2u, 0u, 0u, 1000u, 0) && s.n_stray >= 6u && s.n_pre == 0u,
+       "no preamble heard: the header-less rows are strays (%u)", s.n_stray);
+    pre_reset(&s); pre_air(G, P, 24u, 1, 1000u, 0u);
+    CK(g_ctlb_pre.e[0].src == P && g_ctlb_pre.e[0].tf_hi == CTLB_PREAMBLES + CTLB_V2_BLOCKS(3u)
+       && g_ctlb_pre.e[0].tf_lo == 1u + CTLB_V2_BLOCKS(3u) && g_ctlb_pre.e[1].src == 0u,
+       "one over's five preambles are one record (to follow %u..%u, second %06x)", g_ctlb_pre.e[0].tf_lo,
+       g_ctlb_pre.e[0].tf_hi, (unsigned)g_ctlb_pre.e[1].src);
+    CK(v2_air(&s, m, 24u, P, 2u, 0u, 0u, 1400u, 0) && v2_got(&s, m, 24u), "★ a broadcast whose header was lost: delivered");
+    CK(s.src == P && s.dst == G && s.ns == 2u && s.k == 3u && s.group && s.resp && s.sap == (CTLB_SAP_V2 >> 4)
+       && s.how == CTLB_V2_PRE && s.n_pre == 1u,
+       "named as its header would have: src %06x dst %06x ns %u k %u group %u resp %u sap %x how %u pre %u",
+       (unsigned)s.src, (unsigned)s.dst, s.ns, s.k, s.group, s.resp, s.sap, s.how, s.n_pre);
+    pre_reset(&s); pre_air(ME, P, 24u, 0, 2000u, 0u);
+    CK(v2_air(&s, m, 24u, P, 4u, 0u, 0u, 2400u, 0) && v2_got(&s, m, 24u) && !s.group && s.resp && s.dst == ME && s.ns == 4u,
+       "★ individual: delivered, a Response owed as its header says (group %u resp %u dst %06x)", s.group, s.resp,
+       (unsigned)s.dst);
+    pre_reset(&s); pre_air(G, P, 24u, 1, 3000u, 0x0Fu);
+    CK(v2_air(&s, m, 24u, P, 5u, 0u, 0x07u, 3400u, 0) && v2_got(&s, m, 24u) && s.par == 1u && s.n_pre == 1u,
+       "★ one preamble heard, no header, every data row lost: rebuilt from parity (par %u)", s.par);
+    pre_air(G, P, 76u, 1, 4000u, 0u);
+    CK(v2_air(&s, b, 76u, P, 6u, 0u, 0u, 4500u, 0) && v2_got(&s, b, 76u) && s.k == CTLB_V2_MAXK, "the longest message (k %u)", s.k);
+    pre_air(G, P, 8u, 1, 6000u, 0u);
+    CK(v2_air(&s, one, 8u, P, 7u, 0u, 0u, 6300u, 0) && v2_got(&s, one, 8u) && s.k == 1u, "the shortest message (k %u)", s.k);
+    pre_reset(&s); pre_air(G, P, 24u, 1, 8000u, 0u);
+    CK(!v2_air(&s, o, 40u, P, 1u, 0u, 0u, 8400u, 0) && s.n_pre == 0u, "a length the preambles did not announce: not placed");
+    CK(!v2_air(&s, m, 24u, P ^ 1u, 2u, 0u, 0u, 8500u, 0) && s.n_pre == 0u, "another sender's rows: never placed");
+    pre_reset(&s); pre_air(G, P, 24u, 1, 9000u, 0u);
+    CK(!v2_air(&s, m, 24u, P, 2u, 0u, 0u, 9240u + CTLB_PRE_SPAN_MS + 1u, 0) && s.n_pre == 0u,
+       "rows long after an over's last preamble: not named by it");
+    /* the pump runs behind: a later over's preambles are already noted when an earlier over's row is placed */
+    pre_reset(&s); pre_air(G, P, 24u, 1, 10000u, 0u); pre_air(G, Q, 24u, 1, 12000u, 0u);
+    CK(v2_air(&s, m, 24u, P, 2u, 0u, 0u, 10500u, 0) && v2_got(&s, m, 24u) && s.src == P,
+       "★ a row is named by the over it came in, not the newest (src %06x)", (unsigned)s.src);
+    CK(!v2_air(&s, m, 24u, P, 3u, 0u, 0u, 12500u, 0) && s.n_pre == 1u, "a row that came in during another's over: not placed");
+    pre_reset(&s);
+    {   uint8_t pc[CTLB_CSBK_LEN]; unsigned i;
+        for (i = 0; i < CTLB_PREAMBLES; i++) {
+            ctlb_preamble_build(pc, G, P, (uint8_t)((CTLB_PREAMBLES - i) + CTLB_V2_BLOCKS(3u)), 1);
+            pc[2] = (uint8_t)(pc[2] & 0x7Fu);                 /* CSBK content follows, not data */
+            ctlb_pre_note(pc, CTLB_CSBK_LEN, 13000u + 60u * i); } }
+    CK(!v2_air(&s, m, 24u, P, 2u, 0u, 0u, 13400u, 0) && s.n_pre == 0u, "a preamble for CSBK content names no data message");
+    pre_reset(&s); pre_air(G, P, 24u, 1, 14000u, 0u);
+    CK(v2_air(&s, m, 24u, P, 2u, 0u, 0u, 14400u, 1) && v2_got(&s, m, 24u) && s.how == CTLB_V2_BY_HDR && s.n_pre == 0u,
+       "the header heard: it opens the message, the preambles are not needed (how %u pre %u)", s.how, s.n_pre);
+    pre_reset(&s);
+}
+
 int main(void)
 {
     t_constants(); t_header(); t_segment(); t_burst(); t_roundtrip(); t_classify(); t_response(); t_bulk_hdr(); t_bulk_route(); t_bulk_par();
     t_v2_header(); t_v2_rows(); t_v2_roundtrip(); t_v2_fresh(); t_v2_identity(); t_v2_stale(); t_v2_again();
     t_v2_shelf(); t_v2_shelf_rows(); t_v2_expect(); t_v2_pair(); t_v2_rank();
+    t_v2_peer(); t_v2_again_nohdr(); t_v2_preamble();
     if (fails) { printf("ctlbursthost: %d FAILED\n", fails); return 1; }
     printf("ctlbursthost: all checks passed (hdr %u B, block %u B, max %u B / %u blocks)\n",
            CTLB_HDR_LEN, CTLB_BLK_LEN, CTLB_MAX_MSG, CTLB_MAX_BLOCKS);

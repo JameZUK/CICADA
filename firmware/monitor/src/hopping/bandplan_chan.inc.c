@@ -156,12 +156,11 @@ static void bpc_base(uint32_t khz, uint32_t hb, bandplan_t *bp, uint16_t *term, 
     for(i = 0; i < f.n; i++) if(bp_range_bandbit(&f.r[i]) & m) bp->r[bp->n++] = f.r[i];
     *term = f.term; *seq = f.seq;
 }
-/* A candidate into g_bp, validated: a record written by another build may hold a range this one refuses — refused whole. */
-static int bpc_try(const bandplan_t *c, uint16_t term, uint16_t seq){
+/* A candidate plan, validated before it goes anywhere near g_bp: a record written by another build may hold a range this
+ * one refuses — refused whole, and counted. */
+static int bpc_ok(const bandplan_t *c){
     uint32_t which = 0;
-    g_bp = *c;
-    if(bp_check(&which) != BP_OK){ g_bps_rejected++; return 0; }
-    g_bp_term = term; g_bp_seq = seq;
+    if(bp_check_of(c, &which) != BP_OK){ g_bps_rejected++; return 0; }
     return 1;
 }
 /* The channel's plan into g_bp, with its version: its own record, else the base copy, else (both refused) nothing — the
@@ -169,16 +168,21 @@ static int bpc_try(const bandplan_t *c, uint16_t term, uint16_t seq){
  * Callers: chan_boot_apply, chan_select (channels.inc.c) and a runtime `plan load` (bandplan_store.inc.c). Variable writes and
  * NAND reads only. */
 static int bpc_select(int slot, uint32_t khz, uint32_t hb){
-    bandplan_t c; uint16_t t, s; int rc = 0;
+    bandplan_t c; uint16_t t, s; int rc = 0, own = 0;
     g_bpc_slot = slot; g_bpc_khz = khz; g_bpc_hb = (uint8_t)hb; g_bpc_own = 0u;
     if(bpc_get(slot, &c, &t, &s)){
-        if(bpc_try(&c, t, s)){ g_bpc_own = 1u; rc = 1; }
+        if(bpc_ok(&c)){ own = 1; rc = 1; }
         else rc = -1;
     }
-    if(!g_bpc_own){
+    if(!own){
         bpc_base(khz, hb, &c, &t, &s);
-        if(!bpc_try(&c, t, s)){ for(unsigned i = 0; i < sizeof g_bp; i++) ((uint8_t *)&g_bp)[i] = 0; g_bp_term = 0u; g_bp_seq = 0u; rc = -1; }
+        if(!bpc_ok(&c)){ for(unsigned i = 0; i < sizeof c; i++) ((uint8_t *)&c)[i] = 0; t = 0u; s = 0u; rc = -1; }
     }
+    /* the chosen plan becomes the hopset in one step, under g_bus (#179): a channel select runs on the console's idle
+     * loop (settings_drain), off the bus, while the service's dwell tick reads the set. The NAND reads above stay outside. */
+    k_mutex_lock(&g_bus);
+    g_bp = c; g_bp_term = t; g_bp_seq = s; g_bpc_own = own ? 1u : 0u;
     if(bp_total()) g_hop_mode = 1;                   /* a stored plan IS the hopset (bandplan_load's rule, as it always was) */
+    k_mutex_unlock(&g_bus);
     return rc;
 }

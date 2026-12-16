@@ -8,8 +8,12 @@
  *
  * No device writes happen in the drain, deliberately: every setting lands in a variable that existing code already
  * consumes at its own natural point — `g_hop_mode` where the hop is scheduled, `g_dmr_id` when an LC is built. So the
- * drain never touches the AT1846S, the SCT or the codec, never takes `g_bus`, and cannot collide with the service
- * thread or stall the 1 ms tick — a keypress can never wedge the radio. A setting whose apply is a device call
+ * drain never touches the AT1846S, the SCT or the codec, and cannot collide with the service thread or stall the 1 ms
+ * tick — a keypress can never wedge the radio. ⚠ ONE EXCEPTION, 2026-12-13 (#179): a change to the hop set (Freq Hop,
+ * a channel's plan) takes `g_bus` around its few stores and nothing else, because the dwell tick reads the set under
+ * that lock in two steps and a write between them tuned the radio to 0 kHz. It may wait out the service's hold of the
+ * bus; it cannot deadlock (the drain holds no other lock) and it cannot starve the service (the span is a few stores,
+ * never a device call). check_bandplan PART 3 enforces it. A setting whose apply is a device call
  * records intent (settings_defer) and settings_service() performs it.
  *
  * Two settings have two shadows, and missing the second is a security defect: radio_cfg_load() mirrors enc and power
@@ -122,7 +126,8 @@ static uint8_t  g_bp_save_pending = 0u;
 /* ── The deferred-apply path ──────────────────────────────────────────────────────────────────────
  * settings_drain() runs from the console thread's idle loop (wait_key) and performs variable writes only. That is
  * the invariant that keeps a keypress from stalling the tick or contending with the service thread for g_bus — a
- * console command that holds the bus for its whole span starves the service.
+ * console command that holds the bus for its whole span starves the service. (A hop-set write takes the bus for its
+ * stores alone — see the header, #179.)
  *
  * So a setting whose apply is a device call records intent here, and settings_service() performs it where device
  * work is legal: in the foreground loop when single-threaded and in the RTOS service thread (which already holds the
@@ -425,9 +430,7 @@ static int settings_apply_one(const set_cmd *c)
 #else
                         g_echo_replies = (uint8_t)(c->val != 0u); return SETAP_OK;
 #endif
-    /* Carrier Park (each burst-FH free-wheel pass) / Talk Permit (each press) — variable writes, live at once */
-    case SET_BFH_CLPARK: if (c->val > 1u) return SETAP_BAD;
-                        g_bfh_clpark = (uint8_t)c->val;          return SETAP_OK;
+    /* Talk Permit (each press) — a variable write, live at once */
     case SET_TALK_PERMIT: if (c->val > 2u) return SETAP_BAD;
                         g_talk_permit = (uint8_t)c->val;         return SETAP_OK;
     /* TX Lead-in — a variable write, read by slotgate_arm at each key (txlead_hold_of, with its bench override) */

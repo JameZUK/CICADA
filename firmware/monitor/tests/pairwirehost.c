@@ -71,12 +71,12 @@ static void k_mutex_unlock(k_mutex *m) { m->n--; }
 
 /* the transport, for the real CTLB_MAX_MSG — asserting a pairing frame fits is only meaningful against the actual
  * constant, not a copy of it. */
+static inline uint32_t mon_irq_save(void) { return 0u; }   /* mon.h's host form */
+static inline void mon_irq_restore(uint32_t pm) { (void)pm; }
 #include "ctl_burst.inc.c"
 static void putdec(uint32_t v)   { (void)v; }   /* puts_ already exists above */
 static void putc_(char c)        { (void)c; }   /* the pair log's printer (#143) */
 static void puthex(uint32_t v, int digits) { (void)v; (void)digits; }
-static inline uint32_t mon_irq_save(void) { return 0u; }   /* mon.h's host form */
-static inline void mon_irq_restore(uint32_t pm) { (void)pm; }
 /* the channel-activity record ctl_xch reads for background jobs (rf/sct/mode_dmr in firmware) */
 static volatile uint8_t  g_tx_active;
 static volatile uint32_t g_pahot_seq;
@@ -134,7 +134,8 @@ static unsigned g_host_bandmap; static void dmr_rx_band_landed(uint32_t from_khz
 static uint32_t g_pair_master_peer = 0;
 /* the handover is a step: whether a plan exists, and how its delivery ends, are the test's to choose */
 static int g_host_has_plan = 1, g_host_ho = 1, g_host_noclock = 0;
-static int bpw_pair_master_push(uint32_t peer){ g_pair_master_push++; g_pair_master_peer = peer; return g_host_has_plan; }
+/* as the real one: with a plan, the handover is running (bpw_ho_set(1)) — modelled, so a restart test starts from it (#165) */
+static int bpw_pair_master_push(uint32_t peer){ g_pair_master_push++; g_pair_master_peer = peer; if (g_host_has_plan) g_host_ho = 1; return g_host_has_plan; }
 static int bpw_pair_handover_state(void){ return g_host_has_plan ? g_host_ho : 0; }
 static int bpw_pair_handover_noclock(void){ return g_host_noclock; }
 static unsigned g_host_ho_abort;
@@ -371,7 +372,7 @@ static void reset(void)
   g_host_paircheck = AESFH_REG_OK; g_host_paircheck_n = 0u; g_host_bcast = 0u; g_host_member = 1; g_host_master = 1;
   g_host_live_idx = 0xFFFFu;
   g_host_plan_ready = 1; g_host_join_push = 0u; g_host_join_peer = 0u; g_host_enc_why = CTLM_ENC_OK; g_v3_role_set = -1;
-  g_pw_oldver = 0u; g_pair_join = 0u; g_pwz_refused = 0u; g_pair_refusing = 0u; g_pair_join_ho = 0u;
+  g_pw_oldver = 0u; g_pair_join = 0u; g_pwz_refused = 0u; g_pair_refusing = 0u; g_pair_ho = 0u;
   pq_end(); g_host_tape = 0; g_host_autobulk = 1; g_pq_trailer_bad = g_pq_kembad = g_pq_arena_refused = 0u;
   memset(&g_bulk_rx, 0, sizeof g_bulk_rx); g_bulk_rx.cur = CTLB_BULK_CUR_NONE; g_kem_keygen = g_kem_enc = g_kem_dec = 0u;
   g_host_bulk_tx = 0u; g_host_bulk_last = 0;
@@ -1094,12 +1095,27 @@ static void t_wizard(void)
     n = pair_frame_build(f, PAIR_KIND_REPLY, g_pair_session, 1, ELEM, proof(0)); (void)pair_rx_frame(f, n, k_ticks);
     run_for(20000u);
     CK(!xch_busy(XCH_PAIR_CONFIRM), "the first CONFIRM airings are done");
-    { const unsigned ab0 = g_host_ho_abort; const uint32_t rs0 = g_pw_ho_restart;
+    /* #165 (HW 2026-12-09/10, re-keys started by the weaker sender): a repeat REPLY says none of the handover's tries reached the joiner
+     * — a try that had would have been its proof and stopped its re-replies. They went while it aired its REPLY, or under the
+     * rung that reaches it. So a PAIRING's handover is stopped like a join's and starts again, fresh, once the CONFIRM's
+     * re-air is done — as the join's, with no new term (the pairing took mastership when it completed). */
+    CK(g_pair_ho && g_host_ho == 1, "the pairing's handover is running (started %u, state %d)", g_pair_ho, g_host_ho);
+    { const unsigned ab0 = g_host_ho_abort, jp0 = g_host_join_push; const uint32_t rs0 = g_pw_ho_restart, mp0 = g_pair_master_push;
       (void)pair_rx_frame(f, n, k_ticks);
       CK(xch_busy(XCH_PAIR_CONFIRM), "★ a repeat REPLY (the joiner has no proof yet) re-airs the CONFIRM");
-      CK(g_host_ho_abort == ab0 && g_pw_ho_restart == rs0,
-         "★ #143 ...and a PAIRING's handover runs on (its joiner holds the root from its own REPLY): aborts +%u restarts +%u",
-         g_host_ho_abort - ab0, g_pw_ho_restart - rs0); }
+      pair_service();
+      CK(g_host_ho_abort == ab0 + 1u && g_pw_ho_restart == rs0 + 1u && g_host_ho == 0 && !g_pair_ho,
+         "★ #165 ...and the next PLAN pass stops a PAIRING's handover too (aborts +%u restarts +%u state %d)",
+         g_host_ho_abort - ab0, g_pw_ho_restart - rs0, g_host_ho);
+      CK(g_host_join_push == jp0 && g_pwz.step == PWZ_PLAN,
+         "★ #165 ...the pairing does NOT fail, and the handover waits for the CONFIRM's re-air (push +%u step %u)",
+         g_host_join_push - jp0, g_pwz.step);
+      run_for(20000u); pair_service();
+      CK(g_host_join_push == jp0 + 1u && g_host_join_peer == 0x105E6Fu && g_pair_master_push == mp0 && g_host_ho == 1 && g_pair_ho
+         && g_pwz.step == PWZ_PLAN,
+         "★ #165 the handover starts again once the CONFIRM has aired, to the same joiner, with no new term "
+         "(handover +%u to %06x, seizures +%u, state %d)", g_host_join_push - jp0, g_host_join_peer, g_pair_master_push - mp0,
+         g_host_ho); }
     /* the joiner: proof + plan, then saves, and lingers on the rendezvous for the last ACK */
     reset();
     pair_cmd_join(123456u); g_ctlb_rx.src = 0x1234567u;
@@ -1369,6 +1385,11 @@ static void t_answer_holds(void)
     g_pair_rung_n = 7u; pair_answered();
     CK(g_pair_rung_n == 4u && pl1_pair_sweep(pair_pl1(g_pair_rung_n)) == 1u, "★ #464 answered in sweep 1: held at sweep 1 (got %u)", g_pair_rung_n);
     CK(pair_rung_base() == g_pair_rung_n, "★ #464 the ACKs and the handover continue from the held count");
+    /* #165: an ACKed handover try names the RUNG that was heard, not just its window; inside one window the rungs go down as
+     * well as up (6/8, 7/8, 5/8, 8/8), so the count is held at the try itself */
+    g_pair_rung_n = 2u; pair_heard_at(7u);
+    CK(g_pair_rung_n == 7u && pair_rung_base() == 7u && pl1_pair_e8(pair_pl1(pair_rung_base())) == 8u,
+       "★ #165 an ACKed try at position 7 (8/8) holds the count there (got %u)", g_pair_rung_n);
     g_pair_rung_n = 0u;
 }
 
@@ -1487,7 +1508,7 @@ static void t_join_master(void)
          g_host_ho_abort - ab0);
       g_host_ho = 3;                          /* meanwhile its tries ran out: the joiner could open none of its messages (HW) */
       pair_service();
-      CK(g_host_ho_abort == ab0 + 1u && g_pw_ho_restart == rs0 + 1u && g_host_ho == 0 && !g_pair_join_ho,
+      CK(g_host_ho_abort == ab0 + 1u && g_pw_ho_restart == rs0 + 1u && g_host_ho == 0 && !g_pair_ho,
          "★ #143 the next PLAN pass STOPS the handover, its failure included (aborts +%u, restarts +%u, state %d)",
          g_host_ho_abort - ab0, g_pw_ho_restart - rs0, g_host_ho);
       CK(g_pwz.step == PWZ_PLAN && g_host_join_push == 1u,
@@ -1898,6 +1919,34 @@ static void t_s3_expect(void)
        "★ ...and expects it: the initiator's, a CONFIRM, k=%u (src %x ns %02x k %u)", (PAIR_FRAME_LEN + 7u) / 8u,
        g_ctlb_v2_shelf.src, g_ctlb_v2_shelf.ns, g_ctlb_v2_shelf.k);
 }
+/* #165: while a joiner waits on its peer — for the CONFIRM, then the plan handover — the peer's control rows whose header was
+ * lost may be placed (ctlb_rx_expect_peer, addressed to this radio); the expectation is refreshed while it waits, and
+ * gone when the wizard ends. An initiator never sets one. */
+static void t_peer_expect(void)
+{
+    uint8_t f[PAIR_FRAME_LEN + 16]; uint32_t n, t1;
+    reset(); ctlb_rx_expect_peer(0u, 0u, 0u);
+    pair_cmd_join(123456u); g_ctlb_rx.src = 0x1234567u;
+    n = pair_frame_build(f, PAIR_KIND_OFFER, g_pair_session, 0, ELEM, 0); (void)pair_rx_frame(f, n, k_ticks);
+    pair_service();
+    CK(g_pwz.step == PWZ_CONFIRM && g_ctlb_peer_src == 0x1234567u && g_ctlb_peer_dst == g_dmr_id,
+       "★ waiting for the CONFIRM: the peer is expected, to this radio (step %u src %x dst %u)", g_pwz.step,
+       (unsigned)g_ctlb_peer_src, (unsigned)g_ctlb_peer_dst);
+    n = pair_frame_build(f, PAIR_KIND_CONFIRM, g_pair_session, 1 /* a plan follows */, ELEM, kc_a(1u, 0));
+    (void)pair_rx_frame(f, n, k_ticks);
+    k_ticks += 20000u; t1 = k_ticks; pair_service();
+    CK(g_pwz.step == PWZ_PLAN && g_ctlb_peer_src == 0x1234567u && g_ctlb_peer_t0 == t1,
+       "★ waiting for the plan: still expected, and refreshed (step %u t0 %u now %u)", g_pwz.step, (unsigned)g_ctlb_peer_t0,
+       (unsigned)t1);
+    g_pwz_deadline = k_ticks; pair_service();
+    CK(g_pwz.step == PWZ_FAIL && g_ctlb_peer_src == 0u, "★ the wizard ended (step %u fail %u): no expectation (src %x)",
+       g_pwz.step, g_pwz.fail, (unsigned)g_ctlb_peer_src);
+    reset(); ctlb_rx_expect_peer(0u, 0u, 0u);
+    pair_arm(123456u, 0, k_ticks);                       /* INITIATOR */
+    n = pair_frame_build(f, PAIR_KIND_REPLY, g_pair_session, 1, ELEM, proof(0)); (void)pair_rx_frame(f, n, k_ticks);
+    pair_service();
+    CK(g_ctlb_peer_src == 0u, "an initiator expects nobody (src %x step %u)", (unsigned)g_ctlb_peer_src, g_pwz.step);
+}
 /* #149: a joiner past its deadline still takes the CONFIRM answering its last REPLY — while that REPLY airs, and for
  * PAIR_ANSWER_MS after it ends; then, nothing having come, it gives up */
 static void t_s3_answer(void)
@@ -1932,7 +1981,7 @@ int main(void)
     t_discriminate(); t_policy(); t_attempts(); t_tx(); t_rereply(); t_reply_stops(); t_pair_master(); t_pair_park();
     t_pair_channel(); t_key_net(); t_beacon(); t_take_fm(); t_take_over(); t_pair_undecided_panel(); t_menu_offer_repeats(); t_initiator_dup_reply(); t_kc(); t_wizard(); t_low_power(); t_leave_dmr(); t_mode_refused(); t_retune_refused();
     t_invite(); t_join_master(); t_join_refused(); t_join_joiner(); t_oldver(); t_corrupt(); t_pq();
-    t_s3_identity(); t_s3_session(); t_s3_expect(); t_s3_answer();
+    t_s3_identity(); t_s3_session(); t_s3_expect(); t_s3_answer(); t_peer_expect();
     if (fails) { printf("pairwirehost: %d FAILED\n", fails); return 1; }
     printf("pairwirehost: all checks passed (frame %u B, %u attempts, %u ms window)\n",
            PAIR_FRAME_LEN, PAIR_MAX_ATTEMPTS, PAIR_WINDOW_MS);

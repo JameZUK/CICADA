@@ -334,6 +334,8 @@ _RTC_TOUCHED = set()      # serials whose clock a command in THIS run moved off 
 # plan in RAM only, and nothing put the stored one back: after ANY run the radios sat unhopping on 440.000 until
 # power-cycled, so a freshly configured 2000-channel FH net did not hop.
 _FH_TOUCHED = set()       # serials whose RAM hop plan this run changed; teardown runs `plan load` (= what a boot does)
+_FH_RUN = set()           # ...the ones THIS process changed: _FH_TOUCHED also carries an interrupted run's journal, and only
+                          #   that carry-over is "cleared by an interrupted run" (#170)
 _TS_QUIET = set()         # serials whose background time sync this run paused (`rtc sync pause`); teardown resumes it
 # `hop on|off` is the one FH command that PERSISTS (the FH enable, fh_dis in radio_cfg) — and it
 # was not an FH write to this bookkeeping, so a run that switched FH off and died (or simply never switched it back)
@@ -476,16 +478,17 @@ def diag_state(command):
 
 
 def is_fh_write(command):
-    """True for a monitor command that changes the RAM hop plan: `hop range|clear|add` and `plan
-    add|on|off|del|clear|force|grant` (a grant's reclaim persists term+2) — or sets the BURST FH bench override
-    (`hop burst on|off|every N|conceal on|off|clpark on|off`, RAM only: restore_fh drops it with `hop burst chan`, so the radio goes back to
+    """True for a monitor command that changes the RAM hop plan: `hop range|clear|add`, `hop band live|overs` (the plan's
+    Band Change), and `plan add|on|off|del|clear|local|force|grant` (a grant's reclaim persists term+2; `plan local` makes a
+    paired master's draft live, #111) — or sets the BURST FH bench override
+    (`hop burst on|off|every N|conceal on|off`, RAM only: restore_fh drops it with `hop burst chan`, so the radio goes back to
     its channel's Burst FH). Token match (R-C5); `hop`, `hop quality`, `hop burst`, `hop burst chan`, `plan`, `plan show` are
     reads (or the restore itself)."""
     t = " ".join(str(command).split()).lower().split(" ")
     return ((t[:1] == ["hop"] and t[1:2] in (["range"], ["clear"], ["add"])) or
             (t[:2] == ["hop", "burst"] and t[2:3] in (["on"], ["off"], ["every"], ["conceal"])) or
-            (t[:3] == ["hop", "burst", "clpark"] and len(t) > 3) or   # the carrier-park override (a bare one is a read)
-            (t[:1] == ["plan"] and t[1:2] in (["add"], ["on"], ["off"], ["del"], ["clear"], ["force"], ["grant"])))
+            (t[:2] == ["hop", "band"] and t[2:3] in (["live"], ["overs"])) or   # a bare `hop band` is a read
+            (t[:1] == ["plan"] and t[1:2] in (["add"], ["on"], ["off"], ["del"], ["clear"], ["local"], ["force"], ["grant"])))
 
 
 def is_fh_enable_write(command):
@@ -699,8 +702,10 @@ def _note_cmd(serial, command):
     command; selftest T16/T17 call it directly."""
     if is_rtc_write(command) and serial not in _RTC_TOUCHED:
         _RTC_TOUCHED.add(serial); journal_save()
-    if is_fh_write(command) and serial not in _FH_TOUCHED:
-        _FH_TOUCHED.add(serial); journal_save()
+    if is_fh_write(command):
+        _FH_RUN.add(serial)
+        if serial not in _FH_TOUCHED:
+            _FH_TOUCHED.add(serial); journal_save()
     d = diag_state(command)
     if d:
         if d[1]:
@@ -955,21 +960,36 @@ def ts_quiet(m, log, tag, sid):
 
 
 def restore_ts(log, _mon=None):
-    """resume background time sync where this run paused it (`rtc sync resume`) — checked, never silent."""
+    """resume background time sync where this run paused it (`rtc sync resume`) — checked, never silent. A resume whose
+    reply is missing or unconfirmed is judged by the radio's own status, read back (`rtc sync`, a read), never by the
+    reply alone: a hub port that drops for 1-2 s as the command goes out loses the reply of a resume that landed (#127:
+    four rc=4 teardowns in the #70 S3 series s_f70b, 2026-12-13 21:24Z -> 12-14 01:38Z — each a drop at exactly this
+    command in journalctl, and each radio then reading on, not paused). Only a status that reads on or off and NOT
+    paused by a bench run clears the mark; still paused, or unreadable, fails as before."""
     _mon = _mon or mon; ok = True
     for sid in sorted(_TS_QUIET):
         try:
             r = " ".join((_mon(sid, "rtc sync resume", read_secs=8) or "").split())
-            if "time sync RESUMED" in r:
-                log("  time sync %s: resumed (paused for the run)" % sid)
-                _TS_QUIET.discard(sid)
-            else:
-                ok = False
-                log("  ⚠ time sync %s: `rtc sync resume` NOT confirmed (%s) — the radio is NOT syncing until it reboots;"
-                    " run `rtc sync resume`" % (sid, r[:60] or "<no reply>"))
         except Exception as e:
+            r = "raised %s" % (e,)
+        if "time sync RESUMED" in r:
+            log("  time sync %s: resumed (paused for the run)" % sid)
+            _TS_QUIET.discard(sid)
+            continue
+        try:
+            t = " ".join((_mon(sid, "rtc sync", read_secs=10) or "").split())
+        except Exception as e:
+            t = "raised %s" % (e,)
+        st = re.search(r"time sync: (on|off)", t)
+        if st and "PAUSED by a bench run" not in t:
+            log("  time sync %s: resumed — its reply was lost (%s), and `rtc sync` reads %s, not paused"
+                % (sid, r[:40] or "<no reply>", st.group(1)))
+            _TS_QUIET.discard(sid)
+        else:
             ok = False
-            log("  ⚠ time sync %s: resume FAILED (%s) — run `rtc sync resume` (a reboot also clears the pause)" % (sid, e))
+            log("  ⚠ time sync %s: `rtc sync resume` NOT confirmed (%s) and `rtc sync` reads %s — the radio is NOT syncing "
+                "until it reboots; run `rtc sync resume`" % (sid, r[:60] or "<no reply>",
+                                                             "still PAUSED" if st else "nothing readable (%s)" % (t[:40] or "<no reply>")))
     return ok
 
 
@@ -1036,7 +1056,8 @@ def restore_cc(log, _mon=None):
 
 def fh_clear_home(m, log, tag, sid):
     """Preflight FH guard: if a flash/power-cycle re-armed the saved hop plan, CLEAR it (RAM only — the saved plan and
-    FH-on survive) and put the radio back on BENCH_KHZ. `hop clear` does not retune, so a cleared
+    FH-on survive); armed or not, put the radio back on BENCH_KHZ (#170: an off radio can still sit on its last hop
+    channel). `hop clear` does not retune, so a cleared
     radio stayed on its LAST HOP CHANNEL (one radio read khz=439525 against a TX on 440000) and every following "receiver
     delivers nothing" result was a radio 475 kHz away — read for a while as a deaf-after-boot bug. Returns False
     (VOID the run) if the plan will not clear or the bench channel will not lock. selftest T15 proves it on a radio."""
@@ -1049,11 +1070,22 @@ def fh_clear_home(m, log, tag, sid):
     # interrupted run cleared it — the operator's state was ARMED.
     FH_PRE_ARMED.setdefault(sid, int(hm.group(2)) > 0 or sid in _FH_TOUCHED)
     if int(hm.group(2)) == 0:
-        log("  %s FH: off%s" % (tag, " — CLEARED BY AN INTERRUPTED RUN (restore journal); teardown reloads the stored plan"
-                                if sid in _FH_TOUCHED else ""))
+        # Off is not "on the bench channel" (#170): `hop clear` does not retune, so a radio whose plan was cleared
+        # without the retune below (a recipe's own `hop clear`, an interrupted run) sits on its last hop channel with FH
+        # off. Retune it as the armed branch does; a channel that will not lock VOIDs the run the same way. Who cleared
+        # it is said from the right record: this run (_FH_RUN) or an interrupted earlier one (only in the journal).
+        why = (" — cleared earlier in this run" if sid in _FH_RUN else
+               " — CLEARED BY AN INTERRUPTED RUN (restore journal); teardown reloads the stored plan" if sid in _FH_TOUCHED
+               else "")
+        t = " ".join((m.cmd("rf freq %d" % BENCH_KHZ, read_secs=12) or "").split())
+        if "LOCKED" not in t:
+            log("  ⛔ %s (%s): FH off%s, but the bench channel %d kHz did NOT lock (%s) — VOID"
+                % (tag, sid, why, BENCH_KHZ, t[:60]))
+            return False
+        log("  %s FH: off%s; on %d kHz (LOCKED)" % (tag, why, BENCH_KHZ))
         return True
     log("  %s FH: ARMED %s N=%s — CLEARING for the run (teardown reloads the stored plan)" % (tag, hm.group(1).lower(), hm.group(2)))
-    _FH_TOUCHED.add(sid); journal_save()
+    _FH_TOUCHED.add(sid); _FH_RUN.add(sid); journal_save()
     m.cmd("hop clear", read_secs=8)
     hs2 = m.cmd("hop", read_secs=10) or ""
     hm2 = re.search(r"hop\s+(RANGE|LIST)\s+N=(\d+)", hs2)

@@ -545,6 +545,18 @@ static aesfh_rx_state v3_rx_subframe(aesfh_voice_rx *rx, uint8_t sf[AESFH_SUBFRA
                 }
             }
         }
+        /* ...or this ONE clean window is the IV the caller predicts (iv_expect, #189): a faded burst-FH call re-entered
+         * late in a rendezvous visit has room for one complete window, not two. The caller names a few IVs (the firmware:
+         * three, +-1 superframe), a ~2^-30 gate beside the advance test's ~2^-32; a wrong prediction never matches and the
+         * 2-of-2 decides. The
+         * window is placed exactly as the ring would record it (at this sf_total), so the held head lands the same. */
+        int expected = 0;
+#ifndef AESFH_V3_FAULT_EXPECT_IGNORED   /* fault injection (R-C3): the prediction is never consulted */
+        if (!accept && rx->iv_expect && rx->iv_expect(cand)) accept = expected = 1;
+#endif
+#ifdef AESFH_V3_FAULT_EXPECT_TRUSTS_ANY /* fault injection (R-C3): any clean window locks once a prediction is installed */
+        if (!accept && rx->iv_expect) accept = expected = 1;
+#endif
 #ifdef AESFH_V3_NO2OF2
         accept = 1;   /* fault injection (R-C3): lock on the FIRST clean window (no advance-consistency) ->
                        * random/Golay-false windows false-lock -> the noise + control KATs fail. */
@@ -556,9 +568,12 @@ static aesfh_rx_state v3_rx_subframe(aesfh_voice_rx *rx, uint8_t sf[AESFH_SUBFRA
              * advance of a specific prior value (test_iv_advance: 0/40000), so this is the real gate. */
             v3_slot_at_lock(rx, aesfh_iv_advance(cand));        /* the sender's slot BEFORE the head is decrypted */
 #ifndef AESFH_V3_NO_BLIND_HOLD_DECRYPT   /* fault injection (R-C3): blind lock mutes the held head */
-            if (rx->held_n) v3_place_held_blind(rx, rx->v3_cand_iv[hit], rx->v3_cand_at[hit]);
+            if (rx->held_n) {
+                if (expected) v3_place_held_blind(rx, cand, rx->sf_total);   /* this window, as the ring records one */
+                else          v3_place_held_blind(rx, rx->v3_cand_iv[hit], rx->v3_cand_at[hit]);
+            }
 #else
-            (void)hit; (void)v3_place_held_blind; v3_release_held_muted(rx);
+            (void)hit; (void)expected; (void)v3_place_held_blind; v3_release_held_muted(rx);
 #endif
             rx->v3_iv  = cand;
             const aesfh_rx_state got = v3_crypt_fed(rx, cand, AESFH_SUBFRAMES - 1u, sf);   /* sub 17 of the completed superframe */

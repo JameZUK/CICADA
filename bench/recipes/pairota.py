@@ -74,6 +74,8 @@ Args: case=ok|wrongcode|cancel  init=tx|rx (which radio starts)  path=console|pa
       ccts=C,S (set Colour Code C / Time Slot S first: the take-over borrows Cc 1 / Slot 1 and must give these back)
       fhon=1 (hopping ENABLED for the run; the harness restores the radios' setting at teardown)
       (rxtape= is retired with its firmware trigger, and refused)
+      tape=1 (#165: the JOINER's SCT wire, `sct tape rxbad` — frozen just after its first over with bursts but no
+             header, or a damaged pairing frame — saved as joiner_tape.txt whatever the outcome; decode: tape_decode.py)
       skip=fh,enc,freq leave that prep step as the radio has it (fh = stored plan armed; enc = as found; freq = no
            `rf freq`): elimination, one prep step at a time, against a front-panel pairing done by hand
 """
@@ -88,6 +90,12 @@ RANGE_RE = re.compile(r"\[\d+\]\s+(ON|off)\s+(\d+)\.\.(\d+) kHz\s+@(\d+) Hz\s+x(
 HANDOVER_RE = re.compile(r"pair-handover=(\d+)")
 RV_RE = re.compile(r"rendezvous\s+(\d+)\s*kHz")
 PARKED_RE = re.compile(r"parked=(\d+)")
+# one over of the receive log `pair` prints beneath the pairing (ctl_msg.inc.c rxo_put_over: lc slot hdr blk bulk ..., in
+# that order): its header, data-block and key-blob-unit counts. Anchored on "OVER <secs>s lc=", so a count is only ever
+# an over's: `ctl bulk`'s own " hdr=" (ctl_bulk.inc.c) is the decoy a per-key reader sums (the selftest's mutant). A
+# looser pattern still reads today's output right — no other line prints hdr=, blk=, bulk= in order — so the anchor is
+# insurance against a future line, not load-bearing now (check_recipe_parsers rows pin the over's field order).
+RXLOG_OVER = re.compile(r"-[\d.]+ (?:\(open\) )?OVER [\d.]+s lc=\d+ slot=\d+ hdr=(\d+) blk=(\d+) bulk=(\d+)")
 
 
 # The pairing channel is the radios' configured one (`chan=`, default 440000), shown on both radios; the check below
@@ -243,6 +251,26 @@ def pq_timeline(text):
             for k, v in zip(("frame_whole", "pake", "kem", "finish", "done_air"), m.groups())}
 
 
+def rxlog_line(text):
+    """Pure (--selftest): the receive log `pair` prints beneath the pairing -> one line for the run log, or None when the
+    reply holds no log. The firmware restarts that log when a pairing starts and holds it 20 s after the pairing ends
+    (pair_wire.inc.c rxo_reset / rxo_hold, #145): every over this radio received, with its header / block / key-blob
+    unit counts, and every message with what became of it (type 50 = a pairing frame, its `PA` magic). The ring keeps
+    the last 48 (RXO_N): "recorded" is the firmware's count, "listed" what is still in it. It is what tells a miss apart
+    (#165): no over at all while the peer aired = it never reached this radio; overs with blocks but no 50:pair = it
+    arrived and was not placed. joinota.parse_rxlog is the one parser of the header and the messages (R-S5)."""
+    import joinota as JO                   # joinota imports this module at call time too: no import cycle at load
+    r = JO.parse_rxlog(text)
+    if r is None:
+        return None
+    hdr = blk = bulk = 0
+    for m in RXLOG_OVER.finditer(text):
+        hdr += int(m.group(1)); blk += int(m.group(2)); bulk += int(m.group(3))
+    return ("%d recorded (%s) — listed: overs %d (hdr %d, blk %d, bulk %d), lost %d, own TX %d, messages %s"
+            % (r["n"], r["state"], r["over"], hdr, blk, bulk, r["lost"], r["tx"],
+               " ".join("%02x:%s" % m for m in r["msgs"]) or "none"))
+
+
 def _pwire(sid):
     """`pair` counters + the POLICY's own verdict: phase / last action / fail / sasok / measured airtime. Those five are
     what tell "caught it but spake2 rejected the element" apart from "never arrived", indistinguishable from rx/refused
@@ -345,7 +373,9 @@ CTLN_RE = {k: re.compile(r) for k, r in (
     ("resp_due", r"resp:[^\n]*?(?<![\w-])due=(\d+)"), ("resp_tx", r"resp:[^\n]*?(?<![\w-])tx=(\d+)"),
     ("resp_rx", r"resp:[^\n]*?(?<![\w-])rx=(\d+)"), ("resp_notours", r"resp:[^\n]*?(?<![\w-])notours=(\d+)"),
     ("resp_other", r"resp:[^\n]*?(?<![\w-])other=(\d+)"), ("arq_acked", r"\barq:[^\n]*?(?<![\w-])acked=(\d+)"),
-    ("ack_withheld", r"resp:[^\n]*?(?<![\w-])withheld=(\d+)"), ("beacon_quieted", r"resp:[^\n]*?(?<![\w-])quieted=(\d+)"))}
+    ("ack_withheld", r"resp:[^\n]*?(?<![\w-])withheld=(\d+)"), ("beacon_quieted", r"resp:[^\n]*?(?<![\w-])quieted=(\d+)"),
+    # #168: ARQ tries whose ACK window held another keyer — on the `tx:` line, by name (rx-held= / burst-held= sit beside it)
+    ("ack_held", r"\btx: [^\n]*?(?<![\w-])ack-held=(\d+)"))}
 
 
 def _ctl_delta(a, b):
@@ -1014,6 +1044,12 @@ def _run(ctx, args):
         code = m.group(1)
         ctx.log("  TX pair auto -> code %s" % code)
 
+    # tape=1 (#165): armed before the joiner joins, so the whole exchange is on its ring (joinota's helper, R-S5)
+    taped = args.get("tape") == "1"
+    if taped:
+        import _common as C
+        C.arm_rx_tape(ctx, J, "joiner")
+
     # ── joiner arms (opens the 60 s window). case=wrongcode types a DIFFERENT code on the same session tag.
     jcode = code
     if case == "wrongcode":
@@ -1319,12 +1355,21 @@ def _run(ctx, args):
         ctx.log("  rendezvous: %d kHz on both (= the pairing channel this run set)" % rvs[0])
 
     # (b) THE PARK — did pairing actually stop the hopping?
-    for tag, txt in (("TX", B.mon(I, "pair", read_secs=6) or ""),
-                     ("RX", B.mon(J, "pair", read_secs=6) or "")):
+    for tag, sid, name in (("TX", I, "initiator"), ("RX", J, "joiner")):
+        txt = B.mon(sid, "pair", read_secs=6) or ""
+        # #165: kept whole, read once (R-M2) — the pairing's own receive log is in it, held since the wizard ended: the one
+        # record of what reached this radio's transport. Without it a miss could not say "never arrived" from "not placed".
+        open(ctx.artifact("pair_%s.txt" % name), "w").write(txt)
+        rl = rxlog_line(txt)
+        ctx.log("  %s rx log: %s   (whole reply: pair_%s.txt)"
+                % (tag, rl or "NOT IN THE REPLY (a build without the pairing's receive log, or a lost read)", name))
         mp = PARKED_RE.search(txt)
         ctx.log("  %s parked=%s" % (tag, mp.group(1) if mp else "(not reported)"))
         if not mp or int(mp.group(1)) == 0:
             ctx.log("    ⛔ %s never parked — it could hop away mid-exchange." % tag); net_ok = False
+
+    if taped:                                  # saved whatever the outcome: the failed pairing is the one it is for
+        C.save_rx_tape(ctx, "joiner_tape.txt", "joiner (sct tape rxbad)", sid=J)
 
     # THE HANDOVER RUNS UNDER STOCK'S ARQ: advert then chunks, individually to the joiner, each
     # ACKed or resent every 7.5 s (5 attempts). It is still in flight when pairing completes, so WAIT for the
@@ -1396,8 +1441,8 @@ def _run(ctx, args):
         # STORED ones from before the run. Anything else means the net was changed, and is said loudly.
         if not (p1t.get("ranges") == p1r.get("ranges") == stored0[I]["ranges"]):
             ctx.log("  ⛔ the pairing left a plan that is NOT the initiator's stored one (%s): the OPERATOR'S NET WAS CHANGED on "
-                    "both radios — give it back with the master's `plan clear ; plan add ... ; plan save` + `plan advert` + "
-                    "`plan push`" % _pshort(stored0[I])); net_ok = False
+                    "both radios — give it back with the master's `plan clear ; plan add ...` + `plan push` (a paired master's "
+                    "edit is a draft that Send to Net saves, #111)" % _pshort(stored0[I])); net_ok = False
         else:
             ctx.log("  the converged plan IS the initiator's stored one (%d range(s)) — the operator's net is unchanged"
                     % len(p1t["ranges"]))
@@ -1574,14 +1619,16 @@ def _selftest():
     # must not take another line's air=, the decoy below), never a number
     v0 = ("ctl: rx ok=3 reject=1 (auth=1 len=0 replay=0 self=0 twin=0) dup=0 noseed=0 lastT=4\n  burst: parked=40 drop=0 "
           "trunc=0 notours=2 msgs=6\n  rows: ok=50 bad=4 dup=7 stray=1 tail=6 | msgs: done=6 rebuilt=2 fail=0 lost=1 | "
-          "hdrs=9 retry=3 oldver=0 held=0/0 hdrflag=0 | shelf: rows=12 back=1 put=2 late=4\n  tx: lead-air=5 msgs=6\n")
+          "hdrs=9 retry=3 oldver=0 held=0/0 hdrflag=0 | shelf: rows=12 back=1 put=2 late=4\n  tx: lead-air=5 msgs=6 "
+          "rx-held=40 burst-held=30 ack-held=3 sct-rdy43=9\n")
     v1 = v0.replace("ok=50 bad=4", "ok=61 bad=9").replace("rebuilt=2 fail=0 lost=1", "rebuilt=5 fail=1 lost=3") \
            .replace("hdrs=9 retry=3 oldver=0", "hdrs=14 retry=7 oldver=2").replace("lead-air=5", "lead-air=8") \
-           .replace("rows=12 back=1 put=2 late=4", "rows=19 back=4 put=6 late=9")
+           .replace("rows=12 back=1 put=2 late=4", "rows=19 back=4 put=6 late=9") \
+           .replace("rx-held=40 burst-held=30 ack-held=3", "rx-held=47 burst-held=36 ack-held=5")
     dv = dict(x.split("=") for x in _ctl_delta(v0, v1).split())
     wantv = {"rows_ok": "+11", "rows_bad": "+5", "rebuilt": "+3", "dec_fail": "+1", "dec_lost": "+2", "hdr_retry": "+4",
              "oldver": "+2", "hdrs": "+5", "rej_air": "?", "badhdr": "?",
-             "shelf_rows": "+7", "shelf_back": "+3", "shelf_put": "+4", "rows_late": "+5"}
+             "shelf_rows": "+7", "shelf_back": "+3", "shelf_put": "+4", "rows_late": "+5", "ack_held": "+2"}
     for k, w in wantv.items():
         if dv.get(k) != w:
             print("  _ctl_delta (v2) %s = %s, want %s" % (k, dv.get(k), w)); ok = False
@@ -1669,6 +1716,53 @@ def _selftest():
     # the HackRF capture recorded at all (2026-12-07: no HackRF on the lab, an empty file read as "0 data lines")
     if hrf_recorded(0, 150, 4000000) or not hrf_recorded(2 * 150 * 4000000, 150, 4000000) or hrf_recorded(1000, 150, 4000000):
         print("  hrf_recorded: an empty or near-empty capture must be refused, a full one accepted"); ok = False
+    # rxlog_line (#165): the pairing's receive log summed over its OVER lines only; a reply without a log is None.
+    # R-C3/R-C5: a summary reading " hdr=" anywhere (here `ctl bulk`'s real line), skipping the over still open, or
+    # dropping the messages must FAIL _rl_ok — the first two are mutants below; the third was injected by hand.
+    RL = ("pair wire: rx=1 refused=0 badframe=0 tx=4 txfail=0 dup=0 phase=IDLE last=ACCEPT fail=0\r\n"
+          "  rows: ok=63 bad=1 dup=0 stray=56 tail=0 | msgs: done=11 | hdrs=11 retry=0\r\n"
+          "bulk rx: armed=2 hdr=3 hdrflag=0 hdrbad=0 parked=197 dup=489 crcbad=8 tail=0 moved=0 lone=0 conflict=0 "
+          "flag=0 span_ms=13600\r\n"                     # ctl_bulk.inc.c ctlb_bulk_show, as printed: the " hdr=" decoy
+          "  -12.30 rx OFFER s=1a r=00 step=1 TAKE aux=0\r\n"
+          "rx log: 5 entries, held (a pairing ended)\r\n"
+          "  -40.12 OVER 15.80s lc=2 slot=3 hdr=1 blk=12 bulk=230 flag=0 drop=0 cc=0 cl=0\r\n"
+          "  -38.40 MSG type=50 len=63 src=9c rows=8 par=1 -> pair hdr+0.32s\r\n"
+          "  -30.00 LOST got=3/8 src=d2 seen=0007\r\n"
+          "  -20.00 TX 1.53s type=50 bursts=12/12 key=40ms unkey=16ms rearm=32ms\r\n"
+          "  -9.10 MSG type=40 len=38 src=d2 rows=5 par=0 -> refused hdr+0.20s\r\n"
+          "  -1.20 (open) OVER 0.64s lc=1 slot=1 hdr=1 blk=4 bulk=0 flag=0 drop=0 cc=0 cl=0\r\n")
+    RL_WANT = "5 recorded (held) — listed: overs 2 (hdr 2, blk 16, bulk 230), lost 1, own TX 1, messages 50:pair 40:refused"
+
+    def _rl_ok(fn):
+        return fn(RL) == RL_WANT and fn("pair wire: rx=0 tx=0\r\n") is None and fn("") is None
+    if not _rl_ok(rxlog_line):
+        print("  rxlog_line(%r) = %r, want %r" % ("...", rxlog_line(RL), RL_WANT)); ok = False
+    def _rl_anywhere(t):                   # mutant: sums hdr=/blk=/bulk= from every line, not the overs alone
+        import joinota as JO
+        r = JO.parse_rxlog(t)
+        if r is None:
+            return None
+        g = lambda k: sum(int(v) for v in re.findall(r" %s=(\d+)" % k, t))
+        return ("%d recorded (%s) — listed: overs %d (hdr %d, blk %d, bulk %d), lost %d, own TX %d, messages %s"
+                % (r["n"], r["state"], r["over"], g("hdr"), g("blk"), g("bulk"), r["lost"], r["tx"],
+                   " ".join("%02x:%s" % m for m in r["msgs"]) or "none"))
+    def _rl_no_open(t):                    # mutant: the over still being received is not counted
+        return rxlog_line(re.sub(r"\(open\) OVER .*", "", t))
+    for mut, what in ((_rl_anywhere, "sums hdr=/blk= outside the overs"), (_rl_no_open, "drops the open over")):
+        if _rl_ok(mut):
+            print("  SELFTEST BROKEN: _rl_ok passed a summary that %s" % what); ok = False
+    # tape=1 (#165): the arm verdict is the firmware's own ARMED-ON-BAD-RECEIVE line — not another trigger's ARMED-ON-…,
+    # not the echoed command, not an old build's "usage". R-C3/R-C5: a bare "ARMED" substring check must FAIL these.
+    import _common as C
+    TAPE_OK = "> sct tape rxbad\r\ntape ARMED-ON-BAD-RECEIVE (wrap; freezes 512 bytes after the next over ...)\r\n"
+    TAPE_NO = ("> sct tape rxbad\r\ntape ARMED-ON-FAULT (wrap; freezes 512 bytes after the first SCT-class fault)\r\n",
+               "> sct tape rxbad\r\nusage: sct tape on|off|stat|dump|key|fault|unkey\r\n", "", None)
+    def _tape_ok(fn):
+        return fn(TAPE_OK) and not any(fn(t) for t in TAPE_NO)
+    if not _tape_ok(C.rx_tape_armed):
+        print("  rx_tape_armed: must accept only `tape ARMED-ON-BAD-RECEIVE (`"); ok = False
+    if _tape_ok(lambda t: "ARMED" in (t or "")):
+        print("  SELFTEST BROKEN: _tape_ok passed a bare 'ARMED' substring check"); ok = False
     print("pairota selftest: %s" % ("PASS" if ok else "FAIL"))
     return 0 if ok else 1
 

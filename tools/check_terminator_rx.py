@@ -305,7 +305,8 @@ def main():
         #   the latch (g_cd_last_ev) — the latch is the LAST code of a batch, so a 0x0d followed by a 0x0c in one drain
         #   would skip the teardown.
         need(re.match(r"\s*while", tick[ev.start():ev.end()]) and
-             re.match(r"\s*uint32_t ev7f = 0;\s*const uint8_t ev = cd_ev_take_7f\(&g_rxt_ev_seen, &ev7f\);", tick[ev.end():]),
+             re.match(r"\s*uint32_t ev7f = 0;\s*const uint16_t evix = g_rxt_ev_seen;[^\n]*\n"
+                      r"\s*const uint8_t ev = cd_ev_take_7f\(&g_rxt_ev_seen, &ev7f\);", tick[ev.end():]),
              "mode_dmr.inc.c: dmr_rx_tick's NEW_EVENT arm no longer takes EACH pending event (while ... cd_ev_take) — a\n"
              "        batched 0x0d then 0x0c loses the teardown.")
         evc = re.sub(r"/\*.*?\*/", "", evb, flags=re.S)
@@ -370,7 +371,7 @@ def main():
         need(re.search(r"rx_callslot_forget\(\);[^\n]*\n\s*(?:/\*.*?\*/\s*)?(?:#ifndef RXT_FAULT_TEARDOWN_KEEPS_STASH[^\n]*\n\s*)?cdstash_reset\(\);\s*(?:#endif\s*)?dmr_rx_pm82_hunt\(\);", evb, re.S),   # the one hunt sender
              "mode_dmr.inc.c: the 0x0d teardown does not empty the delivery stash before its sends — the dead call's queued\n"
              "        deliveries are handed to the next call.")
-        need(re.search(r"aesfh_voice_rx_drop_queue\(&g_vrx\); g_rx_call_torn = 1u;", evb)
+        need(re.search(r"aesfh_voice_rx_drop_queue\(&g_vrx\); if\(kept != 3u\) g_rx_call_torn = 1u;", evb)
              and re.search(r"const uint8_t ev = cd_ev_take_7f\(&g_rxt_ev_seen, &ev7f\);\s*(?:/\*.*?\*/\s*)?(?:#ifndef RXT_FAULT_ONSET_OTHER_CURSOR[^\n]*\n\s*)?"
                            r"if\(g_rx_call_torn && ev != 0x08u && ev != 0x0Du && ev != 0x11u\) g_svc_torn_onset = 1u;", tick or "", re.S)
              and re.search(r"if\(!g_rx_call_torn\) g_svc_torn_onset = 0u;\s*else if\(g_svc_torn_onset && g_svc_reasserted && carrier_now\)\{\s*"
@@ -429,7 +430,7 @@ def main():
         _kd = re.search(r"\buint8_t kept = 0u;", evc)
         _kk = re.search(r"g_rx_slotlost_rehunts\+\+;\s*(?:#ifndef RXT_FAULT_SLOTLOST_ENDS_BRIDGE[^\n]*\n\s*)?kept = 1u;", evc)
         _kc = re.search(r"\n\s*if\(!kept && \(ev == 0x08u \|\| ev == 0x0Du \|\| ev == 0x11u\)\) g_rx_lossev_end\+\+;\s*\}", evc)
-        _kt = re.search(r"rx-reinjected=", evb)
+        _kt = re.search(r"else dmr_rx_call_end_line\(\);", evb)
         need(_kd and _kk and _kc and _kt and _kd.start() < _kk.start() < _kc.start()
              and len(re.findall(r"\bkept = 1u;", evc)) == 1
              and sum(len(re.findall(r"\bg_rx_lossev_end\s*(?:\+\+|--|(?:[-+|^&*/]|<<|>>)?=(?!=))", read(fwsrc.path(_f))))
@@ -437,6 +438,65 @@ def main():
              "mode_dmr.inc.c: dmr_rx_tick no longer counts the call-ending loss events (g_rx_lossev_end) at the end of its event loop,\n"
              "        or counts a 0x08/0x11 the slot-lost re-hunt KEPT the call through, or something else writes the counter —\n"
              "        the pause bridge then lapses across the re-hunt and the re-acquisition re-arms the crypto mid-call.")
+        # #70: A LIVE BURST-FH CALL IS KEPT THROUGH A LOSS EVENT WITH NO TERMINATOR HEARD (kept = 3). A fade and an un-key
+        #   with its terminator missed read the same at the baseband; the teardown still runs stock's SCT side (the mute,
+        #   the PM 0x82 hunt, the re-arm), but the call's v3 clock stays (no torn debt) and the loss is not a call end for
+        #   the bridge, so the first burst heard again decrypts at its own position. The arm is owed instead where the
+        #   follow ends with nothing heard (bfh_rx_freewheel, BFH_FW_EXPIRED). Exactly one setter: after the echo's
+        #   kept = 2 and after stock's 0x0d mute (both stay), before the slot-lost re-hunt (its kept = 1 wins), never
+        #   while keyed, and only where the follow will follow — the same bfh_rx_follow decision the free-wheel takes
+        #   (bfhtxclkhost proves it): not after a heard terminator. The follow's expiry owes the arm. (Hopping > Carrier
+        #   Park, which ended the call here exactly as before, was retired 2026-12-14.)
+        _k3 = re.search(r"\n\s*if\(!kept && g_bfh_live && !g_tx_active && \(ev == 0x08u \|\| ev == 0x0Du \|\| ev == 0x11u\) &&\s*"
+                        r"bfh_rx_follow\(radio_call_ended\(\), k_ticks - g_bfh_last_dlv_ms\) == BFH_FW_FOLLOW\)\s*kept = 3u;", evc)
+        _k2 = re.search(r"\{ kept = 2u; g_rx_rearm_echoes\+\+; \}", evc)
+        _mu = re.search(r'if\(ev == 0x0Du && !kept\)\{ dmr_rx_hpl_set\(0, "carrier lost 0x0d"\);', evc)
+        _fw = body_of(dmr, "bfh_rx_freewheel") or ""
+        _fwc = re.sub(r"/\*.*?\*/", "", _fw, flags=re.S)
+        need(_k3 and _k2 and _mu and _kk and _kc and _k2.start() < _mu.start() < _k3.start() < _kk.start() < _kc.start()
+             and len(re.findall(r"\bkept = 3u;", evc)) == 1
+             and re.search(r"case BFH_FW_EXPIRED:\s*if\(g_bfh_cl\) dmr_rx_call_end_line\(\);\s*g_bfh_fw_expired\+\+; bfh_park\(\);\s*bfh_rx_keep\(\);\s*(?:#ifndef RXT_FAULT_FOLLOW_OWES_NO_ARM[^\n]*\n\s*)?"
+                           r"aesfh_voice_rx_drop_queue\(&g_vrx\); g_rx_call_torn = 1u;\s*(?:#endif\s*)?return;", _fwc)
+             and re.search(r"switch\(bfh_rx_follow\(radio_call_ended\(\), el\)\)\{", _fwc),
+             "mode_dmr.inc.c: #70 — a live burst-FH call is no longer kept through a loss event with no terminator heard (kept = 3,\n"
+             "        one setter, after the slot-lost case, not while keyed, not after a terminator), or the follow's expiry\n"
+             "        (bfh_rx_freewheel, BFH_FW_EXPIRED) no longer owes the next carrier its crypto arm — a fade costs the call\n"
+             "        until the sender's next rendezvous visit (s_f70a: 168 sub-frames for a 300 ms fade), or a call kept\n"
+             "        and then lost decrypts the next over on the old clock; or (#189) the expiry no longer keeps the call's\n"
+             "        clock (bfh_rx_keep) before that arm resets it — a faded call re-entered late in a rendezvous visit needs two\n"
+             "        clean windows and is lost to the next visit (s_r189c PL1080: 4/4, ~280 sub-frames each).")
+        # STOCK'S CALL-END CARRIER RE-ARM (#171). Stock's teardown A follows PM 0x82 with CARRIER_READY 0x00 (call-end step)
+        #   then fa81 = 0x02 (sct_mode_converge_rx_idle); without it the hunt stays stale while a carrier is up and the
+        #   next over's start is lost (m2, s_t171b). One sender, both halves in stock's order, after the PM 0x82 of each of
+        #   the three call-end arms. The kept re-hunt's re-arm makes the baseband report carrier lost ~14 ms later with the
+        #   carrier up: that 0x0d, if it is the very next event, is the re-arm's echo and must not end the kept call (no
+        #   mute, no park, no bridge loss); any other next event cancels the expectation.
+        _cr = re.sub(r"/\*.*?\*/", "", body_of(dmr, "dmr_rx_callend_rearm") or "", flags=re.S)
+        _scs = re.sub(r"/\*.*?\*/", "", body_of(sct, "sct_rx_carrier_ready") or "", flags=re.S)
+        need(re.search(r"sct_rx_carrier_ready\(0x00u\); sct_rx_carrier_ready\(0x02u\);\s*g_rx_callend_rearms\+\+;", _cr)
+             and re.fullmatch(r"\s*uint8_t cr\[2\] = \{ 0x19, v \};\s*sct_send\(0x05, cr, 2\);\s*", _scs)
+             and re.search(r"if\(g_dmr_rxtrans == 0 && ev != 0x0Cu && ev != 0x10u\)\{\s*sct_rx_carrier_ready\(0x02u\);\s*g_svc_rxrearm\+\+;", evc),
+             "mode_dmr.inc.c: dmr_rx_callend_rearm() no longer sends stock's call-end carrier re-arm — CARRIER_READY 0x00 then\n"
+             "        0x02, counted — and a lost sync with the carrier up leaves the hunt stale (the next over's start lost, #171).")
+        _tk = re.sub(r"/\*.*?\*/", "", tick, flags=re.S)
+        need(re.search(r"dmr_rx_pm82_hunt\(\);\s*dmr_rx_callend_rearm\(\);\s*g_dmr_rxtrans = 0;\s*(?:#ifndef RXT_FAULT_REHUNT_SLOT_BASE)", _tk)
+             and re.search(r"cdstash_reset\(\);\s*dmr_rx_pm82_hunt\(\);\s*(?:#ifndef RXT_FAULT_SLOTLOST_NO_REARM[^\n]*\n\s*)?"
+                           r"dmr_rx_callend_rearm\(\);\s*g_rx_rearm_echo = 1u; g_rx_rearm_echo_ix = g_rxt_ev_seen;\s*(?:#endif\s*)?"
+                           r"g_dmr_rxtrans = 0;\s*g_rx_slot_base = g_ctl_7f;\s*dmr_rx_ring_init\(\);", _tk)
+             and re.search(r"dmr_rx_pm82_hunt\(\);\s*if\(cur\) sct_rx_callslot\(0u\);\s*dmr_rx_callend_rearm\(\);\s*g_dmr_rxtrans = 0;", _tk)
+             and len(re.findall(r"\bdmr_rx_callend_rearm\(\);", _tk)) == 3 == len(re.findall(r"\bdmr_rx_pm82_hunt\(\);", _tk))
+             and len(re.findall(r"\bdmr_rx_callend_rearm\(\);", re.sub(r"/\*.*?\*/", "", dmr, flags=re.S))) == 3,
+             "mode_dmr.inc.c: a call-end arm of dmr_rx_tick (the state-1 re-hunt, the kept slot-lost re-hunt, the teardown) no\n"
+             "        longer follows its PM 0x82 with stock's carrier re-arm, or the kept re-hunt no longer expects its echo, or the\n"
+             "        re-arm is sent from somewhere else — the hunt goes stale under a carrier (#171).")
+        need(re.search(r"\buint8_t kept = 0u;\s*if\(g_rx_rearm_echo\)\{\s*g_rx_rearm_echo = 0u;\s*(?:#ifndef RXT_FAULT_ECHO_ENDS_CALL[^\n]*\n\s*)?"
+                       r"if\(ev == 0x0Du && evix == g_rx_rearm_echo_ix && g_dmr_rxtrans == 0u\)\{ kept = 2u; g_rx_rearm_echoes\+\+; \}", evc)
+             and re.search(r'if\(ev == 0x0Du && !kept\)\{ dmr_rx_hpl_set\(0, "carrier lost 0x0d"\); if\(g_bfh_live\)\{ g_bfh_rehunts\+\+; g_bfh_cl = 1u; \} \}', evc)
+             and len(re.findall(r"\bg_rx_rearm_echo\s*=(?!=)", _tk)) == 2
+             and len(re.findall(r"\bkept = 2u;", evc)) == 1,
+             "mode_dmr.inc.c: the kept re-hunt's re-arm echo (the next event, a 0x0d at state 0, at the expected cursor) is no\n"
+             "        longer taken as part of the re-hunt — it mutes, parks burst FH or ends the call for the pause bridge — or the\n"
+             "        expectation outlives the next event (a later real carrier lost would be swallowed).")
         need(len(re.findall(r"g_rx_lossev_end == g_svc_lossev_at_rearm", svc2c)) == 2
              and len(re.findall(r"g_svc_lossev_at_rearm = g_rx_lossev_end;", svc2c)) == 3
              and not re.search(r"g_svc_lossev_at_rearm = g_svc_lossev\b|g_svc_lossev == g_svc_lossev_at_rearm", svc2c),
@@ -617,7 +677,7 @@ def main():
     # the delivery fallback is the RETURNED expression, not a substring of one (`return 1 || (expr);` would pass)
     need(re.search(r"\n\s*return \(uint32_t\)\(k_ticks - g_radio_dlv_ms\) < RADIO_RX_CALL_HOLD_MS;\s*$", pred2.rstrip() + "\n"),
          "mode_dmr.inc.c: radio_rx_call_active() no longer RETURNS the bare delivery-recency test as its last statement.")
-    need(re.search(r"if\(ev == 0x0Du\) dmr_rx_sd_close\(\);\s*else if\(ev == 0x10u\) dmr_rx_sd_open\(\);", tick)
+    need(re.search(r"if\(ev == 0x0Du && !kept\) dmr_rx_sd_close\(\);\s*else if\(ev == 0x10u\) dmr_rx_sd_open\(\);", tick)
          and re.search(r'dmr_rx_hpl_set\(1, "voice LC"\);\s*dmr_rx_sd_open\(\);', tick),
          "mode_dmr.inc.c: dmr_rx_tick no longer opens a self-decoded call on stock's two unmute triggers (0x10, a voice LC)\n"
          "        or closes it on 0x0d (stock's mute).")
@@ -745,6 +805,10 @@ def selftest():
     _twin = ("a pasted twin of cd_new_event with the identical body", "voice.inc.c",
              "static void cd_new_event(uint8_t code){",
              "static void cd_new_event_isr(uint8_t code){" + _fb + "}\nstatic void cd_new_event(uint8_t code){")
+    # #70: the kept = 3 setter moved (whole) ahead of stock's 0x0d mute — the mute's `!kept` then skips a faded call
+    _k3s = re.search(r"#ifndef RXT_FAULT_FADE_ENDS_CALL[^\n]*\n.*?kept = 3u;\n#endif\n", md, re.S)
+    _mus = md.find('            if(ev == 0x0Du && !kept){ dmr_rx_hpl_set(0, "carrier lost 0x0d");')
+    _k3_early = (md[:_mus] + _k3s.group(0) + md[_mus:_k3s.start()] + md[_k3s.end():]) if (_k3s and 0 <= _mus < _k3s.start()) else md
     return gateproof.prove(__file__, [_twin,
         # --- the two ends drifting apart (neither file is wrong on its own) ---
         ("HW_OP_TERM renumbered on the SEND side only", "tx_sched.inc.c",
@@ -776,7 +840,7 @@ def selftest():
          "return g_rx_sd_call || (g_rx_sd_end_ms && (uint32_t)(k_ticks - g_rx_sd_end_ms) < RADIO_RX_CALL_HOLD_MS);",
          "return g_rx_sd_call;"),
         ("0x0d no longer closes a self-decoded call", "mode_dmr.inc.c",
-         "            if(ev == 0x0Du) dmr_rx_sd_close();", "            if(0) dmr_rx_sd_close();"),
+         "            if(ev == 0x0Du && !kept) dmr_rx_sd_close();", "            if(0) dmr_rx_sd_close();"),
         ("the voice-LC trigger no longer opens it", "mode_dmr.inc.c",
          "            dmr_rx_sd_open();", "            (void)0;"),
         ("our own un-key leaves a self-decoded call up", "mode_dmr.inc.c",
@@ -889,7 +953,7 @@ def selftest():
          "        else while(g_cd_ev_n != g_rxt_ev_seen){"),
         ("R6S-2 the tick takes only the latest event of a batch", "mode_dmr.inc.c",
          md, code_mutant(code_mutant(md, r"(?P<x>while)\(g_cd_ev_n != g_rxt_ev_seen\)\{", "if"),
-                         r"uint32_t ev7f = 0;\s*const uint8_t ev = cd_ev_take_7f\(&g_rxt_ev_seen, &ev7f\);",
+                         r"const uint8_t ev = cd_ev_take_7f\(&g_rxt_ev_seen, &ev7f\);",
                          "g_rxt_ev_seen = g_cd_ev_n; const uint8_t ev = g_cd_last_ev;")),
         ("R6S-2 the teardown reads the latch", "mode_dmr.inc.c",
          "                    (ev == 0x0Du ||", "                    (g_cd_last_ev == 0x0Du ||"),
@@ -907,7 +971,32 @@ def selftest():
         ("the stash emptied after the sends", "mode_dmr.inc.c",
          "                cdstash_reset();\n#endif\n                dmr_rx_pm82_hunt();", "#endif\n                dmr_rx_pm82_hunt(); cdstash_reset();"),
         ("R8S-3 the teardown keeps the decrypt queue", "mode_dmr.inc.c",
-         "                aesfh_voice_rx_drop_queue(&g_vrx); g_rx_call_torn = 1u;\n", ""),
+         "                aesfh_voice_rx_drop_queue(&g_vrx); if(kept != 3u) g_rx_call_torn = 1u;\n", ""),
+        ("#70 the teardown owes no arm even for a call it ended", "mode_dmr.inc.c",
+         "aesfh_voice_rx_drop_queue(&g_vrx); if(kept != 3u) g_rx_call_torn = 1u;", "aesfh_voice_rx_drop_queue(&g_vrx);"),
+        ("#70 the fade ends the call (no kept = 3)", "mode_dmr.inc.c",
+         "== BFH_FW_FOLLOW)\n                kept = 3u;", "== BFH_FW_FOLLOW)\n                (void)0;"),
+        ("#70 the fade kept while keyed", "mode_dmr.inc.c",
+         "if(!kept && g_bfh_live && !g_tx_active && (ev == 0x08u", "if(!kept && g_bfh_live && (ev == 0x08u"),
+        ("#70 a heard terminator no longer ends the kept call", "mode_dmr.inc.c",
+         "bfh_rx_follow(radio_call_ended(), k_ticks", "bfh_rx_follow(0, k_ticks"),
+        ("#70 the fade kept past the follow's window (decided on the wrong clock)", "mode_dmr.inc.c",
+         "bfh_rx_follow(radio_call_ended(), k_ticks - g_bfh_last_dlv_ms)", "bfh_rx_follow(radio_call_ended(), 0u)"),
+        ("#70 the fade kept with burst FH not live (every call, every mode)", "mode_dmr.inc.c",
+         "if(!kept && g_bfh_live && !g_tx_active && (ev == 0x08u", "if(!kept && !g_tx_active && (ev == 0x08u"),
+        ("#70 the fade kept ahead of stock's 0x0d mute (a faded call plays on, unmuted)", "mode_dmr.inc.c", md, _k3_early),
+        ("#70 a kept call's end is never printed (walkie merges two calls)", "mode_dmr.inc.c",
+         "        if(g_bfh_cl) dmr_rx_call_end_line();", "        (void)0;"),
+        ("#70 the kept call's end printed after the park (its evidence already cleared: never prints)", "mode_dmr.inc.c",
+         "        if(g_bfh_cl) dmr_rx_call_end_line();   /* a call kept through its loss ends here, not at the teardown (#70) */\n        g_bfh_fw_expired++; bfh_park();",
+         "        g_bfh_fw_expired++; bfh_park();\n        if(g_bfh_cl) dmr_rx_call_end_line();"),
+        ("#189 the follow's expiry keeps no clock (a late re-entry needs two windows again)", "mode_dmr.inc.c",
+         "        bfh_rx_keep();", "        (void)0;"),
+        ("#70 the follow's expiry owes no arm", "mode_dmr.inc.c",
+         "        aesfh_voice_rx_drop_queue(&g_vrx); g_rx_call_torn = 1u;\n#endif\n        return;", "#endif\n        return;"),
+        ("#70 the free-wheel decides outside bfh_rx_follow", "mode_dmr.inc.c",
+         "    switch(bfh_rx_follow(radio_call_ended(), el)){",
+         "    switch(el > 1000u ? BFH_FW_EXPIRED : BFH_FW_FOLLOW){"),
         ("R8S-3 a covered new call keeps the old session", "mode_dmr.inc.c",
          "if(g_rx_call_torn){ g_crypto_arm_site = 3; dmr_rx_crypto_arm(); }", "if(g_rx_call_torn){ g_crypto_arm_site = 3; }"),
         ("R9S-5 back-to-back calls never pay the torn arm", "mode_dmr.inc.c",
@@ -949,7 +1038,7 @@ def selftest():
         ("the call ends on the 0x0d edge again", "mode_dmr.inc.c",
          "                g_dmr_rxtrans = 0;\n                g_rx_slot_base = g_ctl_7f;", "                g_dmr_rxtrans = 0; g_radio_dlv_ms = 0u;\n                g_rx_slot_base = g_ctl_7f;"),
         ("the call ends on the 0x0d edge through the call-end note", "mode_dmr.inc.c",
-         "                aesfh_voice_rx_drop_queue(&g_vrx); g_rx_call_torn = 1u;", "                aesfh_voice_rx_drop_queue(&g_vrx); g_rx_call_torn = 1u; radio_call_end_note();"),
+         "                aesfh_voice_rx_drop_queue(&g_vrx); if(kept != 3u) g_rx_call_torn = 1u;", "                aesfh_voice_rx_drop_queue(&g_vrx); if(kept != 3u) g_rx_call_torn = 1u; radio_call_end_note();"),
         ("the PI watermark survives the crypto arm", "mode_dmr.inc.c",
          "    g_rxt_pi_bursts = 0;\n#endif\n    g_rx_pi_this_arm = 0;", "#endif\n    g_rx_pi_this_arm = 0;"),
         ("the PI watermark reset made conditional", "mode_dmr.inc.c",
@@ -1090,6 +1179,34 @@ def selftest():
          "    g_lcpi = pi; g_rx_pi_newover++;", "    g_rx_pi_newover++;"),
         ("the new-over arm outside the bus", "mode_dmr.inc.c",
          "static void dmr_rx_pi_newover_arm(void){\n    if(k_started && g_bus.owner != k_current) return;", "static void dmr_rx_pi_newover_arm(void){"),
+        # --- #171: stock's call-end carrier re-arm, and the kept re-hunt's echo ---
+        ("#171 the re-arm sends the 0x02 half only", "mode_dmr.inc.c",
+         "    sct_rx_carrier_ready(0x00u); sct_rx_carrier_ready(0x02u);", "    sct_rx_carrier_ready(0x02u);"),
+        ("#171 the re-arm's halves swapped", "mode_dmr.inc.c",
+         "    sct_rx_carrier_ready(0x00u); sct_rx_carrier_ready(0x02u);", "    sct_rx_carrier_ready(0x02u); sct_rx_carrier_ready(0x00u);"),
+        ("#171 the RX CARRIER_READY writer writes another field", "sct.inc.c",
+         "    uint8_t cr[2] = { 0x19, v };", "    uint8_t cr[2] = { 0x18, v };"),
+        ("#171 the idle re-arm sent around the one writer", "mode_dmr.inc.c",
+         "                sct_rx_carrier_ready(0x02u);\n                g_svc_rxrearm++;",
+         "                uint8_t cr02[2] = { 0x19, 0x02 }; sct_send(0x05, cr02, 2);\n                g_svc_rxrearm++;"),
+        ("#171 the kept slot-lost re-hunt sends no re-arm", "mode_dmr.inc.c",
+         "                dmr_rx_callend_rearm();\n                g_rx_rearm_echo = 1u;", "                g_rx_rearm_echo = 1u;"),
+        ("#171 the teardown sends no re-arm", "mode_dmr.inc.c",
+         "                if(cur) sct_rx_callslot(0u);               /* stock's teardown: `1a 82` then `6f 00` */\n                dmr_rx_callend_rearm();\n",
+         "                if(cur) sct_rx_callslot(0u);               /* stock's teardown: `1a 82` then `6f 00` */\n"),
+        ("#171 the state-1 re-hunt sends no re-arm", "mode_dmr.inc.c",
+         "                dmr_rx_pm82_hunt();\n                dmr_rx_callend_rearm();\n                g_dmr_rxtrans = 0;\n#ifndef RXT_FAULT_REHUNT_SLOT_BASE",
+         "                dmr_rx_pm82_hunt();\n                g_dmr_rxtrans = 0;\n#ifndef RXT_FAULT_REHUNT_SLOT_BASE"),
+        ("#171 the kept re-hunt expects no echo", "mode_dmr.inc.c",
+         " g_rx_rearm_echo = 1u; g_rx_rearm_echo_ix = g_rxt_ev_seen;", " g_rx_rearm_echo_ix = g_rxt_ev_seen;"),
+        ("#171 the echo ends the kept call", "mode_dmr.inc.c",
+         "{ kept = 2u; g_rx_rearm_echoes++; }", "{ g_rx_rearm_echoes++; }"),
+        ("#171 the echo still mutes and parks", "mode_dmr.inc.c",
+         'if(ev == 0x0Du && !kept){ dmr_rx_hpl_set(0, "carrier lost 0x0d");', 'if(ev == 0x0Du){ dmr_rx_hpl_set(0, "carrier lost 0x0d");'),
+        ("#171 any later 0x0d taken as the echo (no cursor test)", "mode_dmr.inc.c",
+         "if(ev == 0x0Du && evix == g_rx_rearm_echo_ix && g_dmr_rxtrans == 0u)", "if(ev == 0x0Du && g_dmr_rxtrans == 0u)"),
+        ("#171 the echo expectation never cancelled", "mode_dmr.inc.c",
+         "            if(g_rx_rearm_echo){\n                g_rx_rearm_echo = 0u;\n", "            if(g_rx_rearm_echo){\n"),
         # POSITIVE CONTROLS: changes the gate must NOT flag.
         ("a comment reworded (must still PASS)", "mode_dmr.inc.c",
          "/* a new listen never starts already-ended */",

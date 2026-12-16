@@ -57,6 +57,7 @@ static const char *pb_recent_name(void);
  * are full-screen views, not rows. */
 static const char *about_info(uint8_t id, char *buf);
 static unsigned plan_menu_count(void);   /* plan_menu.inc.c: ranges in the plan (the Range row's "2 of 3") */
+static int plan_menu_unsent(void);       /* plan_menu.inc.c: the Hop Plan page holds edits not yet sent to the net (#111) */
 /* Live radio state: these live in units the amalgamation includes later (rf, sct, rtc_hop), so they arrive as
  * accessors — the same crossing the FH and phonebook rows use, and the reason this file declares functions rather
  * than reaching for the g_* statics directly. */
@@ -189,7 +190,9 @@ static const char *mr_value(const menu_item *it, uint32_t v, char *buf)
     if (it->type == MI_SUBMENU) return it->id ? mr_info(it, buf) : ">";
     if (it->type == MI_INFO)    return mr_info(it, buf);
     /* the Channel row names the channel in use, e.g. "14 BFH UHF" (the list it opens is where it changes) */
-    if (it->type == MI_ACTION)  { if (it->id == ACT_CHAN_LIST) { menu_get_text(TXT_CHAN_LABEL, buf, 16u); return buf; } return ""; }
+    if (it->type == MI_ACTION)  { if (it->id == ACT_CHAN_LIST) { menu_get_text(TXT_CHAN_LABEL, buf, 16u); return buf; }
+                                  if (it->id == ACT_PLAN_PUSH && plan_menu_unsent()) return "Not sent";   /* #111: a draft waits */
+                                  return ""; }
     /* A text row shows its text: the paint loop only fetches a value for BOOL/ENUM/U32, so a text item arrives here
      * as v = 0 and would print as a number. The name comes from the same getter the editor seeds from
      * (menu_get_text), clipped to the row. */

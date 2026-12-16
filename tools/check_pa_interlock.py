@@ -28,6 +28,15 @@ WHAT IT CHECKS
      key whose drive was OWED is not filed again as E-0305; fm_over sends no WORK_MODE=TX after a refused key; a NEW key
      is refused while the power knob reads OFF (a new key clears the trip latch); dac0_apc tests the trip and writes DHR
      under PRIMASK.
+  8. THE STOP KEY STILL REACHES AN OVER, AND NOTHING ELSE IS TAKEN FROM THE CONSOLE OUTSIDE A COMMAND (#166).
+     io_abort_requested() is the one escape check of every TX loop. Outside a running console command (a PTT /
+     `ptt sim` / echo-answer over keyed from the REPL's idle loop) it must not read the console a byte at a time:
+     each byte it took was a byte of the operator's next command (whole lines and first bytes lost on the bench,
+     a `hop clear` never run). There it only takes a STOP KEY, found anywhere in the queue by
+     usb_cdc_rx_take_stop(io_is_stop), which moves the read index only when it finds one, so the teardown's bare
+     ESC still ends the over. The command context is repl()'s g_io_in_cmd around dispatch(), cleared by the
+     console's fault landing, and the console thread only. io_is_stop is the documented set (ESC, q, Q, ^C, ^D),
+     and `usb` prints the held / stray counters that show the rule working.
 
 Prove it: `--selftest` reintroduces each fault and requires a failure.
 Order-only prerequisite of the build, like the other gates.
@@ -147,6 +156,7 @@ def check(src):
                        "reset, so the stall supervisor would always fire FIRST and the PA interlock "
                        "could never be what saves a stuck transmitter." % (pa_hot, keydown, stall))
     bad += _trip_checks(src)
+    bad += _console_reader_checks(src)
     # hw_apply never substitutes a drive for apc == 0 (0 = no drive): a substitution would key `rf tx`'s documented
     # "0=off", and an uncalibrated pairing rung, at the user's Tx Power level
     eng = _strip_comments(src.get("engine.inc.c", ""))
@@ -169,6 +179,93 @@ def _fn(blob, name):
             if depth == 0:
                 return _strip_comments(blob[i:j + 1])
     return None
+
+
+def _cfn(blob, name):
+    """The body of a NON-static C function `<type> name(...) {` (usb_cdc.c's public API), comments stripped."""
+    m = re.search(r"(?m)^\w[\w \t\*]*?\b" + name + r"\s*\((?:[^()]|\([^()]*\))*\)\s*\{", blob)   # one level of
+    #   nested parentheses: a function-pointer parameter, `int (*is_stop)(int)`
+    if not m:
+        return None
+    i = m.end() - 1; depth = 0
+    for j in range(i, len(blob)):
+        if blob[j] == "{": depth += 1
+        elif blob[j] == "}":
+            depth -= 1
+            if depth == 0:
+                return _strip_comments(blob[i:j + 1])
+    return None
+
+
+def _console_reader_checks(src):
+    """Rule 8 (#166): outside a console command only a stop key is taken from the console, and it still ends the over."""
+    bad = []
+    io = src.get("io.inc.c", ""); mc = _strip_comments(src.get("main.c", "")); usb = src.get("usb_cdc.c", "")
+    ab = _fn(io, "io_abort_requested") or ""
+    if not ab:
+        return ["io.inc.c: io_abort_requested() not found"]
+    body = ab.strip()[1:].lstrip()
+    if not body.startswith("keydown_check();"):
+        bad.append("io_abort_requested() does not run keydown_check() first — the PA cap is enforced at this chokepoint")
+    blk = re.search(r"if\(!io_cmd_context\(\)\)\{(.*?)\n    \}", ab, re.S)
+    g1 = ab.find("io_getc(")
+    if not blk:
+        bad.append("io_abort_requested() has no `if(!io_cmd_context()){ ... }` branch — outside a command it reads the "
+                   "console a byte at a time and takes the operator's next command (#166)")
+    else:
+        inner = blk.group(1)
+        if "io_getc(" in inner or "uart_getc(" in inner:
+            bad.append("io_abort_requested()'s outside-a-command branch reads the console (io_getc) — it may only take a "
+                       "stop key through usb_cdc_rx_take_stop (#166)")
+        if not re.search(r"if\(g_io_usb && usb_cdc_rx_take_stop\(io_is_stop\) >= 0\)\{[^}]*g_io_abort_latch = 1; return 1; \}", inner):
+            bad.append("io_abort_requested()'s outside-a-command branch does not end the loop on a queued stop key "
+                       "(usb_cdc_rx_take_stop(io_is_stop) -> latch + return 1): the teardown's ESC would no longer stop "
+                       "a `ptt sim` over")
+        if not re.search(r"return 0;\s*$", inner):
+            bad.append("io_abort_requested()'s outside-a-command branch falls through to the byte read")
+        if g1 >= 0 and g1 < blk.start():
+            bad.append("io_abort_requested() reads the console before its outside-a-command branch")
+    if not re.search(r"if\(io_is_stop\(c\)\)\{ g_io_abort_latch = 1; return 1; \}", ab):
+        bad.append("io_abort_requested()'s in-command read does not stop on io_is_stop() — two stop-key sets")
+    st = _fn(io, "io_is_stop") or ""
+    keys = re.findall(r"c==(\d+|'.')", st)
+    if sorted(keys) != sorted(["27", "'q'", "'Q'", "3", "4"]):
+        bad.append("io_is_stop() is not exactly the documented stop keys ESC, q, Q, ^C, ^D (found %s)" % keys)
+    cx = _fn(src.get("main.c", ""), "io_cmd_context") or ""
+    if not re.search(r"return g_io_in_cmd && \(!k_started \|\| mon_fault_slot\(\) == 0\);", cx):
+        bad.append("io_cmd_context() is not `a command is running AND this is the console thread (slot 0)` — another "
+                   "thread's loop would read the console as if it were the command's")
+    if not re.search(r"if \(_r==0\)\{ g_io_in_cmd = 1; dispatch\(argc,argv\); g_io_in_cmd = 0;", mc):
+        bad.append("repl() does not bracket dispatch() with g_io_in_cmd = 1 / 0 — every command's own loops would lose "
+                   "their console reads, or the idle loop would keep a command's")
+    lo = _fn(src.get("main.c", ""), "mon_fault_land_owners") or ""
+    ir = lo.find("if (!console) return;"); ic = lo.find("g_io_in_cmd = 0;")
+    if ir < 0 or ic < ir:
+        bad.append("the console fault landing (mon_fault_land_owners(1)) does not clear g_io_in_cmd — after a fault in a "
+                   "command the idle loop's overs would read the console byte by byte again")
+    ts = _cfn(usb, "usb_cdc_rx_take_stop") or ""
+    if not ts:
+        bad.append("usb_cdc.c: usb_cdc_rx_take_stop() not found")
+    else:
+        sets = [m.start() for m in re.finditer(r"\brx_t\s*=", ts)]
+        hit = re.search(r"if \(is_stop\(c\)\)\{ rx_t = [^;]+; rx_clean = 0; usb_unlock\(_p\); return c; \}", ts)
+        if len(sets) != 1 or not hit or not (hit.start() <= sets[0] < hit.end()):
+            bad.append("usb_cdc_rx_take_stop() moves the read index other than past a stop byte it found — it would "
+                       "take queued command bytes")
+        if "usb_lock()" not in ts or not re.search(r"rx_clean = len;\s*usb_unlock\(_p\); return -1;\s*\}$", ts):
+            bad.append("usb_cdc_rx_take_stop() does not scan under usb_lock and record the stop-free count when it "
+                       "finds none")
+        if not re.search(r"for \(uint16_t i = rx_clean; i < len; i\+\+\)", ts):
+            bad.append("usb_cdc_rx_take_stop() does not resume from the stop-free count")
+    gc = _cfn(usb, "usb_cdc_getc") or ""
+    if "if (rx_clean) rx_clean--;" not in gc:
+        bad.append("usb_cdc_getc() does not count the stop-free bytes down — the scan would skip bytes it never saw "
+                   "(a stop key missed)")
+    cu = _fn(src.get("misc_cmds.inc.c", ""), "cmd_usb") or ""
+    if not re.search(r"putdec\(g_io_held\);", cu) or not re.search(r"putdec\(g_io_stray\);", cu):   # the COUNTS, as
+        #   tokens: `g_io_held` is a substring of `g_io_held_ra`, the caller address printed beside it (R-C5)
+        bad.append("`usb` does not print console-held / console-stray — the rule's own instrument (R-C2)")
+    return bad
 
 
 def _trip_checks(src):
@@ -582,7 +679,7 @@ def _trip_checks(src):
                    "un-keyed transmitter")
     # the console landing: PA off raw, side locks released, THEN rf_tx_off under g_bus, then the bus
     mc = _strip_comments(src.get("main.c", ""))
-    land = mc[mc.find("if (_r==0){ dispatch(argc,argv);"):]
+    land = mc[mc.find("if (_r==0){ g_io_in_cmd = 1; dispatch(argc,argv);"):]
     land = land[:land.find("<recovered from fault")] if "<recovered from fault" in land else ""
     order = ["pa_fault_land();", "mon_fault_release_aux();", "k_mutex_lock(&g_bus);", "rf_tx_off();",
              "mon_fault_release_bus();"]
@@ -899,6 +996,29 @@ def selftest():
         "    g_dmr_tx_end_release = 0; g_dmr_keyed = 0;\n", "\n")
     mut("dmr2 ber arms after a refused key", "mode_dmr.inc.c",
         "        if(!g_tx_active){ g_txk_refused++; puts_(\"dmr2 ber: key REFUSED", "        if(0){ g_txk_refused++; puts_(\"dmr2 ber: key REFUSED")
+    # rule 8 (#166): the console's readers
+    mutc("the old rule: every loop reads the console a byte at a time (no outside-a-command branch)", "io.inc.c",
+         r"if\(!io_cmd_context\(\)\)\{", "if(0){", scope="io_abort_requested")
+    mutc("outside a command a non-stop byte is read and thrown away", "io.inc.c",
+         r"(?P<x>if\(!g_io_holding\))", "(void)io_getc(); if(!g_io_holding)", scope="io_abort_requested")
+    mutc("outside a command a stop key no longer ends the over", "io.inc.c",
+         r"(?P<x>g_io_abort_latch = 1; return 1;) \}\s*if\(!g_io_holding\)", "", scope="io_abort_requested")
+    mutc("the outside branch falls through to the read", "io.inc.c",
+         r"(?P<x>return 0;)\s*\}\s*char c = io_getc\(\);", "", scope="io_abort_requested")
+    mutc("the PA cap no longer first", "io.inc.c", r"(?P<x>keydown_check\(\);)\s*if\(g_ctlb_keying\)", "",
+         scope="io_abort_requested")
+    mutc("Ctrl-D dropped from the stop keys", "io.inc.c", r"(?P<x> \|\| c==4)", "", scope="io_is_stop")
+    mutc("any thread counts as the command's", "main.c", r"(?P<x> && \(!k_started \|\| mon_fault_slot\(\) == 0\))", "",
+         scope="io_cmd_context")
+    mutc("repl stops marking the command", "main.c", r"(?P<x>g_io_in_cmd = 1; )dispatch\(argc,argv\);", "")
+    mutc("the console landing keeps the command mark", "main.c", r"(?P<x>g_io_in_cmd = 0;)\s*k_mutex_lock\(&g_call_mx\);", "",
+         scope="mon_fault_land_owners")
+    mutc("the scan takes the bytes ahead even with no stop key", "usb_cdc.c",
+         r"(?P<x>rx_clean = len;)\s*usb_unlock\(_p\); return -1;", "rx_t = rx_h; rx_clean = 0;")
+    mutc("the scan forgets where it got to", "usb_cdc.c", r"for \(uint16_t i = (?P<x>rx_clean); i < len; i\+\+\)", "0")
+    mutc("getc does not count the stop-free bytes down", "usb_cdc.c", r"(?P<x>if \(rx_clean\) rx_clean--;)", "")
+    mutc("`usb` stops printing the held counter", "misc_cmds.inc.c", r"(?P<x>putdec\(g_io_held\);)", "", scope="cmd_usb")
+    mutc("`usb` stops printing the stray counter", "misc_cmds.inc.c", r"(?P<x>putdec\(g_io_stray\);)", "", scope="cmd_usb")
     for name, mutated in cases:
         if check(mutated):
             print("  caught: %s" % name)

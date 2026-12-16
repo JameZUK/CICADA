@@ -24,7 +24,9 @@
     "2026-11-02 (#360): dmr_rx_relay_wanted (declared SUBSTEP earlier the same day) is now inlined into dmr_rx_arm_note at -Os, so it has no ELF symbol -- moved to `ignore` on the dmr_rx_pump precedent; dmr_rx_arm_note / dmr_rx_sd_open / dmr_rx_sd_close declared SUBSTEP (pure state, no wire traffic, no PA).",
     "2026-11-03 (#361): dmr_rx_arm_note (now one store, g_rx_arm_relay = g_arm_ctx.relay) and dmr_rx_arm_latch (#361 R3, one store) are inlined at -Os into their callers, so neither has an ELF symbol -- moved to `ignore` on the dmr_rx_pump / dmr_rx_relay_wanted precedent. Both are pure state (no wire traffic, no PA); their call sites and bodies stay gated by check_terminator_rx.py (rule 12 G3: arm_note has exactly 2 callers) and check_dmr_entry.py (R3 latch before both run_table sites).",
     "2026-11-05 (#396): dmr_rx_ring_init (stock's rx_ring_reset -- the ONE ring reset: indices + request latch + first-frame flag) and dmr_rx_reinject_one (the ONE re-inject send: ring head, else #272 silence) declared SUBSTEP. Neither keys the PA; reinject_one writes one CHAN_D frame to the SCT inside an RX call. dmr_rx_reinject_on_delivery is inlined at -Os (no ELF symbol). Bodies and call sites gated by check_rx_underrun.py.",
-    "2026-11-06 (#401): dmr_rx_pm82_hunt declared SUBSTEP -- the one RX PM=0x82 hunt send, factored out of dmr_rx_tick's three hunt arms (state-1 re-hunt, stock's slot-lost re-hunt, 0x0d teardown)."
+    "2026-11-06 (#401): dmr_rx_pm82_hunt declared SUBSTEP -- the one RX PM=0x82 hunt send, factored out of dmr_rx_tick's three hunt arms (state-1 re-hunt, stock's slot-lost re-hunt, 0x0d teardown).",
+    "2026-12-10 (#171): dmr_rx_callend_rearm declared SUBSTEP -- stock's call-end carrier re-arm (CARRIER_READY 0x00 then 0x02, through sct_rx_carrier_ready) sent after each of those three arms' PM=0x82.",
+    "2026-12-13 (#70): dmr_rx_call_end_line declared SUBSTEP -- the call-end console line (`[call ended: PM=82 re-hunt ...]`), factored out of dmr_rx_tick's teardown so the burst-FH follow's expiry (bfh_rx_freewheel) prints it for a call kept through a mid-call carrier loss."
   ],
   "ignore": [
     "dmr_drv_tx_key",
@@ -195,6 +197,11 @@
       "note": "\u2605 #396 2026-11-05. The ONE RX relay re-inject send (stock's rx_reinject_send): the ring's oldest decrypted frame, else the #272 silence frame. Called only by the delivery half of stock's consume gate (a delivery answering a latched request) and the #272 second-request answer. One CHAN_D write to the SCT inside an RX call; no PA. Gated by check_rx_underrun.py rules 1, 2, 7.",
       "role": "SUBSTEP"
     },
+    "dmr_rx_callend_rearm": {
+      "interlocks": [],
+      "note": "#171 2026-12-10. Stock teardown A's dmr_sct_event_process(0): its call-end step sends CARRIER_READY 0x00, then sct_mode_converge_rx_idle sends 0x02 -- the carrier detector's re-arm after the PM=0x82 hunt starts. Called by dmr_rx_tick's three hunt arms only, each right after dmr_rx_pm82_hunt (the teardown after its CALL_SLOT 0x00). Two SCT field writes (05 19 00, 05 19 02) through the driver layer's sct_rx_carrier_ready inside the RX path; cannot key the PA. Sites, order and the kept re-hunt's echo gated by check_terminator_rx.py (#171).",
+      "role": "SUBSTEP"
+    },
     "dmr_rx_pm82_hunt": {
       "interlocks": [],
       "note": "#401 2026-11-06. Stock sct_send_process_mode_1a(0x82) as teardown A (dmr_rx_teardown_a) sends it: the ONE RX 'back to HUNT' send (05 1a 82 + 2 ms). Called by dmr_rx_tick's three hunt arms only: the pre-deliver carrier/slot loss (state 1), stock's slot-lost re-hunt on 0x08/0x11 for the call's slot, and the 0x0d teardown (state 2). One SCT field write inside an RX call; cannot key the PA. Order vs the stash reset and the CALL_SLOT latch gated by check_terminator_rx.py (R15-1) and check_analog_stock.py (R4S-4).",
@@ -206,6 +213,11 @@
         "keydown_check"
       ],
       "note": "\u2605 #443 2026-11-10 the voice un-key's ONE relay loop, now its own function because both of its waits call it: until the SCT takes the terminator (dmr_tx_drain_to_terminator, ready-for-next, 410 ms) and then until it reports the message complete (dmr_tx_wait_complete, the 17 0a self-report, DMR_UNKEY_DONE_WAIT_MS 2000 from the un-key start). Request-paced relay (tx_relay_service) + hop ticks while the PA is still keyed, aborting on io_abort_requested (which runs keydown_check). \u2605 #443 Fix 1b: and FIRST, before the terminator, stock's release hold (dmr_tx_release_hold, inlined: the same loop on a counter nothing moves, DMR_UNKEY_RELEASE_HOLD_MS 150; stock ptt_release_wait sleeps >=30 ticks of 5 ms before the stop). Gated by check_burst_route.py rules 6b + 6c + 6d.",
+      "role": "SUBSTEP"
+    },
+    "dmr_rx_call_end_line": {
+      "interlocks": [],
+      "note": "#70 2026-12-13. The ONE call-end line: `[call ended: PM=82 re-hunt rx-delivered= rx-reinjected= decrypt= synced=]`. Called by dmr_rx_tick's 0x0d/lost-sync teardown (every call it ends there) and by bfh_rx_freewheel at the follow's expiry (a burst-FH call kept through a mid-call loss ends there instead, #70). Pure reporting: reads counters and prints; no wire traffic, no device call, no PA -- SUBSTEP with no interlocks, like dmr_rx_decrypt_report. Its callers keep their own reachability. Sites gated by check_terminator_rx.py (#70) and its text by check_recipe_parsers.py.",
       "role": "SUBSTEP"
     }
   },

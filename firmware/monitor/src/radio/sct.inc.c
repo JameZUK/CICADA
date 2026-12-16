@@ -484,11 +484,13 @@ static void gate_dump(void)
 /* SIZE: the linker caps RAM at 64 KB on purpose (one binary boots the 64 KB and 96 KB parts, gd32f303_app.ld), and .bss
  * must leave the 8 KB MSP/ISR stack floor below _estack (the deep crypto command trees run on MSP before the RTOS
  * starts). When .bss grows elsewhere, shrink this tape (or another .bss buffer), never the floor. One record per byte:
- * 2048 records is ~205 ten-byte frames, ~9 s of a pairing exchange's wire; one 1-2 s press is ~150-250 records.
+ * 2016 records is ~201 ten-byte frames, ~9 s of a pairing exchange's wire; one 1-2 s press is ~150-250 records.
  * `sct tape wrap` keeps the most recent TAPE_MAX bytes for longer runs. 2288 until 2026-12-06: 192 records (768 B) went to
  * the receive log (#145, ctl_burst_rx.inc.c). 2096 until 2026-12-07: 48 records (192 B) went to transport v2's receive
- * shelf and the pairing frames' airing counters (#146 S3, ctl_burst.inc.c / pair_wire.inc.c) — the link was 48 B short. */
-#define TAPE_MAX 2048u
+ * shelf and the pairing frames' airing counters (#146 S3, ctl_burst.inc.c / pair_wire.inc.c) — the link was 48 B short.
+ * 2048 until 2026-12-10: 32 records (128 B) went to a net master's unsent hop-plan draft, g_bp_draft (108 B) and its
+ * drafts-sent counter (#111, plan_edit.inc.c) — the link was 48 B short. */
+#define TAPE_MAX 2016u
 static uint32_t g_tape[TAPE_MAX];
 static uint32_t g_tape_n = 0;          /* records written (stops at TAPE_MAX unless wrapping) */
 static uint32_t g_tape_lost = 0;       /* bytes seen after the tape filled: a full tape is not a complete one */
@@ -1213,6 +1215,7 @@ static void radio_call_end_note(void);
 static uint32_t radio_term_seen(void);
 /* fwd: mode_dmr.inc.c: a new call's voice header / PI pays the crypto arm a 0x0d teardown left owed (see lc77_note) */
 static void radio_rx_owed_arm_lc(void);
+static void bfh_rx_call_start_lc(void);   /* #200: mode_dmr.inc.c */
 
 /* Call-start timeline: a ring that the per-call resets do not clear, so the order of events at a call head survives the
  * very reset under suspicion. `dmr2 stat` prints it, oldest first, in ms. Kinds:
@@ -1220,7 +1223,7 @@ static void radio_rx_owed_arm_lc(void);
  *   'D' = first CHAN_D voice delivery after an arm;  'K'/'U' = this radio's own over key/un-key (dmr_over);
  *   'C'/'c' = its control-burst over (ctlb_key_begin/end);  'E'/'e' = an SCT NEW_EVENT the RX tick took, with / without
  *   a call active;  'R'/'r' = a cursor re-baseline that discarded events (with / without a 0x0d among them);
- *   'H' = an FH dwell hop (fh_hop_tick): 1 cold landing, 2 fast retune, 3 same channel.
+ *   'H' = an FH dwell hop (fh_hop_tick): 1 cold landing, 2 fast retune, 3 same channel, 4 landed by our own key (#203).
  * 64 entries: a two-over pair is ~24 of them. */
 #define CTL_N 64u
 /* Stamped in DWT cycles (host harnesses define DWT_CYCCNT; k_ticks lives in the kernel unit) and stored as ms since
@@ -1236,12 +1239,12 @@ static void ctl_add(uint8_t kind, uint8_t v){
 static void ctl_print(void){
     uint32_t n = g_ctlt_n < CTL_N ? g_ctlt_n : CTL_N, first = g_ctlt_n - n;
     if(!n) return;
-    puts_("  call-timeline (+ms since the previous event; L=LC burst type, A=crypto arm (A1 not-armed path, A2 per-call re-arm, A3 torn-call debt, A4 the same debt paid at the call's header/PI, A5 a terminator's debt paid there, a4/a5 refused off-bus), D=1st delivery, K/U=own key/unkey, C/c=own CONTROL over key/unkey, E/e=SCT event taken in a call / not, R/r=events discarded by a re-baseline with / without a 0x0d, H=FH dwell hop (H1 cold landing, H2 fast retune, H3 same channel), >35s gaps wrap):");
+    puts_("  call-timeline (+ms since the previous event; L=LC burst type, A=crypto arm (A1 not-armed path, A2 per-call re-arm, A3 torn-call debt, A4 the same debt paid at the call's header/PI, A5 a terminator's debt paid there, a4/a5 refused off-bus), D=1st delivery, K/U=own key/unkey, W=own key waited ms for the dwell edge, C/c=own CONTROL over key/unkey, E/e=SCT event taken in a call / not, R/r=events discarded by a re-baseline with / without a 0x0d, H=FH dwell hop (H1 cold landing, H2 fast retune, H3 same channel, H4 landed by our key), >35s gaps wrap):");
     for(uint32_t j = first; j < g_ctlt_n; j++){
         uint32_t i = j % CTL_N;
         putc_(' '); putc_((char)g_ctlt_k[i]);
         if(g_ctlt_k[i] == 'L' || g_ctlt_k[i] == 'E' || g_ctlt_k[i] == 'e'){ puthex(g_ctlt_v[i], 2); }   /* LC type / event code */
-        else if(g_ctlt_k[i] == 'R' || g_ctlt_k[i] == 'r'){ putdec(g_ctlt_v[i]); }                       /* events discarded */
+        else if(g_ctlt_k[i] == 'R' || g_ctlt_k[i] == 'r' || g_ctlt_k[i] == 'W'){ putdec(g_ctlt_v[i]); }   /* events discarded / ms waited */
         else if((g_ctlt_k[i] == 'A' || g_ctlt_k[i] == 'a') && g_ctlt_v[i]){ putdec(g_ctlt_v[i]); }   /* which site armed the crypto (a = refused) */
         else if(g_ctlt_k[i] == 'H'){ putdec(g_ctlt_v[i]); }                                      /* the FH dwell hop's kind */
         putc_('+'); putdec(j == first ? 0u : g_ctlt_dt[i]);
@@ -1293,6 +1296,7 @@ static void lc77_note(const uint8_t *b, int n){
           g_lc_call_slot = slot; }
         g_lc77_ok++;
         radio_rx_sync_note();   /* an LC burst on this slot = a call is up */
+        if(aesfh_lc_is_call_start(b, n)) bfh_rx_call_start_lc();   /* #200: a call's start on our slot, never its embedded LC */
         if(g_lcseq_n < LCSEQ_N){ g_lcseq_f[g_lcseq_n] = b[1]; g_lcseq_l[g_lcseq_n] = (uint8_t)n; g_lcseq_n++; }
         /* The control transport listens here. A data header (nibble 6) or a data block (7/8/0xA) is delivered by the
          * SCT exactly as the PI and the voice-LC header are (this field, this type, this parser), and stock's LC
@@ -2220,6 +2224,16 @@ static void sct_rx_callslot(uint8_t v){
     (void)sct_wait_drain_f("rxslot", SCT_ACK_MS, 12, 0, 0x6f);
     g_rx_cslot_cur = v;
     if(v) g_rx_cslot_sent++;
+}
+/* The RX CARRIER_READY write (field 0x19): 0x02 re-arms the baseband's carrier detector; 0x00 is the half stock sends
+ * before it when a call ends (#171). One driver-layer writer for the RX loop's re-arms (dmr_rx_tick's idle re-arm and
+ * dmr_rx_callend_rearm). Sent every time, by design: a re-arm re-sends an unchanged value, which the engine's
+ * redundant-write gate would drop (0x19 is not gated here either: stock sends it twice on purpose). Not drained, as
+ * those sends never were: the ACK is counted centrally (sct_inbound_ctrl), and a draining wait inside the RX loop can
+ * eat the next wait's reply (#147). */
+static void sct_rx_carrier_ready(uint8_t v){
+    uint8_t cr[2] = { 0x19, v };
+    sct_send(0x05, cr, 2);
 }
 
 /* Air one field-0x43 burst. It lives here because sct.inc.c owns the SCT: the raw-write ratchet (check_raw_writes.py)
